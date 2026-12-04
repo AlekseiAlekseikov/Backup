@@ -100,7 +100,8 @@ class Iter67JitLearningPolicyTest {
         assertTrue(schedule.contains("readJitLearningRuntime"))
         assertTrue(schedule.contains("JitLearningPolicy.firstDueAt"))
         assertTrue(schedule.contains("JitLearningPolicy.NEXT_ROUND_PREF"))
-        assertTrue(schedule.contains("BgWorker.postDelayed"))
+        assertTrue(schedule.contains("scheduleAutoJitRoundTask("))
+        assertTrue(body(src, "scheduleAutoJitRoundTask").contains("BgWorker.postDelayed"))
     }
 
     @Test
