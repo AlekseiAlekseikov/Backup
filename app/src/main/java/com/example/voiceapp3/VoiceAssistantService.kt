@@ -266,20 +266,20 @@ class VoiceAssistantService : Service() {
         // ставим сверку: иначе первый же `getprop` уходит в неподнятую авторизацию и даёт
         // ложный пустой ответ. Порядок по-прежнему ВЫШЕ проверки EXTRA_BOOT_RESTORE (:352).
         runCatching { com.example.voiceapp3.tools.AdbClient.attachContext(this) }
+        // iter65: возврат Wi-Fi после рестарта zygote — отдельный сервис (как у референса).
+        runCatching { JitWatchdogService.start(this, "service.onCreate") }
         // iter37 §5 + iter38 §3: одноразовый read-only сбор в датированный лог — монтирования
-        // (оценка обратимости `umount -l`) и сеть (почему не грузятся сайты). Не чаще одной попытки
-        // за процесс, в фоне, без удержания потока ожиданием канала, без кнопок и без связи с
-        // кликом JIT; ни одна команда не меняет сеть, маршруты, DNS или Wi-Fi.
+        // (оценка обратимости `umount -l`) и сеть (почему не грузятся сайты). Для сети ждём
+        // watchdog restore + 15 с на ассоциацию: ранний `ip addr show wlan0` мог вернуть «device
+        // does not exist». Сбор остаётся фоновым, без кликов/JIT и без изменяющих сеть команд.
         runCatching {
             com.example.voiceapp3.tools.JitNet.requestDiagOnce(
                 applicationContext,
                 "service.onCreate",
-                20_000L,
-                com.example.voiceapp3.tools.NetInfoAndroid(applicationContext)
+                delayMs = com.example.voiceapp3.tools.JitNet.STARTUP_DIAG_AFTER_WIFI_RESTORE_DELAY_MS,
+                netInfo = com.example.voiceapp3.tools.NetInfoAndroid(applicationContext)
             )
         }
-        // iter65: возврат Wi-Fi после рестарта zygote — отдельный сервис (как у референса).
-        runCatching { JitWatchdogService.start(this, "service.onCreate") }
         // iter33e A2: сверка «JIT после перезапуска zygote». Вызывается на КАЖДОМ старте.
         runCatching { AppPerformance.checkPendingZygoteVerify(this, "onCreate") }
         registerKeyReceiver()

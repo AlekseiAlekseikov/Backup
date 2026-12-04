@@ -13,6 +13,15 @@ object JitNet {
     private const val TAG = "CENTRAL_JitNet"
 
     /**
+     * Initial wlan0/network diagnostics run after the watchdog's 15 s Wi-Fi restore window plus
+     * another 15 s for Android to associate and create the interface. This is scheduling only:
+     * diagnostics remain read-only and never enable Wi-Fi themselves.
+     */
+    internal const val WIFI_RESTORE_SETTLE_DELAY_MS = 15_000L
+    internal const val STARTUP_DIAG_AFTER_WIFI_RESTORE_DELAY_MS =
+        JitMech.RESTORE_DELAY_MS + WIFI_RESTORE_SETTLE_DELAY_MS
+
+    /**
      * iter39 §3.1 — shell ТОЛЬКО для диагностики: пассивный путь транспорта.
      *
      * Отдельный объект, а не [AndroidShell]: клик JIT и сверка должны сохранить прежнее поведение
