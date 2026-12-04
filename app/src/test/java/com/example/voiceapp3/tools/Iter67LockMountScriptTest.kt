@@ -6,7 +6,8 @@ import org.junit.Test
 /**
  * iter67 recommendation: Android 9 /system/bin/sh is mksh. In mksh, an unquoted `|` in a
  * parameter-expansion pattern is parsed as pattern alternation and `${value%%|*}` does not split
- * the mountinfo record. Keep the delimiter quoted in every production splitter expression.
+ * the mountinfo record. For `#`, the wildcard must precede the quoted separator (`${'$'}{value#*\"|\"}`);
+ * for `%%`, it follows it (`${'$'}{value%%\"|\"*}`). Keep both forms exact in production.
  */
 class Iter67LockMountScriptTest {
 
