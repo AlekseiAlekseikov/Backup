@@ -28,8 +28,8 @@ class Iter67LockMountScriptTest {
     private fun assertQuotedPipeSplitter(script: String) {
         assertTrue("MID must split at the first literal pipe",
             script.contains("MID=${'$'}{1%%\"|\"*}"))
-        assertTrue("rest must split at the first literal pipe",
-            script.contains("rest=${'$'}{1#\"|\"*}"))
+        assertTrue("rest must remove through the first literal pipe",
+            script.contains("rest=${'$'}{1#*\"|\"}"))
         assertTrue("MMIN must split at the first literal pipe",
             script.contains("MMIN=${'$'}{rest%%\"|\"*}"))
         assertTrue("ROOT must preserve everything after the second pipe",
