@@ -89,8 +89,11 @@ class Iter67JitLearningPolicyTest {
         val src = File("app/src/main/java/com/example/voiceapp3/tools/AppPerformance.kt").readText()
         val toggle = body(src, "setAutoOptimize")
         assertTrue(toggle.contains("jitApplyWithZygote(context, enabled)"))
-        assertTrue("the click return path schedules without a new button", toggle.contains("scheduleAutoJitRound("))
+        assertTrue("the click return path schedules without a new button", toggle.contains("scheduleAutoJitRoundAfterClick("))
         assertFalse("the old manual-only skip is gone", toggle.contains("zygote_restart_armed"))
+        val afterClick = body(src, "scheduleAutoJitRoundAfterClick")
+        assertTrue(afterClick.contains("JIT_VERIFY_INITIAL_DELAY_MS"))
+        assertTrue(afterClick.contains("scheduleAutoJitRound("))
 
         val schedule = body(src, "scheduleAutoJitRound")
         assertTrue(schedule.contains("isAutoOptimizeEnabled"))
