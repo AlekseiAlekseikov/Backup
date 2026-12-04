@@ -50,10 +50,12 @@ class Iter65JitClickWiringTest {
         for (f in files) for (l in live(f)) {
             if (f.name != "JitMech.kt" && l.contains("setprop dalvik.vm.usejit")) bad += "${f.name}: usejit вне JitMech"
             if (Regex("setprop\\s+persist\\.[a-z.]*usejit").containsMatchIn(l)) bad += "${f.name}: persist usejit"
-            // iter67: permit this runtime property only in JitMech's explicit click-chain literal.
+            // iter67: only the explicit JitMech click may set profiles; AppPerformance may read
+            // the runtime value for the learning gate, but no other read/write use is allowed.
             if (l.contains("usejitprofiles") &&
-                !(f.name == "JitMech.kt" && l.contains("setprop dalvik.vm.usejitprofiles ")))
-                bad += "${f.name}: usejitprofiles вне явной click-chain"
+                !(f.name == "JitMech.kt" && l.contains("setprop dalvik.vm.usejitprofiles ") ||
+                    f.name == "AppPerformance.kt" && l.contains("getprop dalvik.vm.usejitprofiles")))
+                bad += "${f.name}: usejitprofiles вне click-writer/runtime-gate"
             if (l.contains("jit_boot_restore_done")) bad += "${f.name}: jit_boot_restore_done"
             if (l.contains("JIT_CLAIM")) bad += "${f.name}: JIT_CLAIM"
         }
@@ -61,6 +63,9 @@ class Iter65JitClickWiringTest {
         val profileWriteLines = code("src/main/java/com/example/voiceapp3/tools/JitMech.kt")
             .lines().count { it.contains("setprop dalvik.vm.usejitprofiles ") }
         assertEquals("runtime profile property has one click-chain writer", 1, profileWriteLines)
+        val profileReadLines = code("src/main/java/com/example/voiceapp3/tools/AppPerformance.kt")
+            .lines().count { it.contains("getprop dalvik.vm.usejitprofiles") }
+        assertEquals("auto-learning gate only reads the actual runtime property", 1, profileReadLines)
         val names = files.map { it.name }.toSet()
         for (gone in listOf("JitOwn.kt", "JitPair.kt", "JitUnblock.kt", "JitBootMark.kt", "JitNetDecision.kt", "JitUi.kt"))
             assertFalse(gone, gone in names)
