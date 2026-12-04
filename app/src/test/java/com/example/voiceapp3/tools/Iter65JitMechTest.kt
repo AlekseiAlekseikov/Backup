@@ -57,12 +57,14 @@ class Iter65JitMechTest {
 
     // ─────────── 1. литерал ───────────
 
-    /** Строки ровно из jadx `w0/la.run` case 0; `o2.m.V` = Kotlin `trimIndent`. */
+    /** v67 approved click-chain: reference ordering plus runtime profile saver; `trimIndent` semantics. */
     private fun dexLiteral(z4: Boolean): String = dexSource(z4).trimIndent()
 
-    /** Текст StringBuilder ДО `o2.m.V`: именно у него 392 символа (число из промпта). */
+    /** DEX-цепочка плюс v67 profile saver; оба свойства ставятся до явного рестарта zygote. */
     private fun dexSource(z4: Boolean): String {
         val sb = StringBuilder("\n        svc wifi disable\n        _n=0\n        while [ \$_n -lt 20 ]; do\n          [ \"\$(ip rule show | grep -c 'oif wlan0')\" = \"0\" ] && break\n          sleep 1; _n=\$((_n + 1))\n        done\n        for _m in \$(grep ' /data/app/' /proc/mounts | awk '{print \$2}'); do\n          umount -l \"\$_m\" 2>/dev/null\n        done\n        setprop dalvik.vm.usejit ")
+        sb.append(if (z4) "true" else "false")
+        sb.append("\n        setprop dalvik.vm.usejitprofiles ")
         sb.append(if (z4) "true" else "false")
         sb.append("\n        setprop ctl.restart zygote\n    ")
         return sb.toString()
@@ -72,12 +74,13 @@ class Iter65JitMechTest {
     fun chainIsTheDexLiteralByteForByte() {
         assertEquals(dexLiteral(true), JitMech.chainScript(true))
         assertEquals(dexLiteral(false), JitMech.chainScript(false))
-        // 392 — длина исходного литерала в DEX (с отступами); после `trimIndent` уходит 298 / 299.
-        assertEquals(392, dexSource(true).length)
-        assertEquals(298, JitMech.chainScript(true).length)
-        assertEquals(299, JitMech.chainScript(false).length)
-        assertEquals("меняется только значение usejit",
-            JitMech.chainScript(true).replace("usejit true", "usejit false"), JitMech.chainScript(false))
+        // Числа фиксируют расширенную v67 runtime-цепочку; persist-свойства сюда не входят.
+        assertEquals(437, dexSource(true).length)
+        assertEquals(335, JitMech.chainScript(true).length)
+        assertEquals(336, JitMech.chainScript(false).length)
+        assertEquals("меняются только значения двух runtime-флагов",
+            JitMech.chainScript(true).replace("usejit true", "usejit false")
+                .replace("usejitprofiles true", "usejitprofiles false"), JitMech.chainScript(false))
         assertTrue("влезает в один ADB-пакет",
             AdbClient.inlinePayloadBytes(JitMech.chainScript(false)) <= 3_500)
     }
@@ -90,9 +93,11 @@ class Iter65JitMechTest {
         val s = JitMech.chainScript(true)
         val drain = s.indexOf("ip rule show")
         val umount = s.indexOf("umount -l")
-        val usejit = s.indexOf("setprop dalvik.vm.usejit")
+        val usejit = s.indexOf("setprop dalvik.vm.usejit ")
+        val profiles = s.indexOf("setprop dalvik.vm.usejitprofiles ")
         val restart = s.indexOf("setprop ctl.restart zygote")
-        assertTrue(s.indexOf("svc wifi disable") < drain && drain < umount && umount < usejit && usejit < restart)
+        assertTrue(s.indexOf("svc wifi disable") < drain && drain < umount && umount < usejit &&
+            usejit < profiles && profiles < restart)
         assertEquals(1, Regex("ctl\\.restart").findAll(s).count())
         assertTrue(s.contains("while [ \$_n -lt 20 ]"))
         assertTrue(s.contains("grep ' /data/app/' /proc/mounts"))
@@ -102,7 +107,7 @@ class Iter65JitMechTest {
     fun chainHasNoForbiddenCommands() {
         for (want in listOf(true, false)) {
             val s = JitMech.chainScript(want)
-            for (bad in listOf("persist.", "usejitprofiles", "rule del", "flush", "ndc", "settings",
+            for (bad in listOf("persist.", "rule del", "flush", "ndc", "settings",
                     "setenforce", "kill", "pkill", "route add", "iptables", "startSoftAp", "ap0")) {
                 assertFalse("в цепочке «$bad»", s.contains(bad))
             }
