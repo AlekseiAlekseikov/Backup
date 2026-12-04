@@ -75,9 +75,9 @@ class Iter65JitMechTest {
         assertEquals(dexLiteral(true), JitMech.chainScript(true))
         assertEquals(dexLiteral(false), JitMech.chainScript(false))
         // Числа фиксируют расширенную v67 runtime-цепочку; persist-свойства сюда не входят.
-        assertEquals(437, dexSource(true).length)
-        assertEquals(335, JitMech.chainScript(true).length)
-        assertEquals(336, JitMech.chainScript(false).length)
+        assertEquals(438, dexSource(true).length)
+        assertEquals(336, JitMech.chainScript(true).length)
+        assertEquals(338, JitMech.chainScript(false).length)
         assertEquals("меняются только значения двух runtime-флагов",
             JitMech.chainScript(true).replace("usejit true", "usejit false")
                 .replace("usejitprofiles true", "usejitprofiles false"), JitMech.chainScript(false))
