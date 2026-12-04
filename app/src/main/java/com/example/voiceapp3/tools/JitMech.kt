@@ -143,9 +143,17 @@ object JitMech {
             val okPedido = prefs.putBool(KEY_PEDIDO, want)
             val okAuto = prefs.putBool(KEY_AUTO, want)
             val okRest = prefs.putString(KEY_RESTAURAR, restaurar)
-            val prefsOk = okPedido && okAuto && okRest
+            val roundDueAt = if (want) JitLearningPolicy.firstDueAt(
+                System.currentTimeMillis(), null) else null
+            val okRound = if (roundDueAt != null) {
+                prefs.putString(JitLearningPolicy.NEXT_ROUND_PREF, roundDueAt.toString())
+            } else {
+                runCatching { prefs.remove(JitLearningPolicy.NEXT_ROUND_PREF) }.getOrDefault(false)
+            }
+            val prefsOk = okPedido && okAuto && okRest && okRound
             log("JIT_CLICK want=$want $KEY_PEDIDO=$want $KEY_AUTO=$want $KEY_RESTAURAR=$restaurar " +
-                "prefs=${if (prefsOk) "ok" else "partial pedido=$okPedido auto=$okAuto restaurar=$okRest"}")
+                "round_due_at=${roundDueAt ?: "cleared"} " +
+                "prefs=${if (prefsOk) "ok" else "partial pedido=$okPedido auto=$okAuto restaurar=$okRest round=$okRound"}")
             log("dalvik.vm.usejit -> $want; reiniciando o framework")
             val delivered = java.util.concurrent.atomic.AtomicBoolean(false)
             val (rc, out) = runCatching {
