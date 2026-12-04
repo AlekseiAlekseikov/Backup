@@ -65,7 +65,8 @@ class Iter66FactRetryTest {
         val retry = a.substringAfter("private fun scheduleJitFactRetry(").substringBefore("\n    private fun ")
             .substringBefore("\n    fun ")
         assertTrue(retry, retry.contains("JitMech.retryFact("))
-        assertTrue("после прочтения — обычная сверка (если есть jit_pedido)", retry.contains("jitPendingVerify("))
+        assertTrue("факт после чтения только ставит отложенную сверку", retry.contains("checkPendingZygoteVerify("))
+        assertTrue("JIT-проверка ждёт возврата канала", a.contains("JIT_VERIFY_INITIAL_DELAY_MS = 20_000L"))
         assertFalse("только чтение", retry.contains("setprop") || retry.contains("AdbClient.execute("))
     }
 }
