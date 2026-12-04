@@ -715,8 +715,8 @@ object AppPerformance {
         // iter66: одно неудачное чтение (таймаут канала ADB при загрузке/после рестарта фреймворка)
         // больше не оставляет тумблер в «состояние неизвестно» до следующего открытия панели.
         if (fact.value == JitRef.Prop.UNKNOWN) scheduleJitFactRetry(context.applicationContext)
-        // Сверка (getprop + кэш), если есть `jit_pedido` (см. [jitPendingVerify]).
-        runCatching { jitPendingVerify(context) }
+        // Сверку `jit_pedido` планирует сервис с задержкой после восстановления ADB/Wi-Fi; здесь
+        // оставляем только стартовое чтение runtime-свойства.
         // AVAS: прежняя JIT-привязка удалена (§2 мандата: mute/sound type — самостоятельные функции
         // референса, `w0/la.run`/`w0/e2.run` их не трогают). Остаточный снимок AVAS старых версий
         // только ФИКСИРУЕТСЯ строкой: не применяем, не удаляем, значений на устройстве не меняем.
@@ -725,8 +725,8 @@ object AppPerformance {
 
     /**
      * iter66 — повторное ЧТЕНИЕ факта `getprop` ([JitMech.retryFact]: 5/15/30/60 с, затем стоп).
-     * Если факт уже известен (панель успела прочитать) — shell не вызывается. На известном значении
-     * — обычная сверка (она что-то делает, только если есть `jit_pedido`).
+     * Если факт уже известен (панель успела прочитать) — shell не вызывается. После известного
+     * значения pending-проверка только планируется с задержкой восстановления канала (не сразу).
      */
     private fun scheduleJitFactRetry(app: Context) {
         JitMech.retryFact(
@@ -736,7 +736,7 @@ object AppPerformance {
                 val v = if (cached != null && cached != JitRef.Prop.UNKNOWN) cached else jitRuntimeFact(app).value
                 when (v) { JitRef.Prop.TRUE -> true; JitRef.Prop.FALSE -> false; else -> null }
             },
-            onKnown = { runCatching { jitPendingVerify(app, "fact_retry") } },
+            onKnown = { checkPendingZygoteVerify(app, "fact_retry") },
             log = { line -> AppLog.i(TAG, line) }
         )
     }
@@ -777,25 +777,73 @@ object AppPerformance {
     @Volatile private var LAST_JIT_FACT: JitRef.PropFact? = null
     @Volatile private var lastJitFactAt: Long = 0L
 
+    /** После click-chain ждём возврата Wi-Fi/ADB: Wi-Fi restore выполняется примерно через 15 с. */
+    internal const val JIT_VERIFY_INITIAL_DELAY_MS = 20_000L
+    private val jitVerifyRetryDelaysMs = JitMech.FACT_RETRY_DELAYS_MS
+    private val jitPendingVerifyScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /**
-     * Продолжение операции/сверка на старте процесса — из `VoiceAssistantService.onCreate`
-     * и `onStartCommand` (там main-поток ⇒ сразу в [BgWorker]).
-     *
-     * Отличие от прежней версии: НЕ «одна попытка на процесс». Решение принимается по фактам
-     * (снимок + загрузка + признаки выполнения), поэтому повторный старт сервиса в том же
-     * процессе снова проверит состояние, а не «запомнит, что уже пробовали» (REVIEW §0.1(2)).
+     * Продолжение операции из `VoiceAssistantService.onCreate` / `onStartCommand`.
+     * Первая проверка ждёт 20 с после запуска, чтобы `JitWatchdogService` успел вернуть Wi-Fi
+     * через 15 с и поднялся ADB-канал. Дублирующие service-start вызовы объединяются; если
+     * подтверждения пока нет, делаем четыре конечных повтора (5/15/30/60 с), не снимая pedido.
      */
     fun checkPendingZygoteVerify(context: Context, source: String = "process") {
         val app = context.applicationContext
-        BgWorker.post("AppPerformance.jitPendingVerify") {
-            runCatching { jitPendingVerify(app, source) }
+        if (!jitPendingVerifyScheduled.compareAndSet(false, true)) {
+            AppLog.i(TAG, "JIT_VERIFY_DELAY skipped reason=already_scheduled source=$source")
+            return
+        }
+        AppLog.i(TAG, "JIT_VERIFY_DELAY scheduled source=$source delay_ms=$JIT_VERIFY_INITIAL_DELAY_MS " +
+            "retry_delays_ms=${jitVerifyRetryDelaysMs.joinToString(",")}")
+        val scheduled = runCatching {
+            BgWorker.postDelayed("AppPerformance.jitPendingVerify", JIT_VERIFY_INITIAL_DELAY_MS) {
+                runPendingJitVerify(app, source, 0)
+            }
+        }.isSuccess
+        if (!scheduled) {
+            jitPendingVerifyScheduled.set(false)
+            AppLog.w(TAG, "JIT_VERIFY_DELAY schedule_failed source=$source")
+        }
+    }
+
+    private fun runPendingJitVerify(app: Context, source: String, retryIndex: Int) {
+        val pendingBefore = runCatching { JitMechAndroid.hasPedido(app) }.getOrDefault(false)
+        if (pendingBefore) {
+            val attemptSource = if (retryIndex == 0) source else "${source}_retry${retryIndex}"
+            runCatching { jitPendingVerify(app, attemptSource) }
+                .onFailure { AppLog.w(TAG, "JIT_VERIFY_DELAY attempt=${retryIndex + 1} " +
+                    "err=${it.javaClass.simpleName}") }
+        } else {
+            AppLog.i(TAG, "JIT_VERIFY_DELAY skipped reason=no_pedido source=$source")
+        }
+
+        val pendingAfter = runCatching { JitMechAndroid.hasPedido(app) }.getOrDefault(pendingBefore)
+        if (pendingAfter && retryIndex < jitVerifyRetryDelaysMs.size) {
+            val next = retryIndex + 1
+            val delay = jitVerifyRetryDelaysMs[retryIndex]
+            AppLog.i(TAG, "JIT_VERIFY_RETRY source=$source attempt=$next/${jitVerifyRetryDelaysMs.size} " +
+                "delay_ms=$delay pedido=retained")
+            val scheduled = runCatching {
+                BgWorker.postDelayed("AppPerformance.jitPendingVerifyRetry", delay) {
+                    runPendingJitVerify(app, source, next)
+                }
+            }.isSuccess
+            if (!scheduled) {
+                jitPendingVerifyScheduled.set(false)
+                AppLog.w(TAG, "JIT_VERIFY_RETRY schedule_failed source=$source attempt=$next")
+            }
+        } else {
+            jitPendingVerifyScheduled.set(false)
+            val result = if (pendingAfter) "retry_limit_pending" else "confirmed_or_absent"
+            AppLog.i(TAG, "JIT_VERIFY_DELAY finished source=$source attempts=${retryIndex + 1} result=$result")
         }
     }
 
     /**
-     * Сверка на старте процесса. iter65: возврат Wi-Fi отсюда УБРАН — его делает
-     * [com.example.voiceapp3.JitWatchdogService] (`CentralWatchdogService.onCreate` референса).
-     * Здесь — только сверка, если есть `jit_pedido`.
+     * Одна попытка сверки; автоматический service-start путь вызывает её только после 20-секундной
+     * задержки и повторяет, пока `jit_pedido` не будет снят успешной проверкой.
+     * Возврат Wi-Fi здесь отсутствует — его делает [com.example.voiceapp3.JitWatchdogService].
      */
     fun jitPendingVerify(context: Context, source: String = "process"): Boolean {
         val app = context.applicationContext
@@ -934,7 +982,7 @@ object AppPerformance {
      * три ключа префов (`jit_pedido`, `perf_auto_otimizar`, `jit_restaurar=wifi=X`), строка
      * `dalvik.vm.usejit -> X; reiniciando o framework` и ОДНА команда — литерал цепочки
      * (`svc wifi disable` → ожидание правил `oif wlan0` → `umount -l` монтирований `/data/app/` →
-     * `setprop dalvik.vm.usejit` → `setprop ctl.restart zygote`).
+     * runtime `setprop dalvik.vm.usejit` + `setprop dalvik.vm.usejitprofiles` → один restart).
      *
      * При успехе процесс погибает внутри вызова (рестарт фреймворка), и до `return` дело не
      * доходит. Если вернулись — рестарта не было (или транспорт ответил ошибкой): статус `PARTIAL`,
@@ -951,11 +999,13 @@ object AppPerformance {
             .onFailure { AppLog.w(TAG, "JIT_CLICK exception=${it.javaClass.simpleName}") }
             .getOrNull()
         val sent = click?.sent == true
-        val usejit = "setprop $PROP_USEJIT ${if (enabled) "true" else "false"}"
+        val enabledValue = if (enabled) "true" else "false"
+        val usejit = "setprop $PROP_USEJIT $enabledValue"
+        val profiles = "runtime profile saver"
         return listOf(
             ToolsStep(
                 step = "perf_zygote",
-                command = if (sent) "$usejit + setprop ctl.restart zygote (цепочка референса w0/la.run)"
+                command = if (sent) "$usejit + $profiles + setprop ctl.restart zygote (явный клик, runtime-only)"
                 else "нет: ${click?.refused ?: "exception"}",
                 startedAtMs = t0, finishedAtMs = System.currentTimeMillis(),
                 exitCode = if (sent) (click?.rc ?: -1) else 1,
