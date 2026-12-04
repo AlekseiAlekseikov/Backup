@@ -87,8 +87,9 @@ class Iter65JitAndroidTest {
     }
 
     @Test
-    fun clickThroughDualPrefsLeavesExactlyThreeKeysInEachStore() {
+    fun clickThroughDualPrefsPersistsRoundDueInEachStore() {
         JitMech.resetForTest()
+        val before = System.currentTimeMillis()
         val cps = MemPrefs(); val dps = MemPrefs()
         val wifi = object : JitMech.Wifi {
             override fun isEnabled(): Boolean? = true
@@ -100,8 +101,13 @@ class Iter65JitAndroidTest {
         }
         JitMech.click(JitMechAndroid.DualPrefs({ cps }, { dps }), wifi, shell, true) {}
         for (s in listOf(cps, dps)) {
-            assertEquals(setOf(JitMech.KEY_PEDIDO, JitMech.KEY_AUTO, JitMech.KEY_RESTAURAR), s.m.keys)
+            assertEquals(setOf(JitMech.KEY_PEDIDO, JitMech.KEY_AUTO, JitMech.KEY_RESTAURAR,
+                JitLearningPolicy.NEXT_ROUND_PREF), s.m.keys)
             assertEquals("wifi=1", s.m[JitMech.KEY_RESTAURAR])
+            val due = s.m[JitLearningPolicy.NEXT_ROUND_PREF]?.toString()?.toLongOrNull()
+            assertTrue("both preference copies schedule the first round in about two hours",
+                due != null && due - before in JitLearningPolicy.FIRST_ROUND_DELAY_MS..
+                    (JitLearningPolicy.FIRST_ROUND_DELAY_MS + 1_000L))
         }
         assertEquals(listOf(JitMech.chainScript(true)), sent)
     }
