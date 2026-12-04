@@ -5,9 +5,19 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /** iter67: автоматическое обучение ограничено реальным JIT, профилями, памятью и временем. */
 class Iter67JitLearningPolicyTest {
+
+    private fun body(source: String, name: String): String {
+        val start = source.indexOf("fun $name(")
+        assertTrue("function $name exists", start >= 0)
+        val ends = listOf(source.indexOf("\n    fun ", start + 1),
+            source.indexOf("\n    private fun ", start + 1)).filter { it >= 0 }
+        val end = ends.minOrNull() ?: source.length
+        return source.substring(start, end)
+    }
 
     @Test
     fun onlyRunsWhenPreferenceRuntimeAndMemoryAllAgree() {
@@ -72,5 +82,37 @@ class Iter67JitLearningPolicyTest {
         assertFalse(cmd.contains("force-stop"))
         assertNull(JitLearningPolicy.compileCommand("bad;touch /tmp/x", "speed-profile"))
         assertNull(JitLearningPolicy.compileCommand("com.example.safe", "everything"))
+    }
+
+    @Test
+    fun appPerformanceSchedulesOnlyAfterAnExplicitEnableAndUsesPersistedDueTime() {
+        val src = File("app/src/main/java/com/example/voiceapp3/tools/AppPerformance.kt").readText()
+        val toggle = body(src, "setAutoOptimize")
+        assertTrue(toggle.contains("jitApplyWithZygote(context, enabled)"))
+        assertTrue("the click return path schedules without a new button", toggle.contains("scheduleAutoJitRound("))
+        assertFalse("the old manual-only skip is gone", toggle.contains("zygote_restart_armed"))
+
+        val schedule = body(src, "scheduleAutoJitRound")
+        assertTrue(schedule.contains("isAutoOptimizeEnabled"))
+        assertTrue(schedule.contains("readJitLearningRuntime"))
+        assertTrue(schedule.contains("JitLearningPolicy.firstDueAt"))
+        assertTrue(schedule.contains("JitLearningPolicy.NEXT_ROUND_PREF"))
+        assertTrue(schedule.contains("BgWorker.postDelayed"))
+    }
+
+    @Test
+    fun automaticRunnerChecksMemoryAndRuntimeAndCompilesOnlyProfiledPackages() {
+        val src = File("app/src/main/java/com/example/voiceapp3/tools/AppPerformance.kt").readText()
+        val runner = body(src, "runAutoJitRound")
+        assertTrue(runner.contains("isAutoOptimizeEnabled"))
+        assertTrue(runner.contains("readJitLearningRuntime"))
+        assertTrue(runner.contains("readMemAvailableKb"))
+        assertTrue(runner.contains("JitLearningPolicy.canRunAutoRound"))
+        assertTrue(runner.contains("JitLearningPolicy.profileQueryCommand"))
+        assertTrue(runner.contains("JitLearningPolicy.packagesWithProfiles"))
+        assertTrue(runner.contains("jitRoundSteps"))
+        assertFalse("never force-stop an app", runner.contains("am force-stop"))
+        assertTrue("manual and automatic compile share safe package validation",
+            body(src, "jitRoundSteps").contains("JitLearningPolicy.compileCommand"))
     }
 }
