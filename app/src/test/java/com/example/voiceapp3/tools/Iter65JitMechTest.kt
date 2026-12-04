@@ -154,8 +154,8 @@ class Iter65JitMechTest {
         assertEquals(1, c.count { it.startsWith("ip rule show") })
         assertEquals(0, c.count { it.startsWith("sleep") })
         assertEquals("setprop ctl.restart zygote", c.last())
-        assertEquals(listOf("setprop dalvik.vm.usejit true", "setprop ctl.restart zygote"),
-            c.filter { it.startsWith("setprop") })
+        assertEquals(listOf("setprop dalvik.vm.usejit true", "setprop dalvik.vm.usejitprofiles true",
+            "setprop ctl.restart zygote"), c.filter { it.startsWith("setprop") })
     }
 
     @Test
@@ -164,7 +164,8 @@ class Iter65JitMechTest {
         assertEquals(20, c.count { it.startsWith("ip rule show") })
         assertEquals(20, c.count { it == "sleep 1" })
         assertEquals(1, c.count { it == "setprop ctl.restart zygote" })
-        assertEquals("setprop dalvik.vm.usejit false", c[c.size - 2])
+        assertEquals("setprop dalvik.vm.usejit false", c[c.size - 3])
+        assertEquals("setprop dalvik.vm.usejitprofiles false", c[c.size - 2])
         assertEquals("setprop ctl.restart zygote", c.last())
     }
 
@@ -197,9 +198,9 @@ class Iter65JitMechTest {
 
     @Test
     fun verdictTable() {
-        // (pedido, getprop, maps) → ok, как `w0/r7`.
+        // (pedido, getprop, maps) → ok; enabled+unknown maps остаётся неподтверждённым.
         val t = listOf(
-            Triple(true, true, true) to true, Triple(true, true, null) to true,
+            Triple(true, true, true) to true, Triple(true, true, null) to null,
             Triple(true, true, false) to false, Triple(true, false, true) to false,
             Triple(true, false, null) to false, Triple(true, false, false) to false,
             Triple(false, false, true) to true, Triple(false, false, null) to true,
@@ -350,7 +351,8 @@ class Iter65JitMechTest {
     fun verifyCacheWithoutExecIsNotApplied() {
         val prefs = MemPrefs().apply { m["jit_pedido"] = true }
         val v = JitMech.verify(prefs, FakeShell { 0 to "true" }, { rwMaps }, ::log)
-        assertEquals(false, v.ok); assertTrue(v.notApplied); assertFalse(prefs.contains("jit_pedido"))
+        assertEquals(false, v.ok); assertTrue(v.notApplied)
+        assertTrue("negative evidence does not erase the owner's request", prefs.contains("jit_pedido"))
     }
 
     @Test
