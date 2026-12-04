@@ -194,7 +194,7 @@ dependencies {
         exclude(group = "net.java.dev.jna", module = "jna")
     }
     implementation("com.airbnb.android:lottie:6.0.0")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:latest.release")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
     implementation("com.google.code.gson:gson:2.10.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
