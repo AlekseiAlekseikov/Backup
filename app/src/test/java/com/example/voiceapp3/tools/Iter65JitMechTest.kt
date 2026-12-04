@@ -223,12 +223,18 @@ class Iter65JitMechTest {
     // ─────────── 1. клик ───────────
 
     @Test
-    fun clickWritesThreeKeysLogsAndSendsOneCommand() {
+    fun clickWritesPrefsAndSchedulesFirstRound() {
         val prefs = MemPrefs(); val wifi = FakeWifi(true)
         val shell = FakeShell { 0 to "" }
+        val before = System.currentTimeMillis()
         val r = JitMech.click(prefs, wifi, shell, want = true, log = ::log)
-        assertEquals(mapOf<String, Any>("jit_pedido" to true, "perf_auto_otimizar" to true,
-            "jit_restaurar" to "wifi=1"), prefs.m)
+        assertEquals(true, prefs.m["jit_pedido"])
+        assertEquals(true, prefs.m["perf_auto_otimizar"])
+        assertEquals("wifi=1", prefs.m["jit_restaurar"])
+        assertEquals(4, prefs.m.size)
+        val due = prefs.m[JitLearningPolicy.NEXT_ROUND_PREF]?.toString()?.toLongOrNull()
+        assertTrue("first speed-profile round is due after about two hours",
+            due != null && due - before in JitLearningPolicy.FIRST_ROUND_DELAY_MS..(JitLearningPolicy.FIRST_ROUND_DELAY_MS + 1_000L))
         assertTrue(lines.contains("dalvik.vm.usejit -> true; reiniciando o framework"))
         assertEquals(listOf(JitMech.chainScript(true) to 40_000), shell.calls)
         assertTrue(r.sent && r.prefsOk)
@@ -236,11 +242,12 @@ class Iter65JitMechTest {
     }
 
     @Test
-    fun clickOffWithWifiUnreadableSavesWifi0() {
-        val prefs = MemPrefs()
+    fun clickOffWithWifiUnreadableSavesWifi0AndClearsRoundSchedule() {
+        val prefs = MemPrefs().apply { m[JitLearningPolicy.NEXT_ROUND_PREF] = "123" }
         JitMech.click(prefs, FakeWifi(null), FakeShell { 0 to "" }, want = false, log = ::log)
         assertEquals("wifi=0", prefs.m["jit_restaurar"])
         assertEquals(false, prefs.m["jit_pedido"])
+        assertFalse(prefs.contains(JitLearningPolicy.NEXT_ROUND_PREF))
         assertTrue(lines.contains("dalvik.vm.usejit -> false; reiniciando o framework"))
     }
 
