@@ -1,14 +1,15 @@
 package com.example.voiceapp3.tools
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
 /**
- * JIT не пишет `persist.dalvik.vm.usejit`, `persist.sys.dalvik.vm.usejit`, `dalvik.vm.usejitprofiles`.
- * В референсе есть ровно `setprop dalvik.vm.usejit <bool>`; остатки прежних версий на ГУ только
- * читаются и требуют решения владельца.
+ * JIT не пишет persist-свойства и не меняет систему на старте. Единственное разрешённое
+ * `dalvik.vm.usejitprofiles` — runtime-запись в цепочке явного JIT-клика (iter67); прочие
+ * механизмы обучения по-прежнему не включают её сами.
  */
 class JitNoPersistTest {
 
@@ -32,11 +33,13 @@ class JitNoPersistTest {
     }
 
     @Test
-    fun chainHasSinglePropertyWrite() {
-        val script = JitMech.chainScript(true)   // iter65: литерал референса
+    fun chainAllowsOnlyClickTimeRuntimeProperties() {
+        val script = JitMech.chainScript(true)
         assertTrue(script.contains("setprop dalvik.vm.usejit true"))
-        assertFalse(script.contains("persist."))
-        assertFalse(script.contains("usejitprofiles"))
+        assertTrue(script.contains("setprop dalvik.vm.usejitprofiles true"))
+        assertEquals(1, Regex("setprop dalvik\\.vm\\.usejitprofiles true").findAll(script).count())
+        assertFalse("persistent JIT remains forbidden", script.contains("persist."))
+        assertFalse("no /system mutation", script.contains("prop.default") || script.contains("remount"))
     }
 
     @Test
