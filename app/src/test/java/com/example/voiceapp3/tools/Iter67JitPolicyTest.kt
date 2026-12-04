@@ -2,6 +2,7 @@ package com.example.voiceapp3.tools
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -39,9 +40,9 @@ class Iter67JitPolicyTest {
 
     @Test
     fun enabledRequestNeedsAnExecutableJitMapBeforeItIsConfirmed() {
-        assertFalse("missing map is not success", JitMech.verdictOk(true, true, null))
-        assertFalse("non-executable map is not success", JitMech.verdictOk(true, true, false))
-        assertTrue("readable executable map confirms enabled JIT", JitMech.verdictOk(true, true, true))
+        assertNull("missing map is unknown, not success or confirmed failure", JitMech.verdictOk(true, true, null))
+        assertEquals(false, JitMech.verdictOk(true, true, false))
+        assertEquals(true, JitMech.verdictOk(true, true, true))
     }
 
     @Test
@@ -53,7 +54,7 @@ class Iter67JitPolicyTest {
         val noMap = JitMech.verify(prefs, object : JitMech.Shell {
             override fun exec(command: String, timeoutMs: Int) = 0 to "true"
         }, { null }, {})
-        assertFalse("unknown map cannot clear the request", noMap.ok == true)
+        assertNull("unknown map cannot confirm the request", noMap.ok)
         assertFalse(noMap.pedidoRemoved)
         assertTrue(prefs.contains(JitMech.KEY_PEDIDO))
 
