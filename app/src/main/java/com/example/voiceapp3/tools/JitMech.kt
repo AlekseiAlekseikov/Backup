@@ -71,9 +71,9 @@ object JitMech {
     // ─────────────────────────── 1. цепочка: литерал `w0/la` ───────────────────────────
 
     /**
-     * Текст `w0/la.run` case 0 после `o2.m.V` (= `trimIndent`). Исходный литерал в DEX — 392 символа
-     * (с отступами); после `trimIndent` уходит 298 символов для `true`, 299 для `false`.
-     * Меняется ТОЛЬКО значение `usejit`. Ни одной команды сверх литерала.
+     * Безопасная click-chain: DEX-порядок шагов сохранён; iter67 добавляет runtime-свойство
+     * `usejitprofiles` рядом с `usejit`, только внутри явного клика, до единственного рестарта.
+     * Никаких persist-записей, `/system`-изменений или boot-time применения.
      */
     fun chainScript(want: Boolean): String =
         "svc wifi disable\n" +
@@ -86,6 +86,7 @@ object JitMech {
             "  umount -l \"\$_m\" 2>/dev/null\n" +
             "done\n" +
             "setprop dalvik.vm.usejit " + (if (want) "true" else "false") + "\n" +
+            "setprop dalvik.vm.usejitprofiles " + (if (want) "true" else "false") + "\n" +
             "setprop ctl.restart zygote"
 
     // ─────────────────────────── снимок сети ───────────────────────────
@@ -256,9 +257,15 @@ object JitMech {
         }
     }
 
-    /** `w0/r7`: `ok = (pedido == getprop) && (!pedido || maps != FALSE)`. */
-    fun verdictOk(pedido: Boolean, getprop: Boolean, maps: Boolean?): Boolean =
-        pedido == getprop && (!pedido || maps != false)
+    /**
+     * Успех — фактическое свойство совпало с запросом и, для JIT on, карта содержит
+     * исполняемый кэш. Отсутствие/нечитаемость карты — `null` (ещё не проверено), не успех.
+     */
+    fun verdictOk(pedido: Boolean, getprop: Boolean, maps: Boolean?): Boolean? {
+        if (pedido != getprop) return false
+        if (!pedido) return true
+        return maps
+    }
 
     /** `getprop` прочитан: rc 0 и ровно `true`/`false`. Иначе — `null` (не «false»). */
     fun parseGetprop(rc: Int, out: String): Boolean? = when {
@@ -273,7 +280,7 @@ object JitMech {
         val maps: Boolean?,
         val pedido: Boolean?,
         val ok: Boolean?,
-        /** `master_perf_jit_not_applied`: только `pedido == true` и не ok (как `if (ok || !z5) return`). */
+        /** `pedido == true` и есть подтверждённое отрицание; неизвестная карта не считается отказом. */
         val notApplied: Boolean,
         val pedidoRemoved: Boolean,
         val skipped: String?
@@ -290,9 +297,10 @@ object JitMech {
     }
 
     /**
-     * `w0/bb` + `w0/r7`. Тумблер рисуется по [Verify.getprop]. `jit_pedido` снимается после сверки.
-     * Отличия от референса (обоснованы в сравнении): сверка не идёт, пока в этом процессе клик в
-     * полёте, и откладывается, если `getprop` не прочитан.
+     * `w0/bb` + `w0/r7`. Тумблер рисуется по [Verify.getprop]. `jit_pedido` снимается только после
+     * успешной сверки запроса с runtime-свойством и (для JIT on) исполняемой картой кэша. Если
+     * факт или карта неизвестны либо факт не совпал — запрос сохраняется для следующей проверки.
+     * Сверка не идёт, пока в этом процессе клик в полёте.
      */
     fun verify(prefs: Prefs, shell: Shell, maps: () -> String?, log: (String) -> Unit): Verify {
         val (rc, out) = runCatching { shell.exec(GETPROP_CMD, GETPROP_TIMEOUT_MS) }
@@ -309,12 +317,17 @@ object JitMech {
                 "($KEY_PEDIDO остаётся до чтения)")
             return Verify(null, cache, null, null, false, false, "getprop_unread")
         }
-        val pedido = prefs.getBool(KEY_PEDIDO) ?: false
+        val pedido = prefs.getBool(KEY_PEDIDO)
+        if (pedido == null) {
+            log("JIT_VERIFY skipped reason=pedido_unread ($KEY_PEDIDO остаётся до чтения)")
+            return Verify(getprop, cache, null, null, false, false, "pedido_unread")
+        }
         val ok = verdictOk(pedido, getprop, cache)
         log("JIT pedido=$pedido getprop=$getprop code-cache-executavel=$cache")
-        val removed = prefs.remove(KEY_PEDIDO)
-        val notApplied = !ok && pedido
-        log("JIT_VERIFY ok=$ok not_applied=$notApplied pedido_removed=$removed")
+        val removed = if (ok == true) prefs.remove(KEY_PEDIDO) else false
+        val notApplied = ok == false && pedido
+        log("JIT_VERIFY ok=${ok ?: "unknown"} not_applied=$notApplied pedido_removed=$removed " +
+            "pedido_retained=${ok != true}")
         return Verify(getprop, cache, pedido, ok, notApplied, removed, null)
     }
 }
