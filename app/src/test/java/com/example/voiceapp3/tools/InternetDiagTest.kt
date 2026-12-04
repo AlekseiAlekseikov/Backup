@@ -276,7 +276,8 @@ class InternetDiagTest {
         assertTrue("в фоне", fn.contains("BgWorker.post") && fn.contains("assertNotMain"))
         assertTrue("независимые ошибки", fn.contains("JitMountDiag.collect") && fn.contains("InternetDiag.collect"))
         assertFalse("не зависит от JIT-клика", fn.contains("JitOp.click"))
-        assertTrue("одна попытка за процесс", fn.contains("diagAttempted.compareAndSet(false, true)"))
+        assertTrue("один внешний запрос за процесс", fn.contains("diagRequestGate.submit"))
+        assertTrue("runner и его повторы остаются в принятом запросе", fn.contains("scheduleDiagOnce("))
     }
 
     @Test

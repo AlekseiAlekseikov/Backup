@@ -53,8 +53,8 @@ object JitNet {
 
     // ─────────────────────────── одноразовая read-only диагностика ───────────────────────────
 
-    /** Процессный флаг: право на попытку уже занято (вход в диагностику один раз за процесс). */
-    private val diagAttempted = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** Один внешний запрос на процесс; его runner владеет всеми ограниченными повторами. */
+    private val diagRequestGate = JitRef.DiagRequestGate()
 
     /**
      * §5.2 iter41: попытки сбора (не более двух за процесс) и ФАКТ успешного завершения.
@@ -99,9 +99,10 @@ object JitNet {
     /**
      * Одноразовая **read-only** диагностика: монтирования ([JitMountDiag]) и сеть ([InternetDiag]).
      *
-     * Требования, которые здесь соблюдены: запуск в фоне (не UI-поток), не чаще одной попытки за
-     * процесс, без удержания рабочего потока ожиданием канала, без кнопок, без связи с кликом JIT,
-     * без единой изменяющей команды. У каждой части свои метки `*_BEGIN/_SECTION/_DATA/_END` и
+     * Требования: один внешний запрос на процесс (дубли не создают второй runner); его внутренние
+     * ограниченные повторы остаются разрешены. Сбор уходит в фон, не ждёт канал блокирующе и не
+     * связан с кнопками или кликом JIT. Изменяющих команд нет. У каждой части свои метки
+     * `*_BEGIN/_SECTION/_DATA/_END` и
      * свои ошибки: провал одной не рушит вторую.
      *
      * Готовность канала: если он ещё не готов, ставится ОДИН обработчик существующего события
@@ -119,16 +120,24 @@ object JitNet {
         delayMs: Long = 0L,
         netInfo: InternetDiag.NetInfo? = null
     ) {
-        // §4.2 iter44: одиночный флаг больше не «сжигает» диагностику навсегда. Раньше вторая
-        // попытка после события готовности канала молча ничего не делала. Теперь повторный вход
-        // запрещён только когда сбор УЖЕ завершён; число реальных сборов по-прежнему ограничено
-        // ([JitRef.DiagOnce], 2 запуска на процесс).
-        if (!markDiagAttempted() && diagOnce.completedNow()) {
-            AppLog.i(TAG, "DIAG source=$source status=skipped why=already_completed " +
-                "runs=${diagOnce.runsUsed()}/${diagOnce.maxRunsAllowed()} " +
-                "(сбор уже дал результат: повторный не нужен)")
-            return
+        val accepted = diagRequestGate.submit {
+            scheduleDiagOnce(app, source, delayMs, netInfo)
         }
+        if (!accepted) {
+            val why = if (diagOnce.completedNow()) "already_completed" else "duplicate_request"
+            AppLog.i(TAG, "DIAG source=$source status=skipped why=$why " +
+                "runs=${diagOnce.runsUsed()}/${diagOnce.maxRunsAllowed()} " +
+                "(первый запрос уже принят; повторный не создаёт второй планировщик)")
+        }
+    }
+
+    /** Set up one request; its existing runner owns any bounded retries. */
+    private fun scheduleDiagOnce(
+        app: Context,
+        source: String,
+        delayMs: Long,
+        netInfo: InternetDiag.NetInfo?
+    ) {
         val appVersion = runCatching {
             app.packageManager.getPackageInfo(app.packageName, 0).versionName
         }.getOrNull() ?: "unknown"
@@ -477,12 +486,12 @@ object JitNet {
     /** Только для тестов: состояние ограничителя. */
     internal fun eventSnapshotsUsedForTest(): Int = eventSnaps.used()
 
-    /** Занять единственную попытку сбора в этом процессе (одноразовый флаг, без повторов). */
-    internal fun markDiagAttempted(): Boolean = diagAttempted.compareAndSet(false, true)
+    /** Тестовый seam: занять единственный внешний запрос диагностики в этом процессе. */
+    internal fun markDiagAttempted(): Boolean = diagRequestGate.claim()
 
     /** Только для тестов: сбросить процессные флаги одноразового сбора. */
     internal fun resetDiagForTest() {
-        diagAttempted.set(false)
+        diagRequestGate.resetForTest()
         diagOnce = JitRef.DiagOnce(2)
     }
 

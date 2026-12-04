@@ -8,8 +8,8 @@ package com.example.voiceapp3.tools
  *  • факт `getprop dalvik.vm.usejit` для панели ([Prop], [PropFact], [parseProp]) и положение
  *    тумблера по факту ([confirmedState], [switchPosition], [switchUpdate]);
  *  • интерфейс shell для диагностики ([JitShell]) и read-only диагностика сети/монтирований,
- *    событийные и TTL-снимки ([EventSnapshots], [DiagReport], [DiagRunner], [TtlSnapshotFlow],
- *    [DiagOnce]) — они ничего не пишут и в клике JIT не участвуют.
+ *    событийные и TTL-снимки ([EventSnapshots], [DiagReport], [DiagRunner], [DiagRequestGate],
+ *    [TtlSnapshotFlow], [DiagOnce]) — они ничего не пишут и в клике JIT не участвуют.
  * Прежние claim/lock/библиотека, маркер операции, пары CPS/DPS, разблокировка, решение о
  * возврате сети и скрипт-файл цепочки удалены (см. docs/agent/REPORT_1.0.65.md).
  */
@@ -560,6 +560,27 @@ object JitRef {
         }
 
         fun resetForTest() = synchronized(lock) { current = null; counter = 0 }
+    }
+
+    /**
+     * Process-level admission gate for the startup diagnostic request. A single accepted request
+     * owns its bounded retries; a duplicate caller must not create another runner or consume the
+     * retry budget a second time.
+     */
+    class DiagRequestGate {
+        private val requested = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /** Execute setup only for the first request; return false for every duplicate. */
+        fun submit(schedule: () -> Unit): Boolean {
+            if (!requested.compareAndSet(false, true)) return false
+            schedule()
+            return true
+        }
+
+        /** Claim without executing setup (used by the legacy one-shot test seam). */
+        fun claim(): Boolean = requested.compareAndSet(false, true)
+
+        fun resetForTest() { requested.set(false) }
     }
 
     class DiagOnce(private val maxRuns: Int = 2) {

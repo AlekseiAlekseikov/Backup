@@ -40,4 +40,33 @@ class Iter67NetworkDiagRecoveryTest {
             call.contains("netInfo = com.example.voiceapp3.tools.NetInfoAndroid(applicationContext)"))
         assertFalse("old 20-second startup timing is gone", call.contains("20_000L"))
     }
+
+    @Test
+    fun duplicateStartupRequestsScheduleOnlyOneDiagnosticRunner() {
+        val gate = JitRef.DiagRequestGate()
+        val scheduled = mutableListOf<String>()
+
+        assertTrue("first startup request is accepted", gate.submit { scheduled += "first" })
+        assertFalse("duplicate request is rejected even before collection completes",
+            gate.submit { scheduled += "duplicate" })
+        assertEquals("duplicate must not enqueue another runner", listOf("first"), scheduled)
+
+        val candidates = listOf(
+            File("app/src/main/java/com/example/voiceapp3/tools/JitNet.kt"),
+            File("src/main/java/com/example/voiceapp3/tools/JitNet.kt")
+        )
+        val src = candidates.firstOrNull { it.isFile }?.readText()
+            ?: error("JitNet.kt not found from ${File(".").absolutePath}")
+        val entryStart = src.indexOf("fun requestDiagOnce(")
+        val setupStart = src.indexOf("private fun scheduleDiagOnce(", entryStart)
+        assertTrue("request entry point is present", entryStart >= 0)
+        assertTrue("scheduler setup is separate from the entry point", setupStart > entryStart)
+        val entry = src.substring(entryStart, setupStart)
+        assertTrue("production entry uses the tested single-shot gate",
+            entry.contains("diagRequestGate.submit"))
+        assertTrue("duplicate before completion has an explicit reason",
+            entry.contains("duplicate_request"))
+        assertTrue("accepted request alone constructs the runner",
+            entry.contains("scheduleDiagOnce(app, source, delayMs, netInfo)"))
+    }
 }

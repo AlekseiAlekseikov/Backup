@@ -261,9 +261,11 @@ class JitMountDiagTest {
         assertTrue("готовность канала проверяется без блокирующего ожидания",
             fn.contains("isChannelReady") && !fn.contains("awaitReady"))
         assertTrue("одноразовый обработчик события готовности", fn.contains("onChannelReadyOnce"))
-        // §5.2 iter41: вход один раз за процесс (`markDiagAttempted`), а сами попытки сбора
-        // ограничены и учитываются отдельно (`JitRef.DiagOnce`).
-        assertTrue("вход один раз за процесс", fn.contains("markDiagAttempted()"))
+        // Один внешний запрос на процесс проходит через общий admission gate; ограниченные
+        // внутренние попытки сбора по-прежнему учитываются отдельно (`JitRef.DiagOnce`).
+        assertTrue("вход через однократный gate", fn.contains("diagRequestGate.submit"))
+        assertTrue("планировщик создаётся внутри принятого запроса",
+            fn.contains("scheduleDiagOnce(app, source, delayMs, netInfo)"))
         assertTrue("успех фиксируется по факту завершения", fn.contains("diagOnce.finish("))
         assertTrue("число попыток ограничено", fn.contains("diagOnce.tryRun()"))
         assertTrue("честный статус при неготовом канале", fn.contains("channel_not_ready"))
