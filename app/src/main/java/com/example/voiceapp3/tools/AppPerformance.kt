@@ -207,30 +207,24 @@ object AppPerformance {
                 )
             )
 
-            // iter33p (1.0.61): механизм референса — только `dalvik.vm.usejit` + рестарт zygote по
-            // клику. Persist-свойства JIT (`persist.dalvik.vm.usejit`, `persist.sys.dalvik.vm.usejit`)
-            // НЕ пишутся (в `w0/la.run` их нет), boot-backfill удалён.
+            // v67: click-chain выставляет runtime `usejit` и `usejitprofiles` перед одним restart.
+            // Persist-свойства JIT не пишутся; boot-time применения нет.
             val zygotePatch = jitApplyWithZygote(context, enabled)
             steps.addAll(zygotePatch)
 
-            if (enabled) {
-                // iter33n-fix1 §2: «раунд оптимизации» ПОСЛЕ рестарта фреймворка бессмыслен —
-                // процесс всё равно умирает через несколько секунд, компиляция оборвётся на
-                // середине и оставит мусор в логе. Пропускаем честной строкой.
-                AppLog.i(TAG, "JIT_ROUND skipped reason=zygote_restart_armed mode=$JIT_ROUND_MODE " +
-                    "(тумблер JIT перезапускает фреймворк — раунд запускается отдельной кнопкой)")
-                steps.add(
-                    ToolsStep(
-                        step = "jit_round_skip",
-                        command = "cmd package compile -m $JIT_ROUND_MODE <pkg>",
-                        startedAtMs = now,
-                        finishedAtMs = System.currentTimeMillis(),
-                        exitCode = 0,
-                        stdout = "JIT_ROUND skipped reason=zygote_restart_armed",
-                        status = ToolsStep.Status.OK
-                    )
-                )
-            }
+            steps.add(ToolsStep(
+                step = "jit_round_schedule",
+                command = if (enabled) "через ~2 ч speed-profile по накопленным профилям; затем ежедневно"
+                    else "отложенные раунды отключены вместе с JIT",
+                startedAtMs = now, finishedAtMs = System.currentTimeMillis(), exitCode = 0,
+                expected = "pref=on, runtime usejit+profiles=true, MemAvailable>=350 MiB, профиль непустой",
+                actual = if (enabled) "schedule_after_channel_recovery; no force-stop"
+                    else "cancelled_on_explicit_disable",
+                status = ToolsStep.Status.OK
+            ))
+            // Возврат после отключения Wi-Fi — только после окна восстановления; при успешном
+            // рестарте zygote этот процесс погибает и новый запуск спланирует тот же due из prefs.
+            scheduleAutoJitRoundAfterClick(context, "jit_click_return")
 
             return ToolsResult(
                 action = "settings.perfJit",
@@ -501,6 +495,9 @@ object AppPerformance {
     internal const val JIT_ROUND_MODE = "speed-profile"
     internal const val JIT_FULL_MODE = "speed"
 
+    private val jitAutoRoundScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val jitAutoRoundGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+
     /**
      * iter33j §4.2 — «раунд оптимизации» по модели референса (`rodada de otimizacao`,
      * `OTIMIZAR_PELO_PERFIL`): поочерёдная компиляция приложений
@@ -511,7 +508,8 @@ object AppPerformance {
      * разом) больше не используется: долго и непредсказуемо на ГУ.
      */
     internal fun jitRoundSteps(context: Context, mode: String, packages: List<String>?): List<ToolsStep> {
-        val pkgs = packages ?: getKeepAliveApps(context)
+        val pkgs = (packages ?: getKeepAliveApps(context)).distinct()
+            .filter(JitLearningPolicy::isValidPackage)
         val out = mutableListOf<ToolsStep>()
         if (pkgs.isEmpty()) {
             val t = System.currentTimeMillis()
@@ -527,9 +525,9 @@ object AppPerformance {
             return out
         }
         for (pkg in pkgs) {
+            val compileCmd = JitLearningPolicy.compileCommand(pkg, mode) ?: continue
             val t0 = System.currentTimeMillis()
-            val r = runCatching { runSuCommand("cmd package compile -m $mode $pkg 2>&1") }
-                .getOrNull()
+            val r = runCatching { runSuCommand("$compileCmd 2>&1") }.getOrNull()
             val dt = System.currentTimeMillis() - t0
             val text = (r?.output ?: "").trim()
             val ok = text.contains("Success", ignoreCase = true) && !text.contains("Error", ignoreCase = true)
@@ -538,7 +536,7 @@ object AppPerformance {
             AppLog.i(TAG, line)
             out.add(ToolsStep(
                 step = "jit_round_$pkg",
-                command = "cmd package compile -m $mode $pkg",
+                command = compileCmd,
                 startedAtMs = t0, finishedAtMs = System.currentTimeMillis(),
                 exitCode = r?.exitCode ?: 1,
                 expected = "Success",
@@ -556,6 +554,241 @@ object AppPerformance {
         BgWorker.assertNotMain("AppPerformance.jitRound")
         val steps = jitRoundSteps(context, JIT_ROUND_MODE, null)
         return ToolsResult("perf.jitRound", "Раунд оптимизации (speed-profile)", steps)
+    }
+
+    private fun invalidateJitAutoRoundSchedule(source: String) {
+        val generation = jitAutoRoundGeneration.incrementAndGet()
+        jitAutoRoundScheduled.set(false)
+        AppLog.i(TAG, "JIT_AUTO_ROUND invalidated source=$source generation=$generation")
+    }
+
+    /** Click-chain may have taken Wi-Fi/ADB down; its returned path waits the same 20 s window. */
+    private fun scheduleAutoJitRoundAfterClick(context: Context, source: String) {
+        val app = context.applicationContext
+        val generation = jitAutoRoundGeneration.get()
+        AppLog.i(TAG, "JIT_AUTO_ROUND post_click_check source=$source delay_ms=$JIT_VERIFY_INITIAL_DELAY_MS")
+        runCatching {
+            BgWorker.postDelayed("AppPerformance.jitAutoRoundAfterClick", JIT_VERIFY_INITIAL_DELAY_MS) {
+                if (generation != jitAutoRoundGeneration.get()) {
+                    AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=stale_click_schedule source=$source")
+                } else {
+                    scheduleAutoJitRound(app, source)
+                }
+            }
+        }.onFailure { AppLog.w(TAG, "JIT_AUTO_ROUND schedule_failed source=$source") }
+    }
+
+    /** Persist and schedule the first (+2 h) or next daily speed-profile round. */
+    private fun scheduleAutoJitRound(context: Context, source: String) {
+        val app = context.applicationContext
+        if (!isAutoOptimizeEnabled(app)) {
+            AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=pref_off source=$source")
+            return
+        }
+        if (!jitAutoRoundScheduled.compareAndSet(false, true)) {
+            AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=already_scheduled source=$source")
+            return
+        }
+        val generation = jitAutoRoundGeneration.get()
+        val now = System.currentTimeMillis()
+        val storedDue = runCatching {
+            Prefs2.getString(app, JitLearningPolicy.NEXT_ROUND_PREF)?.toLongOrNull()
+        }.getOrNull()
+        val dueAt = JitLearningPolicy.firstDueAt(now, storedDue)
+        if (storedDue == null || storedDue <= 0L) {
+            val saved = runCatching {
+                Prefs2.putString(app, JitLearningPolicy.NEXT_ROUND_PREF, dueAt.toString())
+            }.getOrDefault(false)
+            if (!saved) AppLog.w(TAG, "JIT_AUTO_ROUND due_save_failed source=$source")
+        }
+
+        val runtime = readJitLearningRuntime()
+        if (generation != jitAutoRoundGeneration.get()) return
+        when {
+            !isAutoOptimizeEnabled(app) -> finishAutoJitRoundSchedule(generation, source, "pref_off")
+            runtime == null || runtime.useJit == null || runtime.useJitProfiles == null -> {
+                AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=runtime_unknown source=$source " +
+                    "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
+                scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
+            }
+            runtime.useJit != true || runtime.useJitProfiles != true -> {
+                AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=runtime_off source=$source " +
+                    "usejit=${runtime.useJit} profiles=${runtime.useJitProfiles}")
+                finishAutoJitRoundSchedule(generation, source, "runtime_off")
+            }
+            else -> {
+                val delay = JitLearningPolicy.delayUntil(now, dueAt)
+                AppLog.i(TAG, "JIT_AUTO_ROUND scheduled source=$source due_at=$dueAt delay_ms=$delay " +
+                    "interval=first_2h_then_daily mem_min_kb=${JitLearningPolicy.MIN_MEM_AVAILABLE_KB}")
+                scheduleAutoJitRoundTask(app, source, generation, delay)
+            }
+        }
+    }
+
+    private fun scheduleAutoJitRoundTask(app: Context, source: String, generation: Long, delayMs: Long) {
+        if (generation != jitAutoRoundGeneration.get()) return
+        val scheduled = runCatching {
+            BgWorker.postDelayed("AppPerformance.jitAutoRound", delayMs) {
+                if (generation != jitAutoRoundGeneration.get()) {
+                    AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=stale_schedule source=$source")
+                } else {
+                    runAutoJitRound(app, source, generation)
+                }
+            }
+        }.isSuccess
+        if (!scheduled) {
+            finishAutoJitRoundSchedule(generation, source, "schedule_failed")
+            AppLog.w(TAG, "JIT_AUTO_ROUND schedule_failed source=$source delay_ms=$delayMs")
+        }
+    }
+
+    private fun runAutoJitRound(app: Context, source: String, generation: Long) {
+        if (generation != jitAutoRoundGeneration.get()) return
+        if (!isAutoOptimizeEnabled(app)) {
+            finishAutoJitRoundSchedule(generation, source, "pref_off")
+            AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=pref_off source=$source")
+            return
+        }
+        val runtime = readJitLearningRuntime()
+        if (generation != jitAutoRoundGeneration.get()) return
+        if (runtime == null || runtime.useJit == null || runtime.useJitProfiles == null) {
+            AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=runtime_unknown source=$source " +
+                "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
+            scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
+            return
+        }
+        if (runtime.useJit != true || runtime.useJitProfiles != true) {
+            AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=runtime_off source=$source " +
+                "usejit=${runtime.useJit} profiles=${runtime.useJitProfiles}")
+            finishAutoJitRoundSchedule(generation, source, "runtime_off")
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val storedDue = runCatching {
+            Prefs2.getString(app, JitLearningPolicy.NEXT_ROUND_PREF)?.toLongOrNull()
+        }.getOrNull()
+        val dueAt = JitLearningPolicy.firstDueAt(now, storedDue)
+        if (storedDue == null || storedDue <= 0L) {
+            val saved = runCatching {
+                Prefs2.putString(app, JitLearningPolicy.NEXT_ROUND_PREF, dueAt.toString())
+            }.getOrDefault(false)
+            if (!saved) AppLog.w(TAG, "JIT_AUTO_ROUND due_save_failed source=$source")
+        }
+        val dueDelay = JitLearningPolicy.delayUntil(now, dueAt)
+        if (dueDelay > 0L) {
+            AppLog.i(TAG, "JIT_AUTO_ROUND not_due source=$source delay_ms=$dueDelay")
+            scheduleAutoJitRoundTask(app, source, generation, dueDelay)
+            return
+        }
+
+        val packages = getKeepAliveApps(app).distinct().filter(JitLearningPolicy::isValidPackage)
+        if (packages.isEmpty()) {
+            AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=empty_package_list source=$source")
+            scheduleNextDailyJitRound(app, source, generation, "empty_package_list")
+            return
+        }
+        val profileCommand = JitLearningPolicy.profileQueryCommand(packages)
+        if (profileCommand == null) {
+            AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=no_valid_packages source=$source")
+            scheduleNextDailyJitRound(app, source, generation, "no_valid_packages")
+            return
+        }
+        val (profileRc, profileOutput) = runCatching { AdbClient.execute(profileCommand, 12_000) }
+            .getOrElse { -1 to "" }
+        if (profileRc != 0) {
+            AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=profile_query_failed source=$source rc=$profileRc " +
+                "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
+            scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
+            return
+        }
+        val profiled = JitLearningPolicy.packagesWithProfiles(packages, profileOutput)
+        AppLog.i(TAG, "JIT_AUTO_ROUND profile_gate source=$source requested=${packages.size} " +
+            "eligible=${profiled.size} packages=${profiled.joinToString(",").ifEmpty { "none" }}")
+        if (profiled.isEmpty()) {
+            AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=no_nonempty_profiles source=$source")
+            scheduleNextDailyJitRound(app, source, generation, "no_nonempty_profiles")
+            return
+        }
+
+        val runtimeNow = readJitLearningRuntime()
+        if (generation != jitAutoRoundGeneration.get()) return
+        val memAvailableKb = readMemAvailableKb()
+        if (!JitLearningPolicy.canRunAutoRound(isAutoOptimizeEnabled(app), runtimeNow, memAvailableKb)) {
+            when {
+                !isAutoOptimizeEnabled(app) -> finishAutoJitRoundSchedule(generation, source, "pref_off_before_compile")
+                runtimeNow == null || runtimeNow.useJit == null || runtimeNow.useJitProfiles == null -> {
+                    AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=runtime_unknown_before_compile source=$source " +
+                        "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
+                    scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
+                }
+                runtimeNow.useJit != true || runtimeNow.useJitProfiles != true -> {
+                    AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=runtime_off_before_compile source=$source")
+                    finishAutoJitRoundSchedule(generation, source, "runtime_off_before_compile")
+                }
+                else -> {
+                    AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=mem_available_below_350mb " +
+                        "source=$source mem_available_kb=${memAvailableKb ?: "unknown"} " +
+                        "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
+                    scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
+                }
+            }
+            return
+        }
+
+        AppLog.i(TAG, "JIT_AUTO_ROUND start source=$source packages=${profiled.size} " +
+            "mem_available_kb=$memAvailableKb mode=$JIT_ROUND_MODE force_stop=none")
+        val steps = jitRoundSteps(app, JIT_ROUND_MODE, profiled)
+        val result = if (steps.any { it.exitCode == 0 }) "attempted" else "no_success"
+        AppLog.i(TAG, "JIT_AUTO_ROUND finished source=$source result=$result packages=${profiled.size}")
+        scheduleNextDailyJitRound(app, source, generation, result)
+    }
+
+    private fun scheduleNextDailyJitRound(app: Context, source: String, generation: Long, reason: String) {
+        if (generation != jitAutoRoundGeneration.get()) return
+        val now = System.currentTimeMillis()
+        val nextDue = JitLearningPolicy.dailyDueAt(now)
+        val saved = runCatching {
+            Prefs2.putString(app, JitLearningPolicy.NEXT_ROUND_PREF, nextDue.toString())
+        }.getOrDefault(false)
+        if (!saved) {
+            finishAutoJitRoundSchedule(generation, source, "next_due_save_failed")
+            AppLog.w(TAG, "JIT_AUTO_ROUND next_due_save_failed source=$source reason=$reason")
+            return
+        }
+        AppLog.i(TAG, "JIT_AUTO_ROUND next_daily source=$source due_at=$nextDue reason=$reason")
+        scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.delayUntil(now, nextDue))
+    }
+
+    private fun finishAutoJitRoundSchedule(generation: Long, source: String, reason: String) {
+        if (generation == jitAutoRoundGeneration.get()) jitAutoRoundScheduled.set(false)
+        AppLog.i(TAG, "JIT_AUTO_ROUND unscheduled source=$source reason=$reason generation=$generation")
+    }
+
+    private fun readJitLearningRuntime(): JitLearningPolicy.RuntimeState? {
+        val command = "echo JIT=\$(getprop dalvik.vm.usejit); " +
+            "echo PROFILES=\$(getprop dalvik.vm.usejitprofiles)"
+        val (rc, output) = runCatching { AdbClient.execute(command, 5_000) }
+            .getOrElse { -1 to "" }
+        if (rc != 0) {
+            AppLog.w(TAG, "JIT_AUTO_ROUND runtime_read_failed rc=$rc")
+            return null
+        }
+        val state = JitLearningPolicy.parseRuntimeState(output)
+        AppLog.i(TAG, "JIT_AUTO_ROUND runtime usejit=${state?.useJit ?: "unknown"} " +
+            "profiles=${state?.useJitProfiles ?: "unknown"}")
+        return state
+    }
+
+    private fun readMemAvailableKb(): Long? {
+        val text = runCatching { File("/proc/meminfo").readText() }
+            .getOrElse { t ->
+                AppLog.w(TAG, "JIT_AUTO_ROUND meminfo_read_failed err=${t.javaClass.simpleName}")
+                return null
+            }
+        val available = JitLearningPolicy.parseMemAvailableKb(text)
+        if (available == null) AppLog.w(TAG, "JIT_AUTO_ROUND mem_available_unknown")
+        return available
     }
 
     /**
@@ -715,6 +948,7 @@ object AppPerformance {
         // iter66: одно неудачное чтение (таймаут канала ADB при загрузке/после рестарта фреймворка)
         // больше не оставляет тумблер в «состояние неизвестно» до следующего открытия панели.
         if (fact.value == JitRef.Prop.UNKNOWN) scheduleJitFactRetry(context.applicationContext)
+        else if (fact.value == JitRef.Prop.TRUE) scheduleAutoJitRound(context.applicationContext, "boot_probe")
         // Сверку `jit_pedido` планирует сервис с задержкой после восстановления ADB/Wi-Fi; здесь
         // оставляем только стартовое чтение runtime-свойства.
         // AVAS: прежняя JIT-привязка удалена (§2 мандата: mute/sound type — самостоятельные функции
@@ -736,7 +970,10 @@ object AppPerformance {
                 val v = if (cached != null && cached != JitRef.Prop.UNKNOWN) cached else jitRuntimeFact(app).value
                 when (v) { JitRef.Prop.TRUE -> true; JitRef.Prop.FALSE -> false; else -> null }
             },
-            onKnown = { checkPendingZygoteVerify(app, "fact_retry") },
+            onKnown = { enabled ->
+                if (enabled) scheduleAutoJitRound(app, "fact_retry")
+                checkPendingZygoteVerify(app, "fact_retry")
+            },
             log = { line -> AppLog.i(TAG, line) }
         )
     }
@@ -992,6 +1229,7 @@ object AppPerformance {
         BgWorker.assertNotMain("AppPerformance.jitApplyWithZygote")
         val app = context.applicationContext
         val t0 = System.currentTimeMillis()
+        invalidateJitAutoRoundSchedule("jit_click")
         // Поколение уже поднято событием клика в UI (markJitClick); вызов здесь — страховка для
         // путей, которые приходят не из панели. Устаревшие ответы это только отсекает.
         bumpJitGeneration()
