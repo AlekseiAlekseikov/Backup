@@ -115,8 +115,8 @@ class Iter65JitAndroidTest {
 
     /**
      * Обёртка транспорта (`sh -c '<экранирование>'; echo "__ADB_RC=$?"`) — дословно как в
-     * `AdbClient.wrapForRc` — не ломает кавычки литерала: под настоящим `/bin/sh` выполняются
-     * те же шаги в том же порядке.
+     * `AdbClient.wrapForRc` — не ломает кавычки v67 click-chain: под настоящим `/bin/sh` выполняются
+     * шаги в том же порядке, включая runtime profile saver.
      */
     @Test
     fun literalSurvivesTransportWrapperUnderRealShell() {
@@ -143,7 +143,8 @@ class Iter65JitAndroidTest {
             val calls = log.readLines()
             assertEquals("svc wifi disable", calls.first())
             assertEquals("ip rule show", calls[1])
-            assertEquals(listOf("setprop dalvik.vm.usejit false", "setprop ctl.restart zygote"), calls.takeLast(2))
+            assertEquals(listOf("setprop dalvik.vm.usejit false", "setprop dalvik.vm.usejitprofiles false",
+                "setprop ctl.restart zygote"), calls.takeLast(3))
             assertFalse(calls.any { it.startsWith("sleep") })
         } finally {
             dir.deleteRecursively()
