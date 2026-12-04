@@ -33,6 +33,6 @@ class Iter67LockMountScriptTest {
         assertTrue("MMIN must split at the first literal pipe",
             script.contains("MMIN=${'$'}{rest%%\"|\"*}"))
         assertTrue("ROOT must preserve everything after the second pipe",
-            script.contains("ROOT=${'$'}{rest#\"|\"*}"))
+            script.contains("ROOT=${'$'}{rest#*\"|\"}"))
     }
 }
