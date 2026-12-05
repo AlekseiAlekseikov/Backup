@@ -444,35 +444,6 @@ class ToolsPanel(
         // её сохранённый выбор при этом сохраняется (см. [applyBattDependency]).
         applyBattDependency("hvacBatt", extRow)
         addDiv()
-        // iter22 §3 + §4: страховка на случай VIA=nenhum — снять битый bind-mount
-        // плагина и перезапустить SystemUI. РЕФЕРЕНС: w0/o#c (umount в цикле + kill sysui).
-        // iter33h F1.3: read-only разведка температур (9 свойств, по строке TEMP_PROBE на свойство).
-        addOneShot("tempProbe_btn", "Температуры: разведка",
-            "Один проход без записи: ENV_OUTSIDE_TEMPERATURE, AC_AMBIENT_TEMP(+INVALID), AC_INSIDE_TEMP, " +
-                "HVAC_IN_OUT_TEMP, HU_ENVIRONMENTAL_TEMP, TEMPERATURE_STATE, HVAC_TEMPERATURE_SET[49/68]. " +
-                "Сравните с приборкой; если число отличается — «Отправить» (уйдёт в отчёт).",
-            "tempProbe_btn")
-        addDiv()
-        // iter33k fix1: маунт плагина — отдельной кнопкой (аналог установщика референса).
-        // Тумблеры сами делают recarga панели, как `x7.g("tela")`; отдельной кнопки применения нет.
-        addOneShot("hvac_mount_btn", "Монтировать плагин",
-            "Аналог установщика референса: bind-mount готового плагина (без правок системы) и перезапуск " +
-                "панели — CarPlay и музыка прервутся на ~10 сек. Тумблеры слотов перезапускают панель сами.",
-            "hvacdigital.plugin.enable")
-        addDiv()
-        // iter33m §3.1: EXT_PROBE_V2 — по очереди три имени наружней, пауза 15 с на каждое.
-        addOneShot("hvac_ext_probe_btn", "Проба слотов (наружняя)",
-            "Проверяет ТРИ имени пропа наружней по очереди: exttemp → temp_ext → ext_temp " +
-                "(одно =1, остальные =0), каждый раз перерисовывает панель (CarPlay и музыка " +
-                "прервутся на ~10 сек) и ждёт 15 сек. Всего ~1.5 минуты. В конце флаги " +
-                "возвращаются по тумблерам. Смотрите на панель и пришлите лог: будет видно, " +
-                "на каком шаге появилась наружняя.",
-            "hvacdigital.extProbeV2")
-        addDiv()
-        addOneShot("hvac_restore_btn", "Вернуть панель SystemUI",
-            "Снимет зависший bind-mount плагина, перезапустит SystemUI и проверит /proc/mounts. Нажимайте, если шторка Системы чёрная или не открывается.",
-            "hvacdigital.plugin.restore")
-        addDiv()
         addText(ToolsCatalog.TEXT["page.statusHelpTitle"].orEmpty(), ToolsCatalog.TEXT["page.statusHelpText"].orEmpty())
     }
 
@@ -901,8 +872,8 @@ class ToolsPanel(
     // ── Диагностика разработчика (5c, как cxPageDevDiagnostics) ───────────
 
     private var devCmdText = ""
-    private var devCmdOutput = "Готов к вводу команд..."
-    private var devLogOutput = "Нажмите «ПОКАЗАТЬ ПОСЛЕДНИЙ LOGCAT» для чтения журнала..."
+    private var devCmdOutput = "Результаты read-only проверок и ADB-команд появятся здесь."
+    private var devLogOutput = "Выберите источник журнала для чтения."
     private var cmdInputView: EditText? = null
     private var devOutView: TextView? = null
     private var logView: TextView? = null
@@ -919,7 +890,8 @@ class ToolsPanel(
     }
 
     fun onDevCmdResult(exitCode: Int, output: String) {
-        devCmdOutput = output.ifBlank { "Команда выполнена (вывод пуст, exitCode=$exitCode)" }
+        val body = output.ifBlank { "(вывод пуст)" }
+        devCmdOutput = "exitCode=$exitCode\n$body"
         devOutView?.text = devCmdOutput
     }
 
@@ -932,14 +904,86 @@ class ToolsPanel(
         addHead("page.devDiagnostics", "dev")
         addRootBanner()
 
-        addSect("page.devShell")
-        page.addView(
-            text("Выполнить команду напрямую в ADB root (сокет 5555) или Shell:", 14f, palette.muted, bold = false)
-                .apply { setPadding(0, 0, 0, dp(8f)) },
-            matchWrap(),
+        addSect("page.devNetwork")
+        addText("Сеть и привилегированный канал",
+            "Проверки ниже читают состояние. Восстановление ADB — отдельное действие и его итог появится в общем результате инструментов.")
+        soundButtons(
+            soundButton("Прочитать правила TTL", 1) {
+                runDevCommand("iptables -t mangle -L POSTROUTING -v -n")
+            },
+            soundButton("Проверить ADB/root", 1) { send("dev.checkRoot", "{}") },
+            soundButton("Восстановить ADB/root", 2) { send("perf.recoverAdbd", "{}") },
         )
+
+        addDiv()
+        addSect("page.devJit")
+        addText("JIT и профили",
+            "Проверка свойства только читает состояние. Раунд speed-profile обучает профиль; полная компиляция всех приложений может занять продолжительное время.")
+        soundButtons(
+            soundButton("Проверить JIT и модель (read-only)", 1) {
+                runDevCommand("getprop | grep -E 'dalvik.vm.usejit|ro.product.model'")
+            },
+            soundButton("Раунд speed-profile", 1) { send("perf.jitRound", "{}") },
+            soundButton("Полная компиляция всех приложений · долго", 2) {
+                send("perf.optimizeAll", "{}")
+            },
+        )
+
+        addDiv()
+        addSect("page.devSound")
+        addText("Тест AVAS воспроизводит выбранный звук открытия через внешний динамик автомобиля. Не запускайте во время движения.",
+            "Список штатных файлов — только чтение. Для обычного прослушивания выбранного звука закрытия используйте раздел «Звук блокировки».")
+        soundButtons(
+            soundButton("Тест AVAS: звук открытия", 1) { send("dev.testAvasSound", "{}") },
+            soundButton("Список OEM carlock-файлов", 1) {
+                runDevCommand("ls -la /vendor/etc/carlock/")
+            },
+        )
+
+        addDiv()
+        addSect("page.devDisplay")
+        addText("Действия для статусной панели не нужны при обычном переключении слотов: каждый тумблер строки состояния применяется сразу.",
+            "Эта команда только запрашивает пересборку иконок уведомлений; итог выполнения и диагностические строки показываются ниже и в журнале приложения.")
+        soundButtons(
+            soundButton("Обновить иконки уведомлений", 1) {
+                send("dev.testNotificationIcons", "{}")
+            },
+        )
+
+        addDiv()
+        addSect("page.devDebug")
+        addText("Отладка HVAC / SystemUI",
+            "Разведка температур — read-only. Проба наружного слота меняет диагностические флаги и перезапускает панель несколько раз (~1,5 мин). Установка/откат плагина может перезапустить SystemUI и временно закрыть шторку.")
+        addOneShot("tempProbe_btn", "Температуры: read-only разведка",
+            "Один проход без записи: ENV_OUTSIDE_TEMPERATURE, AC_AMBIENT_TEMP(+INVALID), AC_INSIDE_TEMP, HVAC_IN_OUT_TEMP, HU_ENVIRONMENTAL_TEMP, TEMPERATURE_STATE и HVAC_TEMPERATURE_SET[49/68]. Итог будет в общем результате и журнале.",
+            "status.tempProbe")
+        addDiv()
+        addOneShot("hvac_ext_probe_btn", "Проба имён слота наружной температуры",
+            "Проверяет exttemp → temp_ext → ext_temp по очереди: каждый шаг перерисовывает SystemUI и ждёт 15 с. Всего около 1,5 мин; в конце возвращает флаги к сохранённым тумблерам. Не запускайте во время движения.",
+            "hvacdigital.extProbeV2")
+        addDiv()
+        addOneShot("hvac_restore_btn", "Откатить SystemUI к штатной панели",
+            "Снимает оставшийся bind-mount; если плагин затенён копией в /data/app, откатывает её, перезапускает SystemUI и проверяет результат. Шторка и CarPlay могут кратковременно прерваться.",
+            "hvacdigital.plugin.restore")
+        addDiv()
+        addOneShot("hvac_mount_btn", "Установить / подключить цифровой плагин",
+            "Ручная операция обслуживания, а не кнопка применения тумблеров. Выполняет проверку/установку bind-mount и обновляет SystemUI; используйте только если плагин отсутствует. Панель и CarPlay могут кратковременно прерваться.",
+            "hvacdigital.plugin.enable")
+        addDiv()
+        soundButtons(
+            // Полный VHAL-дамп выполняется только по явному запросу, не в обычном цикле.
+            soundButton("Снять read-only дамп VHAL", 1) { send("dev.dumpVhal", "{}") },
+            soundButton("Перезапустить монитор CarPlay/AA", 2) {
+                send("perf.restartCarplay", "{}")
+            },
+        )
+
+        addDiv()
+        addSect("page.devShell")
+        addText("Расширенная консоль ADB/Shell",
+            "Произвольная команда может менять систему. Запускайте только команды, смысл которых вам известен; для проверок используйте готовые read-only кнопки выше.")
         val input = EditText(activity).apply {
-            hint = "например: iptables -t mangle -L POSTROUTING -v -n"
+            hint = "например: iptables -t mangle -L POSTROUTING -v -n (read-only)"
             setHintTextColor(palette.muted)
             setTextColor(palette.ink)
             typeface = Typeface.MONOSPACE
@@ -963,65 +1007,27 @@ class ToolsPanel(
         }
         runRow.addView(input, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         runRow.addView(
-            soundButton("ВЫПОЛНИТЬ", 0) { runDevCommand(devCmdText) },
+            soundButton("ЗАПУСТИТЬ КОМАНДУ", 0) { runDevCommand(devCmdText) },
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
                 .apply { leftMargin = dp(8f) },
         )
         page.addView(runRow, matchWrap())
-        soundButtons(
-            soundButton("Проверить TTL", 1) { runDevCommand("iptables -t mangle -L POSTROUTING -v -n") },
-            soundButton("Белый список Keep-Alive", 1) { runDevCommand("dumpsys deviceidle whitelist") },
-            soundButton("Статус JIT & Модель", 1) { runDevCommand("getprop | grep -E \"dalvik.vm.usejit|ro.product.model\"") },
-            soundButton("Файлы звуков", 1) { runDevCommand("ls -la /vendor/etc/carlock/") },
-            soundButton("Процессы", 1) { runDevCommand("ps -ef | grep -E \"mediacodec|voiceapp3\"") },
-        )
         devOutView = monoBox(devCmdOutput, "#85e89d", 240f)
 
         addDiv()
-        addSect("page.devAvas")
-        soundButtons(
-            // Имена событий — те, что обрабатывает UiBridge (см. комментарий в отчёте этапа 5c).
-            soundButton("Тест звука открытия", 1) { send("dev.testAvasSound", "{}") },
-            soundButton("Тест звука закрытия (Lock)", 1) { send("audio.preview", "{}") },
-            soundButton("Тест штатного gong.wav", 2) {
-                // Обработчика нет ни в JS, ни в Kotlin — как и в HTML.
-                send("tools.action", JsonObject().apply { addProperty("action", "dev.playAllCarnos") }.toString())
-            },
-        )
-
-        addDiv()
-        addSect("page.devVhal")
-        soundButtons(
-            soundButton("Эмуляция: Дверь открыта (POS 10)", 1) { send("dev.simulateDoorOpen", "{}") },
-            soundButton("Эмуляция: Дверь закрыта (POS 0)", 1) { send("dev.simulateDoorClose", "{}") },
-            soundButton("Обновить иконки статус-бара", 1) { send("dev.testNotificationIcons", "{}") },
-            // iter23 P4: полный дамп VHAL — ТОЛЬКО по этой кнопке (в рабочем тике его нет).
-            soundButton("Диагностика VHAL (полный дамп ~9 с)", 2) { send("dev.dumpVhal", "{}") },
-        )
-
-        addDiv()
-        // iter33j §4.2/§4.3: JIT — «раунд оптимизации» по избранным приложениям (как
-        // `rodada de otimizacao` референса); полная компиляция — отдельной кнопкой с
-        // предупреждением; восстановление — точечными рестартами, БЕЗ перезагрузки ГУ.
-        addSect("page.devPerf")
-        soundButtons(
-            soundButton("Раунд оптимизации (speed-profile)", 1) { send("perf.jitRound", "{}") },
-            soundButton("Ускорить всё (полная, долго)", 2) { send("perf.optimizeAll", "{}") },
-            soundButton("Восстановить root-канал", 0) { send("perf.recoverAdbd", "{}") },
-            soundButton("Восстановить CarPlay", 0) { send("perf.restartCarplay", "{}") },
-        )
-
-        addDiv()
         addSect("page.devLogs")
+        addText("Журналы доступны только для чтения; кнопки не очищают системный logcat.",
+            "Выберите источник. Последний результат показывается в поле ниже.")
         val logRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        logRow.addView(soundButton("ПОКАЗАТЬ ПОСЛЕДНИЙ LOGCAT", 0) {
-            devLogOutput = "Чтение logcat..."
+        logRow.addView(soundButton("Последний logcat", 0) {
+            devLogOutput = "Чтение logcat…"
             logView?.text = devLogOutput
             send("dev.getLogcat", "{}")
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        logRow.addView(soundButton("ОЧИСТИТЬ", 1) {
-            devLogOutput = "Журнал очищен."
+        logRow.addView(soundButton("Журнал VoiceApp", 1) {
+            devLogOutput = "Чтение журнала VoiceApp…"
             logView?.text = devLogOutput
+            send("dev.showAppLog", "{}")
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             .apply { leftMargin = dp(8f) })
         page.addView(logRow, matchWrap())
@@ -1097,7 +1103,7 @@ class ToolsPanel(
                 addProperty("key", key)
                 addProperty("value", true)
             }.toString())
-            toast("$title · выполнено")
+            toast("$title · запуск отправлен")
         }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         page.addView(row, matchWrap())

@@ -15,6 +15,8 @@ class App : Application() {
         val tAppOnCreate = android.os.SystemClock.uptimeMillis()
         // Инициализируем логгер ПЕРВЫМ делом — до любых других модулей.
         AppLog.init(this)
+        // Восстановление делается до фоновых компонентов и только при пустых CPS и DPS.
+        Prefs2.initializeExternalBackup(this)
         // Явная строка версии — чтобы владелец мгновенно видел в логе, какая
         // сборка запущена (без гаданий по размеру APK).
         // iter33k §5.2: SHA — из маркера `app/buildinfo.properties` (его пишет агент в handoff-коммите),

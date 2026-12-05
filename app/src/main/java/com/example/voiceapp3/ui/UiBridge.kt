@@ -637,8 +637,8 @@ class UiBridge(
                 com.example.voiceapp3.tools.BgWorker.run("UiBridge.dev.getLogcat", {
                     AdbClient.execute("logcat -d -t 120 -s CENTRAL_*:V", 8000)
                 }) { res ->
-                    val (_, out) = res.getOrDefault(1 to "ERR: ${res.exceptionOrNull()?.message}")
-                    activity.runOnUiThread { toolsPanel?.onLogcat(out) }
+                    val (rc, out) = res.getOrDefault(1 to "ERR: ${res.exceptionOrNull()?.message}")
+                    activity.runOnUiThread { toolsPanel?.onLogcat("exitCode=$rc\n$out") }
                 }
             }
             "dev.checkRoot" -> {
@@ -653,12 +653,8 @@ class UiBridge(
                         "state=${r.state}\n" +
                         "ИТОГ = ${r.verdict}"
                     else "ERR: ${res.exceptionOrNull()?.message}"
-                    activity.runOnUiThread { toolsPanel?.onDevCmdResult(0, msg) }
-                }
-            }
-            "dev.checkSerial" -> {
-                com.example.voiceapp3.tools.ScreenBrightness.serialCheckReport(activity) { msg ->
-                    activity.runOnUiThread { toolsPanel?.onDevCmdResult(0, msg) }
+                    val rc = if (r?.verdict == "UP (uid=0)") 0 else 1
+                    activity.runOnUiThread { toolsPanel?.onDevCmdResult(rc, msg) }
                 }
             }
             "dev.showAppLog" -> {
@@ -668,46 +664,42 @@ class UiBridge(
                     "logPath=$path\n\n---- tail (last 200 lines) ----\n$tail"
                 }) { res ->
                     val msg = res.getOrElse { "ERR: ${it.message}" }
-                    activity.runOnUiThread { toolsPanel?.onDevCmdResult(0, msg) }
+                    activity.runOnUiThread { toolsPanel?.onLogcat(msg) }
                 }
             }
             "dev.testAvasSound" -> {
-                runCatching {
+                com.example.voiceapp3.tools.BgWorker.run("UiBridge.dev.testAvasSound", {
                     val path = LockSound.getUnlockSelectedPath(activity)
-                    val file = if (path.isNotEmpty()) java.io.File(path) else java.io.File("/vendor/etc/carlock/dajidali.wav")
-                    LockSound.playExternalSound(activity, file, LockSound.getVolume(activity))
-                }
-            }
-            "dev.simulateDoorOpen" -> {
-                com.example.voiceapp3.tools.BgWorker.post("UiBridge.dev.simulateDoorOpen") {
-                    runCatching {
-                        WindowDoors.initCarService(activity)
-                        AdbClient.execute("dumpsys car_service inject-event 0x16400b00 1 1 2>/dev/null")
-                    }
-                    // playExternalSound работает с MediaPlayer/AudioTrack — можно на main, но запуск из фона безопаснее
-                    Handler(Looper.getMainLooper()).post {
-                        val file = java.io.File("/vendor/etc/carlock/dajidali.wav")
-                        LockSound.playExternalSound(activity, file, LockSound.getVolume(activity))
-                    }
-                }
-            }
-            "dev.simulateDoorClose" -> {
-                com.example.voiceapp3.tools.BgWorker.post("UiBridge.dev.simulateDoorClose") {
-                    runCatching {
-                        WindowDoors.initCarService(activity)
-                        AdbClient.execute("dumpsys car_service inject-event 0x16400b00 1 2 2>/dev/null")
-                    }
+                    val requested = if (path.isNotEmpty()) java.io.File(path)
+                        else java.io.File("/vendor/etc/carlock/dajidali.wav")
+                    val volume = LockSound.getVolume(activity)
+                    val ok = LockSound.playExternalSound(activity, requested, volume)
+                    "AVAS_TEST ok=$ok requested=${requested.name} volume=$volume% " +
+                        "(если выбранный файл недоступен, проигрыватель использует штатный резерв)"
+                }) { res ->
+                    val msg = res.getOrElse { "AVAS_TEST failed: ${it.javaClass.simpleName}: ${it.message}" }
+                    val ok = res.getOrNull()?.contains("AVAS_TEST ok=true") == true
+                    activity.runOnUiThread { toolsPanel?.onDevCmdResult(if (ok) 0 else 1, msg) }
                 }
             }
             "dev.testNotificationIcons" -> {
-                com.example.voiceapp3.tools.BgWorker.post("UiBridge.dev.testNotif") {
-                    runCatching { StatusIcons.syncAll(activity) }
+                com.example.voiceapp3.tools.BgWorker.run("UiBridge.dev.testNotificationIcons", {
+                    StatusIcons.syncAll(activity)
+                    "STATUS_ICONS_SYNC returned; see CENTRAL_StatusIcons log for readback or an in-flight skip."
+                }) { res ->
+                    val msg = res.getOrElse { "STATUS_ICONS_SYNC failed: ${it.javaClass.simpleName}: ${it.message}" }
+                    activity.runOnUiThread { toolsPanel?.onDevCmdResult(if (res.isSuccess) 0 else 1, msg) }
                 }
             }
-            // iter23 P4: полный дамп VHAL — только по явной кнопке, в отдельный файл отчёта.
+            // Полный VHAL-дамп создаётся только по явному запросу, отдельно от рабочего цикла.
             "dev.dumpVhal" -> {
-                com.example.voiceapp3.tools.BgWorker.post("UiBridge.dev.dumpVhal") {
-                    runCatching { StatusIcons.dumpVhalOnDemand(activity) }
+                com.example.voiceapp3.tools.BgWorker.run("UiBridge.dev.dumpVhal", {
+                    val file = StatusIcons.dumpVhalOnDemand(activity)
+                    file?.absolutePath ?: "VHAL_DUMP failed: output file was not created; see CENTRAL_StatusIcons log."
+                }) { res ->
+                    val msg = res.getOrElse { "VHAL_DUMP failed: ${it.javaClass.simpleName}: ${it.message}" }
+                    val ok = res.getOrNull()?.startsWith("/") == true
+                    activity.runOnUiThread { toolsPanel?.onDevCmdResult(if (ok) 0 else 1, msg) }
                 }
             }
             // ── iter33j §4.2/§4.3: точечные действия вместо «перезагрузки ГУ» ──────────

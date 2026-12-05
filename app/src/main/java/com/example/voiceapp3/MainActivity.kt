@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -16,6 +17,7 @@ import android.provider.OpenableColumns
 import com.google.gson.JsonObject
 import com.example.voiceapp3.ui.UiBridge
 import com.example.voiceapp3.tools.AppLog
+import com.example.voiceapp3.tools.Prefs2
 import android.os.Process
 import android.os.SystemClock
 import android.view.Choreographer
@@ -304,6 +306,20 @@ class MainActivity : AppCompatActivity() {
         ) {
             needed += Manifest.permission.RECORD_AUDIO
         }
+        // Целевое ГУ — Android 9 (API 28): доступ к фиксированному /sdcard/voiceapp3
+        // требует runtime-разрешений. На новых Android legacy-путь может быть ограничен scoped storage.
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.M..Build.VERSION_CODES.P) {
+            listOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ).forEach { permission ->
+                if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                    needed += permission
+                }
+            }
+        }
+        // Если разрешение уже выдано, пробуем восстановить до запуска VoiceAssistantService.
+        Prefs2.retryExternalBackupAfterPermission(this)
         if (needed.isNotEmpty()) {
             Log.i(TAG, "Запрашиваю разрешения: $needed")
             requestPermissions(needed.toTypedArray(), REQ_PERMISSIONS)
@@ -318,12 +334,16 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != REQ_PERMISSIONS) return
 
-        val granted = grantResults.isNotEmpty() &&
-                grantResults.all { it == PackageManager.PERMISSION_GRANTED }
-        if (granted) {
-            Log.i(TAG, "Разрешения выданы, перезапускаю сервис")
+        // Повтор после пользовательского решения; Prefs2 проверяет permissions самостоятельно.
+        Prefs2.retryExternalBackupAfterPermission(this)
+        val audioWasGrantedNow = permissions.indices.any { index ->
+            permissions[index] == Manifest.permission.RECORD_AUDIO &&
+                grantResults.getOrNull(index) == PackageManager.PERMISSION_GRANTED
+        }
+        if (audioWasGrantedNow) {
+            Log.i(TAG, "Разрешение микрофона выдано, перезапускаю сервис")
             restartService()
-        } else {
+        } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Log.w(TAG, "Микрофон запрещён — ассистент работать не будет")
         }
     }

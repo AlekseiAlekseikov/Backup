@@ -486,10 +486,16 @@ object LockSound {
         return res
     }
 
+    /** AppleDouble resource forks (._*) and all other dot-prefixed names are not audio inputs. */
+    internal fun isVisibleSoundFileName(name: String): Boolean =
+        name.isNotEmpty() && !name.startsWith(".")
+
     private fun scanAndCopy(dir: File, targetDir: File, exts: Set<String>, list: ArrayList<String>, depth: Int) {
         if (depth > 3 || !dir.exists() || !dir.isDirectory) return
         val files = dir.listFiles() ?: return
         for (f in files) {
+            // Skip hidden files and directories, including macOS AppleDouble `._*.wav` forks.
+            if (!isVisibleSoundFileName(f.name)) continue
             if (f.isDirectory) {
                 scanAndCopy(f, targetDir, exts, list, depth + 1)
             } else if (f.isFile) {
@@ -518,7 +524,9 @@ object LockSound {
      */
     fun getAvailableSoundList(ctx: Context): List<String> {
         val dir = getSoundsDir(ctx)
-        val files = dir.listFiles { f -> f.isFile && f.length() > 0 } ?: return emptyList()
+        val files = dir.listFiles { f ->
+            isVisibleSoundFileName(f.name) && f.isFile && f.length() > 0
+        } ?: return emptyList()
         return files.map { it.name }.sorted()
     }
 

@@ -208,7 +208,7 @@ object StatusIcons {
 
     /** iter23 P4: дамп только по кнопке «Диагностика VHAL» (не в рабочем пути). */
     @JvmStatic
-    fun dumpVhalOnDemand(ctx: Context) {
+    fun dumpVhalOnDemand(ctx: Context): java.io.File? {
         BgWorker.assertNotMain("StatusIcons.dumpVhalOnDemand")
         ensureCar(ctx)
         val t0 = android.os.SystemClock.uptimeMillis()
@@ -228,6 +228,7 @@ object StatusIcons {
             f
         }.getOrNull()
         AppLog.i(TAG, "VHAL_DUMP: end dt=${dt}ms props≈$props (on demand) file=${outFile?.absolutePath ?: "write failed"}")
+        return outFile
     }
 
     private fun dumpKnownProps() {
@@ -1086,13 +1087,15 @@ object StatusIcons {
     private val SYS_HVAC_EXT_ALL = arrayOf(SYS_HVAC_EXT_EXTTEMP)
 
     /**
-     * iter33k fix1 §1 — клик тумблера слота = флаги + recarga панели, ТОЧНО как в референсе
-     * (`w0/x7;->j`: `x7.i()` флаги + `x7.g("tela")` перезапуск SystemUI с ретраями).
+     * iter33k fix1 §1 — клик тумблера слота сразу применяет флаги и обновляет панель,
+     * как в референсе (`w0/x7;->j`: `x7.i()` флаги + `x7.g("tela")` перезапуск SystemUI).
      *
-     * Никакого `plugin.enable` (маунт) из тумблера: маунт — отдельная кнопка «Монтировать плагин»
-     * и boot-маршрут. Процесс плагина не убивается никогда (в дексе референса такого нет).
+     * Этот путь меняет только пользовательские флаги и обновляет SystemUI: он не устанавливает
+     * APK и не выполняет bind-mount. Установка/восстановление плагина не является частью
+     * переключения строки состояния. Процесс плагина не убивается.
      * Одна строка лога на клик — `TOGGLE [hvacX] → ON|OFF …`, ниже `FLAG_APPLY method=bar_recarga …`.
      */
+
     @JvmStatic fun setHvacDigital(ctx: Context, pref: String, value: Boolean): ToolsResult {
         val t0 = android.os.SystemClock.uptimeMillis()
         // iter33l §1.4/§2.3: успех — только `rc=0` И `FLAG_VERIFY match=ok`.
@@ -1167,15 +1170,14 @@ object StatusIcons {
     /**
      * iter33 B2: в watchdog'е — ТОЛЬКО чтение состояния.
      *
-     * Что было (1.0.52): каждые 60 с вызывался `HvacDigitalPlugin.enable` (17 раз за 10 минут),
-     * а внутри — `setenforce 0`, `kill SystemUI` (SYSUI_PID_BEFORE=1174 → AFTER=20740),
-     * чистка dalvik-cache и `pm install`. Плюс сброс свойств в 0 через setprop — цифры
-     * в статус-баре гасились каждую минуту.
+     * Что было (1.0.52): каждые 60 с запускалась тяжёлая установка плагина, включая
+     * `setenforce 0`, перезапуск SystemUI, чистку dalvik-cache и `pm install`; свойства
+     * сбрасывались, и цифры в статус-баре гасли.
      *
-     * Что стало: плагин ставится ТОЛЬКО кнопкой «Монтировать плагин» / boot-маршрутом
-     * (`HvacDigitalPlugin.enable`), а тумблер слота (`setHvacDigital`) в iter33k — это только
-     * флаги + мягкий `kill` процесса плагина. Здесь — `checkStatus` (pm path + /proc/mounts, без записи) и,
-     * если не смонтировано, ОДНА строка в лог. Автоповторов нет.
+     * Сейчас watchdog не меняет SystemUI или свойства: тумблер применяется отдельным
+     * пользовательским действием через [setHvacDigital], а этот путь только вызывает
+     * `checkStatus` (pm path + /proc/mounts, без записи) и пишет одну строку, если плагин
+     * не подключён. Автоповторов нет.
      */
     /**
      * iter33b A1 — boot-вход установки плагина климата. Вызывается ТОЛЬКО из boot-ветки

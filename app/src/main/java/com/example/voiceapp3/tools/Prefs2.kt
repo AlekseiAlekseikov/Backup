@@ -1,7 +1,23 @@
 package com.example.voiceapp3.tools
 
+import android.Manifest
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.os.Environment
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * iter17: единая точка доступа к SharedPreferences.
@@ -20,6 +36,102 @@ import android.content.SharedPreferences
  */
 object Prefs2 {
     const val FILE = "voiceapp3"
+
+    /** Резервная копия пользовательских настроек: строго вне каталога приложения. */
+    const val EXTERNAL_BACKUP_DIRECTORY = "/sdcard/voiceapp3"
+    const val EXTERNAL_BACKUP_PATH = "$EXTERNAL_BACKUP_DIRECTORY/prefs_backup.json"
+
+    private const val BACKUP_SCHEMA_VERSION = 1
+    private const val BACKUP_MAX_BYTES = 256 * 1024L
+    private const val BACKUP_DEBOUNCE_MS = 500L
+    private const val BACKUP_TAG = "CENTRAL_Prefs2"
+
+    private data class BackupValue(val type: String, val value: Any)
+    private data class BackupSnapshot(val values: Map<String, BackupValue>, val consistent: Boolean)
+    internal data class BackupResolution(val value: Any?, val consistent: Boolean)
+
+    /**
+     * Только пользовательские настройки. Токены, журналы и служебные состояния сюда не входят.
+     * Не добавлять `vent_owners`/`vent_windows` (состояние владения окнами автомобиля, не выбор
+     * пользователя), `ui_theme_effective_id` (вычисляемая палитра; выбранный `ui_shell_theme_id`
+     * сохранён) или `telemetry_mirrored_theme_mode` (кэш синхронизации темы).
+     */
+    private val BACKUP_PREF_TYPES: Map<String, String> by lazy {
+        val types = LinkedHashMap<String, String>()
+        listOf(
+            "app_immersive_mode_enabled", "app_launch_on_wake_enabled", "app_climate_bar_enabled",
+            "app_projection_beta_enabled", "app_theme_follow_hu_enabled", "light_theme",
+            "master_remember_brightness", "status_icon_battery", "status_icon_temp_ext",
+            "status_icon_wifi", "hvacdigital_batt", "hvacdigital_temp", "hvacdigital_temp_ext",
+            "lock_car_audio_enable", "unlock_car_audio_enable", "window_driver_on_door",
+            "window_opposite_on_door", "ttl_65_ativo", "perf_video_60fps", "perf_auto_otimizar",
+            "keep_awake_never_sleep", "wake_word_enabled", "update.auto"
+        ).forEach { types[it] = "boolean" }
+        listOf(
+            "theme_mode", "ui_head_unit_theme_mode", "ui_shell_theme_id", "nav_style_mode",
+            "lock_car_audio_path", "lock_car_audio_display_name", "unlock_car_audio_path",
+            "unlock_car_audio_display_name", "pref_car_paint"
+        ).forEach { types[it] = "string" }
+        listOf(
+            "bright_day", "bright_night", "cx_screen_saver_timeout_sec",
+            "lock_car_audio_volume", "lock_car_audio_delay"
+        ).forEach { types[it] = "int" }
+        types
+    }
+
+    private val backupListenersRegistered = AtomicBoolean(false)
+    private val backupRestoreLock = Any()
+    private val backupScheduleLock = Any()
+    private val backupScheduler: ScheduledExecutorService by lazy {
+        Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "Prefs2-ExternalBackup").apply { isDaemon = true }
+        }
+    }
+    @Volatile private var externalBackupAppContext: Context? = null
+    @Volatile private var restoringExternalBackup = false
+    @Volatile private var backupFuture: ScheduledFuture<*>? = null
+    @Volatile private var backupFutureAllowsEmpty = false
+
+    private val externalBackupListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key != null && !restoringExternalBackup && isCriticalBackupKey(key)) {
+            externalBackupAppContext?.let { scheduleExternalBackup(it, allowEmpty = true) }
+        }
+    }
+
+    /** Видно тестам политики восстановления, не открывая произвольную запись ключей. */
+    internal fun shouldRestoreBackup(cpsValues: Map<String, *>, dpsValues: Map<String, *>): Boolean =
+        cpsValues.isEmpty() && dpsValues.isEmpty()
+
+    /** Внешний файл содержит только allowlist пользовательских настроек. */
+    internal fun isCriticalBackupKey(key: String): Boolean = key in BACKUP_PREF_TYPES
+
+    /**
+     * Вызывается из [com.example.voiceapp3.App.onCreate] после инициализации логгера.
+     * Если файл доступен, восстановление выполняется до запуска фоновых подсистем.
+     */
+    fun initializeExternalBackup(context: Context) {
+        val app = context.applicationContext
+        externalBackupAppContext = app
+        restoreExternalBackupIfBothStoresEmpty(app)
+        if (backupListenersRegistered.compareAndSet(false, true)) {
+            var registered = false
+            runCatching { cps(app).registerOnSharedPreferenceChangeListener(externalBackupListener) }
+                .onSuccess { registered = true }
+            runCatching { dpsOrNull(app)?.registerOnSharedPreferenceChangeListener(externalBackupListener) }
+                .onSuccess { if (dpsOrNull(app) != null) registered = true }
+            if (!registered) backupListenersRegistered.set(false)
+        }
+        if (hasExternalWriteAccess(app)) scheduleExternalBackup(app, allowEmpty = false)
+    }
+
+    /** Повторная попытка после runtime-разрешения хранилища в Activity. */
+    fun retryExternalBackupAfterPermission(context: Context): Boolean {
+        val app = context.applicationContext
+        externalBackupAppContext = app
+        val restored = restoreExternalBackupIfBothStoresEmpty(app)
+        if (hasExternalWriteAccess(app)) scheduleExternalBackup(app, allowEmpty = false)
+        return restored
+    }
 
     fun cps(c: Context): SharedPreferences =
         c.getSharedPreferences(FILE, Context.MODE_PRIVATE)
@@ -41,6 +153,455 @@ object Prefs2 {
         c.createDeviceProtectedStorageContext().getSharedPreferences(FILE, Context.MODE_PRIVATE)
     } catch (_: Throwable) {
         cps(c)
+    }
+
+    private fun hasRuntimePermission(context: Context, permission: String): Boolean =
+        runCatching {
+            context.packageManager.checkPermission(permission, context.packageName) ==
+                PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+
+    private fun hasExternalReadAccess(context: Context): Boolean {
+        if (!hasRuntimePermission(context, Manifest.permission.READ_EXTERNAL_STORAGE)) return false
+        val state = runCatching { Environment.getExternalStorageState() }.getOrNull()
+        return state == Environment.MEDIA_MOUNTED || state == Environment.MEDIA_MOUNTED_READ_ONLY
+    }
+
+    private fun hasExternalWriteAccess(context: Context): Boolean =
+        hasRuntimePermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) &&
+            runCatching { Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED }
+                .getOrDefault(false)
+
+    private fun backupLog(message: String) {
+        runCatching { AppLog.i(BACKUP_TAG, "PREFS_BACKUP $message") }
+    }
+
+    private fun scheduleExternalBackup(
+        context: Context,
+        delayMs: Long = BACKUP_DEBOUNCE_MS,
+        allowEmpty: Boolean = false
+    ) {
+        if (restoringExternalBackup) return
+        val app = context.applicationContext
+        externalBackupAppContext = app
+        synchronized(backupScheduleLock) {
+            if (restoringExternalBackup) return
+            val writeEmptyWhenDone = backupFutureAllowsEmpty || allowEmpty
+            backupFuture?.cancel(false)
+            backupFutureAllowsEmpty = writeEmptyWhenDone
+            backupFuture = backupScheduler.schedule({
+                val allowEmptyNow = synchronized(backupScheduleLock) {
+                    val value = backupFutureAllowsEmpty
+                    backupFuture = null
+                    backupFutureAllowsEmpty = false
+                    value
+                }
+                writeExternalBackup(app, allowEmptyNow)
+            }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun writeExternalBackup(context: Context, allowEmpty: Boolean) {
+        val app = context.applicationContext
+        if (!hasExternalWriteAccess(app)) {
+            backupLog("write=skipped reason=external_storage_permission_or_media_state")
+            return
+        }
+        val snapshot = collectExternalBackupSnapshot(app)
+        if (!snapshot.consistent) {
+            backupLog("write=skipped reason=prefs_conflict_or_unreadable")
+            return
+        }
+        if (snapshot.values.isEmpty() && !allowEmpty) {
+            backupLog("write=skipped reason=no_user_settings")
+            return
+        }
+
+        try {
+            val settings = JSONObject()
+            snapshot.values.forEach { (key, entry) ->
+                settings.put(key, JSONObject().put("type", entry.type).put("value", entry.value))
+            }
+            val payload = JSONObject()
+                .put("version", BACKUP_SCHEMA_VERSION)
+                .put("updatedAtEpochMs", System.currentTimeMillis())
+                .put("settings", settings)
+                .toString(2)
+            val payloadBytes = payload.toByteArray(StandardCharsets.UTF_8)
+            if (payloadBytes.size.toLong() > BACKUP_MAX_BYTES) {
+                throw IllegalStateException("backup_payload_too_large")
+            }
+
+            val directory = File(EXTERNAL_BACKUP_DIRECTORY)
+            if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) {
+                throw IllegalStateException("backup_directory_not_created")
+            }
+            val target = File(EXTERNAL_BACKUP_PATH)
+            val temporary = File.createTempFile(".prefs_backup_", ".tmp", directory)
+            try {
+                FileOutputStream(temporary).use { output ->
+                    output.write(payloadBytes)
+                    output.fd.sync()
+                }
+                val moved = runCatching {
+                    Files.move(temporary.toPath(), target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                    true
+                }.getOrElse {
+                    runCatching {
+                        Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                        true
+                    }.getOrDefault(false)
+                }
+                if (!moved) throw IllegalStateException("backup_atomic_replace_failed")
+            } finally {
+                if (temporary.exists()) runCatching { temporary.delete() }
+            }
+            backupLog("write=ok entries=${snapshot.values.size} path=$EXTERNAL_BACKUP_PATH")
+        } catch (t: Throwable) {
+            backupLog("write=failed error=${t.javaClass.simpleName}:${t.message ?: "unknown"}")
+        }
+    }
+
+    private fun collectExternalBackupSnapshot(context: Context): BackupSnapshot {
+        val copies = copiesOf(context.applicationContext)
+        val cpsPrefs = copies.getOrNull(0)?.prefs
+        val dpsPrefs = copies.getOrNull(1)?.prefs
+        if (cpsPrefs == null || dpsPrefs == null) return BackupSnapshot(emptyMap(), false)
+        val cpsAll = runCatching { cpsPrefs.all }.getOrNull()
+            ?: return BackupSnapshot(emptyMap(), false)
+        val dpsAll = runCatching { dpsPrefs.all }.getOrNull()
+            ?: return BackupSnapshot(emptyMap(), false)
+        val result = LinkedHashMap<String, BackupValue>()
+        var consistent = true
+
+        BACKUP_PREF_TYPES.forEach { (key, type) ->
+            val resolved = resolveExternalBackupValue(
+                cpsPrefs, dpsPrefs, cpsAll, dpsAll, key, type
+            )
+            if (!resolved.consistent) consistent = false
+            val value = resolved.value
+            if (value != null) {
+                val valid = isValidExternalBackupValue(key, type, value) &&
+                    (type != "string" || isSafeRestoredString(context, key, value as String))
+                if (valid) result[key] = BackupValue(type, value)
+                else consistent = false
+            }
+        }
+        return BackupSnapshot(result, consistent)
+    }
+
+    internal fun resolveLegacyExternalBackupValue(
+        cpsHas: Boolean,
+        cpsValue: Any?,
+        dpsHas: Boolean,
+        dpsValue: Any?,
+        type: String
+    ): BackupResolution {
+        if ((!cpsHas && cpsValue != null) || (!dpsHas && dpsValue != null) ||
+            (cpsHas && !matchesBackupType(cpsValue, type)) ||
+            (dpsHas && !matchesBackupType(dpsValue, type))) {
+            return BackupResolution(null, false)
+        }
+        return when {
+            !cpsHas && !dpsHas -> BackupResolution(null, true)
+            cpsHas != dpsHas -> BackupResolution(null, false)
+            cpsValue == dpsValue -> BackupResolution(cpsValue, true)
+            else -> BackupResolution(null, false)
+        }
+    }
+
+    internal fun resolveVersionedExternalBackupValue(
+        cpsHas: Boolean,
+        cpsValue: Any?,
+        cpsRev: Long,
+        cpsDeleted: Boolean,
+        dpsHas: Boolean,
+        dpsValue: Any?,
+        dpsRev: Long,
+        dpsDeleted: Boolean,
+        type: String
+    ): BackupResolution {
+        if ((!cpsHas && cpsValue != null) || (!dpsHas && dpsValue != null) ||
+            (cpsHas && !matchesBackupType(cpsValue, type)) ||
+            (dpsHas && !matchesBackupType(dpsValue, type))) {
+            return BackupResolution(null, false)
+        }
+
+        if (cpsRev > dpsRev || dpsRev > cpsRev) {
+            val winnerIsCps = cpsRev > dpsRev
+            val winnerHas = if (winnerIsCps) cpsHas else dpsHas
+            val winnerValue = if (winnerIsCps) cpsValue else dpsValue
+            val winnerDeleted = if (winnerIsCps) cpsDeleted else dpsDeleted
+            return when {
+                winnerDeleted && !winnerHas -> BackupResolution(null, true)
+                winnerDeleted || !winnerHas -> BackupResolution(null, false)
+                else -> BackupResolution(winnerValue, true)
+            }
+        }
+
+        if (cpsDeleted || dpsDeleted) {
+            return if (cpsDeleted && dpsDeleted && !cpsHas && !dpsHas)
+                BackupResolution(null, true)
+            else BackupResolution(null, false)
+        }
+        return when {
+            cpsHas != dpsHas -> BackupResolution(null, false)
+            !cpsHas -> BackupResolution(null, false)
+            cpsValue != dpsValue -> BackupResolution(null, false)
+            else -> BackupResolution(cpsValue, true)
+        }
+    }
+
+    private fun resolveExternalBackupValue(
+        cpsPrefs: SharedPreferences?,
+        dpsPrefs: SharedPreferences?,
+        cpsAll: Map<String, *>,
+        dpsAll: Map<String, *>,
+        key: String,
+        type: String
+    ): BackupResolution {
+        val cpsHas = cpsAll.containsKey(key)
+        val dpsHas = dpsAll.containsKey(key)
+        val cpsValue = cpsAll[key]
+        val dpsValue = dpsAll[key]
+        if ((cpsHas && !matchesBackupType(cpsValue, type)) ||
+            (dpsHas && !matchesBackupType(dpsValue, type))) {
+            return BackupResolution(null, false)
+        }
+
+        val cpsRev = readRev(cpsPrefs, key)
+        val dpsRev = readRev(dpsPrefs, key)
+        val cpsDeleted = readDel(cpsPrefs, key)
+        val dpsDeleted = readDel(dpsPrefs, key)
+        val hasRevision = cpsRev >= 0L || dpsRev >= 0L
+
+        if (hasRevision) {
+            return resolveVersionedExternalBackupValue(
+                cpsHas, cpsValue, cpsRev, cpsDeleted,
+                dpsHas, dpsValue, dpsRev, dpsDeleted, type
+            )
+        }
+        return resolveLegacyExternalBackupValue(cpsHas, cpsValue, dpsHas, dpsValue, type)
+    }
+
+    private fun matchesBackupType(value: Any?, type: String): Boolean = when (type) {
+        "boolean" -> value is Boolean
+        "string" -> value is String
+        "int" -> value is Int
+        "long" -> value is Long
+        else -> false
+    }
+
+    private fun isValidExternalBackupValue(key: String, type: String, value: Any): Boolean =
+        matchesBackupType(value, type) && decodeExternalBackupValue(key, type, value) != null
+
+    private fun readExternalBackup(file: File): Map<String, BackupValue>? {
+        if (!file.isFile || file.length() <= 0L || file.length() > BACKUP_MAX_BYTES) return null
+        val bytes = FileInputStream(file).use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8 * 1024)
+            var total = 0L
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > BACKUP_MAX_BYTES) return null
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
+        }
+        val root = JSONObject(String(bytes, StandardCharsets.UTF_8))
+        if (root.optInt("version", -1) != BACKUP_SCHEMA_VERSION) return null
+        val settings = root.optJSONObject("settings") ?: return null
+        val result = LinkedHashMap<String, BackupValue>()
+        BACKUP_PREF_TYPES.forEach { (key, expectedType) ->
+            if (!settings.has(key)) return@forEach
+            val item = settings.optJSONObject(key) ?: return null
+            if (item.optString("type", "") != expectedType ||
+                !item.has("value") || item.isNull("value")) return null
+            val decoded = decodeExternalBackupValue(key, expectedType, item.get("value")) ?: return null
+            result[key] = BackupValue(expectedType, decoded)
+        }
+        return result
+    }
+
+    internal fun decodeExternalBackupValue(key: String, type: String, raw: Any): Any? {
+        return when (type) {
+            "boolean" -> raw as? Boolean
+            "string" -> {
+                val value = raw as? String ?: return null
+                if (value.length > 32_768 || '\u0000' in value) return null
+                val keyValueValid = when (key) {
+                    "theme_mode" -> value in setOf("auto", "light", "dark", "system")
+                    "ui_head_unit_theme_mode" -> value in setOf("light", "dark")
+                    "ui_shell_theme_id" -> value in setOf(
+                        "light", "dark", "midnight", "sepia", "nordic", "daylight",
+                        "tokyoNeon", "sunsetDrive", "pearl"
+                    )
+                    "nav_style_mode" -> value in setOf("AUTO", "DAY", "NIGHT")
+                    "pref_car_paint" -> value in setOf("beige", "green", "grey", "pink", "silver", "white")
+                    "lock_car_audio_display_name", "unlock_car_audio_display_name" ->
+                        value.length <= 255 && '/' !in value && '\\' !in value &&
+                            (value.isEmpty() || !value.startsWith("."))
+                    else -> true
+                }
+                value.takeIf { keyValueValid }
+            }
+            "int" -> {
+                val number = raw as? Number ?: return null
+                val double = number.toDouble()
+                if (!double.isFinite() || double % 1.0 != 0.0 ||
+                    double < Int.MIN_VALUE.toDouble() || double > Int.MAX_VALUE.toDouble()) return null
+                val value = double.toInt()
+                val valid = when (key) {
+                    "lock_car_audio_volume" -> value in 5..100
+                    "lock_car_audio_delay" -> value in setOf(0, 150, 300)
+                    "cx_screen_saver_timeout_sec" -> value in setOf(0, 10, 30, 60, 120)
+                    "bright_day", "bright_night" -> value in 0..255
+                    else -> false
+                }
+                value.takeIf { valid }
+            }
+            "long" -> {
+                val number = raw as? Number ?: return null
+                val double = number.toDouble()
+                if (!double.isFinite() || double % 1.0 != 0.0 ||
+                    double < Long.MIN_VALUE.toDouble() || double > Long.MAX_VALUE.toDouble()) return null
+                double.toLong()
+            }
+            else -> null
+        }
+    }
+
+    private fun restoreExternalBackupIfBothStoresEmpty(context: Context): Boolean =
+        synchronized(backupRestoreLock) {
+            val app = context.applicationContext
+            if (!hasExternalReadAccess(app)) {
+                backupLog("restore=skipped reason=storage_permission_or_media_state")
+                return@synchronized false
+            }
+            val cpsPrefs = runCatching { cps(app) }.getOrNull()
+            val dpsPrefs = runCatching { dpsOrNull(app) }.getOrNull()
+            if (cpsPrefs == null || dpsPrefs == null) {
+                backupLog("restore=skipped reason=cps_or_dps_unavailable")
+                return@synchronized false
+            }
+            val cpsAll = runCatching { cpsPrefs.all }.getOrNull()
+            val dpsAll = runCatching { dpsPrefs.all }.getOrNull()
+            if (cpsAll == null || dpsAll == null) {
+                backupLog("restore=skipped reason=prefs_read_failed")
+                return@synchronized false
+            }
+            if (!shouldRestoreBackup(cpsAll, dpsAll)) {
+                backupLog("restore=skipped reason=stores_not_both_empty cps_entries=${cpsAll.size} dps_entries=${dpsAll.size}")
+                return@synchronized false
+            }
+
+            val backup = File(EXTERNAL_BACKUP_PATH)
+            if (!backup.isFile) {
+                backupLog("restore=skipped reason=backup_missing path=$EXTERNAL_BACKUP_PATH")
+                return@synchronized false
+            }
+            val entries = runCatching { readExternalBackup(backup) }.getOrNull()
+            if (entries == null) {
+                backupLog("restore=skipped reason=backup_invalid_or_too_large")
+                return@synchronized false
+            }
+            if (entries.isEmpty()) {
+                backupLog("restore=skipped reason=backup_contains_no_user_settings")
+                return@synchronized false
+            }
+
+            // Re-check immediately before writing; never merge over a store that became non-empty.
+            val cpsNow = runCatching { cpsPrefs.all }.getOrNull()
+            val dpsNow = runCatching { dpsPrefs.all }.getOrNull()
+            if (cpsNow == null || dpsNow == null || !shouldRestoreBackup(cpsNow, dpsNow)) {
+                backupLog("restore=skipped reason=stores_changed_during_read")
+                return@synchronized false
+            }
+
+            var restored = 0
+            var failed = 0
+            restoringExternalBackup = true
+            try {
+                entries.forEach { (key, value) ->
+                    if (restoreBackupValue(app, key, value)) restored++ else failed++
+                }
+            } finally {
+                restoringExternalBackup = false
+            }
+            backupLog("restore=${if (failed == 0) "ok" else "partial"} restored=$restored failed=$failed entries=${entries.size} path=$EXTERNAL_BACKUP_PATH")
+            restored > 0
+        }
+
+    private fun restoreBackupValue(context: Context, key: String, value: BackupValue): Boolean =
+        runCatching {
+            when (value.type) {
+                "boolean" -> {
+                    val expected = value.value as Boolean
+                    val saveConfirmed = if (key == "ttl_65_ativo") {
+                        putBooleanAndBumpLongEx(context, key, expected, "ttl_65_intent_gen")
+                            .let { result ->
+                                result.confirmed && result.gen > 0L &&
+                                    hasLongInBothStores(context, "ttl_65_intent_gen", result.gen)
+                            }
+                    } else {
+                        putBooleanEx(context, key, expected).confirmed
+                    }
+                    saveConfirmed && hasValueInBothStores(context, key, value)
+                }
+                "string" -> {
+                    val text = value.value as String
+                    isSafeRestoredString(context, key, text) &&
+                        putStringEx(context, key, text).confirmed &&
+                        hasValueInBothStores(context, key, value)
+                }
+                "int" -> {
+                    putInt(context, key, value.value as Int)
+                    hasValueInBothStores(context, key, value)
+                }
+                else -> false
+            }
+        }.getOrDefault(false)
+
+    private fun isSafeRestoredString(context: Context, key: String, value: String): Boolean =
+        when (key) {
+            "lock_car_audio_path", "unlock_car_audio_path" -> {
+                if (value.isEmpty()) true else runCatching {
+                    val soundDirectory = File(context.filesDir, "carlock_sounds").canonicalFile
+                    val selectedFile = File(value).canonicalFile
+                    selectedFile.parentFile == soundDirectory && !selectedFile.name.startsWith(".")
+                }.getOrDefault(false)
+            }
+            else -> true
+        }
+
+    private fun hasValueInBothStores(context: Context, key: String, expected: BackupValue): Boolean {
+        val cpsPrefs = runCatching { cps(context.applicationContext) }.getOrNull()
+        val dpsPrefs = runCatching { dpsOrNull(context.applicationContext) }.getOrNull()
+        return valueMatches(cpsPrefs, key, expected) && valueMatches(dpsPrefs, key, expected)
+    }
+
+    private fun valueMatches(prefs: SharedPreferences?, key: String, expected: BackupValue): Boolean =
+        runCatching {
+            if (prefs == null || !prefs.contains(key)) return@runCatching false
+            when (expected.type) {
+                "boolean" -> prefs.getBoolean(key, false) == expected.value
+                "string" -> prefs.getString(key, null) == expected.value
+                "int" -> prefs.getInt(key, Int.MIN_VALUE) == expected.value
+                "long" -> prefs.getLong(key, Long.MIN_VALUE) == expected.value
+                else -> false
+            }
+        }.getOrDefault(false)
+
+    private fun hasLongInBothStores(context: Context, key: String, expected: Long): Boolean {
+        val cpsPrefs = runCatching { cps(context.applicationContext) }.getOrNull()
+        val dpsPrefs = runCatching { dpsOrNull(context.applicationContext) }.getOrNull()
+        fun matches(prefs: SharedPreferences?): Boolean = runCatching {
+            prefs != null && prefs.contains(key) && prefs.getLong(key, Long.MIN_VALUE) == expected
+        }.getOrDefault(false)
+        return matches(cpsPrefs) && matches(dpsPrefs)
     }
 
     /**
@@ -303,7 +864,11 @@ object Prefs2 {
             return Save(false, 0, -1L, false,
                 "lock_${locked.reason} (межпроцессный lock не взят: запись не заявляется подтверждённой)")
         }
-        return locked.value!!
+        val result = locked.value!!
+        if (result.confirmed && isCriticalBackupKey(key)) {
+            scheduleExternalBackup(app, allowEmpty = true)
+        }
+        return result
     }
 
     /**
@@ -319,17 +884,27 @@ object Prefs2 {
         if (!locked.executed) {
             return Save(false, 0, -1L, false, "lock_${locked.reason}")
         }
-        return locked.value!!
+        val result = locked.value!!
+        if (result.confirmed && isCriticalBackupKey(key)) {
+            scheduleExternalBackup(app, allowEmpty = true)
+        }
+        return result
     }
 
-    fun putStringEx(c: Context, key: String, value: String?): Save =
-        if (value == null) removeEx(c, key) else {
-            val app = c.applicationContext
-            ProcLock.withLock(lockFile(app, key)) {
-                val copies = copiesOf(app)
-                putStringCore(copies, key, value, nextRevOf(copies, key), who)
-            }.let { if (it.executed) it.value!! else Save(false, 0, -1L, false, "lock_${it.reason}") }
+    fun putStringEx(c: Context, key: String, value: String?): Save {
+        if (value == null) return removeEx(c, key)
+        val app = c.applicationContext
+        val locked = ProcLock.withLock(lockFile(app, key)) {
+            val copies = copiesOf(app)
+            putStringCore(copies, key, value, nextRevOf(copies, key), who)
         }
+        val result = if (locked.executed) locked.value!! else
+            Save(false, 0, -1L, false, "lock_${locked.reason}")
+        if (result.confirmed && isCriticalBackupKey(key)) {
+            scheduleExternalBackup(app, allowEmpty = true)
+        }
+        return result
+    }
 
     /** Оставить для совместимости: `true`, если запись подтверждена хотя бы в одной копии. */
     fun putBoolean(c: Context, key: String, value: Boolean): Boolean =
@@ -529,6 +1104,7 @@ object Prefs2 {
         val app = c.applicationContext
         try { cps(app).edit().putInt(key, value).commit() } catch (_: Throwable) {}
         try { dps(app).edit().putInt(key, value).commit() } catch (_: Throwable) {}
+        if (isCriticalBackupKey(key)) scheduleExternalBackup(app, allowEmpty = true)
     }
 
     fun getInt(c: Context, key: String, default: Int = 0): Int {
@@ -543,6 +1119,7 @@ object Prefs2 {
         val app = c.applicationContext
         try { cps(app).edit().putLong(key, value).commit() } catch (_: Throwable) {}
         try { dps(app).edit().putLong(key, value).commit() } catch (_: Throwable) {}
+        if (isCriticalBackupKey(key)) scheduleExternalBackup(app, allowEmpty = true)
     }
 
     /**
@@ -626,6 +1203,9 @@ object Prefs2 {
                 Save(false, 0, -1L, false, "lock_${outer.value?.second ?: outer.reason}"),
                 -1L
             )
+        if (v.confirmed && isCriticalBackupKey(boolKey)) {
+            scheduleExternalBackup(app, allowEmpty = true)
+        }
         return v
     }
 
