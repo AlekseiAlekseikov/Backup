@@ -10,6 +10,7 @@ import android.util.Log
 import com.example.voiceapp3.tools.AppLog
 import android.view.View
 import com.example.voiceapp3.TelemetryPrefsMirror
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.example.voiceapp3.tools.StatusIcons
 import com.example.voiceapp3.tools.LockSound
@@ -228,7 +229,12 @@ enum class Choice(
         addProperty("ttl65", NetworkTtl.isTtl65Active(appContext))
         addProperty("ttl65Applied", NetworkTtl.appliedState(appContext))
         addProperty("ttl65PendingReason", NetworkTtl.pendingReason(appContext))
-        addProperty("perfVideo", AppPerformance.isVideo60FpsEnabled(appContext))
+        val videoIntent = AppPerformance.isVideo60FpsEnabled(appContext)
+        addProperty("perfVideo", videoIntent) // compatibility key: saved intent, not runtime evidence
+        addProperty("perfVideoIntent", videoIntent)
+        val videoFact = AppPerformance.videoRuntimeFactCached()
+        addProperty("perfVideoApplied", videoFact?.state ?: "unknown")
+        addProperty("perfVideoReason", videoFact?.reason ?: "not_read_yet")
         /* iter33p-review2 §0.1(3): `perfJit` — это ЗАПРОШЕННОЕ состояние (preference тумблера),
            а не подтверждение применения. Факт читается отдельно и честно: on / off / unknown. */
         /* iter33p (4-й заход) §0.0(5): `perfJit` — НАМЕРЕНИЕ драйвера (preference). Тумблер в UI
@@ -249,7 +255,27 @@ enum class Choice(
            не было; тумблер рисуется по факту getprop (`perfJitRuntime`/`perfJitConfirmed`). */
         addProperty("unlockSound", LockSound.isUnlockSoundEnabled(appContext))
         addProperty("unlockSoundPath", LockSound.getUnlockSelectedPath(appContext))
+        val selectedKeepAlive = AppPerformance.getKeepAliveApps(appContext).distinct()
         add("keepAliveApps", AppPerformance.getKeepAliveAppsJson(appContext))
+        val keepAliveFact = AppPerformance.keepAliveRuntimeSnapshot(appContext)
+        val keepAliveRuntime = JsonArray()
+        selectedKeepAlive.forEach { pkg ->
+            val fact = keepAliveFact?.facts?.get(pkg)
+            val item = JsonObject().apply {
+                addProperty("packageName", pkg)
+                addProperty("state", fact?.state ?: "unknown")
+                addProperty("reason", fact?.reason ?: "not_read_yet")
+                addProperty("whitelisted", fact?.whitelisted?.toString() ?: "unknown")
+                addProperty("oom", fact?.oom ?: "")
+            }
+            keepAliveRuntime.add(item)
+        }
+        add("keepAliveRuntime", keepAliveRuntime)
+        addProperty("keepAliveRuntimeSummary", when {
+            selectedKeepAlive.isEmpty() -> PerformanceFacts.keepAliveSummary(emptySet(), emptyMap())
+            keepAliveFact == null -> PerformanceFacts.keepAliveSummary(selectedKeepAlive.toSet(), emptyMap())
+            else -> PerformanceFacts.keepAliveSummary(keepAliveFact.selected, keepAliveFact.facts)
+        })
         /* iter23 P0.6: состояние root-канала для баннера в «Инструментах». */
         addProperty("rootState", AdbClient.currentState().name)
         addProperty("rootPort", AdbClient.currentPort().toString())

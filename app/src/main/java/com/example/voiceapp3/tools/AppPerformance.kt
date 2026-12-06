@@ -45,6 +45,14 @@ object AppPerformance {
     const val ASSET_VCODEC_NAME = "vcodec642.so"
     const val EXPECTED_VCODEC_MD5 = "84fc8f9d2f2ba44a4a15a04d7259f6b7"
 
+    // Read-only runtime evidence caches. Preferences remain the saved intent; these facts are separate.
+    private val VIDEO_RUNTIME_FACT = java.util.concurrent.atomic.AtomicReference<RuntimeFact?>(null)
+    private val VIDEO_RUNTIME_FACT_AT = java.util.concurrent.atomic.AtomicLong(0L)
+    private val VIDEO_RUNTIME_GENERATION = java.util.concurrent.atomic.AtomicInteger(0)
+    private val KEEP_ALIVE_RUNTIME_SNAPSHOT = java.util.concurrent.atomic.AtomicReference<KeepAliveSnapshot?>(null)
+    private val KEEP_ALIVE_RUNTIME_FACT_AT = java.util.concurrent.atomic.AtomicLong(0L)
+    private val KEEP_ALIVE_RUNTIME_GENERATION = java.util.concurrent.atomic.AtomicLong(0L)
+
     fun getPrefs(context: Context): SharedPreferences = Prefs2.cps(context)
 
     fun getKeepAlivePrefs(context: Context): SharedPreferences {
@@ -101,6 +109,77 @@ object AppPerformance {
         return raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
     }
 
+    /** Cached read-only evidence for exactly the currently selected package set. */
+    internal fun keepAliveRuntimeSnapshot(context: Context): KeepAliveSnapshot? {
+        val selected = getKeepAliveApps(context).distinct().toSet()
+        return KEEP_ALIVE_RUNTIME_SNAPSHOT.get()?.takeIf { it.selected == selected }
+    }
+
+    internal fun keepAliveRuntimeGeneration(): Long = KEEP_ALIVE_RUNTIME_GENERATION.get()
+
+    private fun invalidateKeepAliveRuntimeFacts() {
+        KEEP_ALIVE_RUNTIME_GENERATION.incrementAndGet()
+        KEEP_ALIVE_RUNTIME_SNAPSHOT.set(null)
+        KEEP_ALIVE_RUNTIME_FACT_AT.set(0L)
+    }
+
+    /**
+     * Refresh actual device-idle whitelist and oom_score_adj evidence off the UI thread.
+     * Empty output, transport errors, and malformed process data stay unknown; only explicit
+     * readback can produce on/off.
+     */
+    internal fun refreshKeepAliveRuntimeAsync(
+        context: Context,
+        minIntervalMs: Long = 5_000L,
+        onDone: (KeepAliveSnapshot) -> Unit = {},
+    ) {
+        val app = context.applicationContext
+        val selected = getKeepAliveApps(app).distinct()
+        val selectedSet = selected.toSet()
+        val generation = KEEP_ALIVE_RUNTIME_GENERATION.get()
+        val now = System.currentTimeMillis()
+        val cached = KEEP_ALIVE_RUNTIME_SNAPSHOT.get()?.takeIf { it.selected == selectedSet }
+        if (cached != null && now - KEEP_ALIVE_RUNTIME_FACT_AT.get() < minIntervalMs) {
+            runCatching { onDone(cached) }
+            return
+        }
+        if (selected.isEmpty()) {
+            val empty = KeepAliveSnapshot(emptySet(), emptyMap())
+            if (KEEP_ALIVE_RUNTIME_GENERATION.get() == generation) {
+                KEEP_ALIVE_RUNTIME_SNAPSHOT.set(empty)
+                KEEP_ALIVE_RUNTIME_FACT_AT.set(System.currentTimeMillis())
+            }
+            runCatching { onDone(empty) }
+            return
+        }
+        BgWorker.post("AppPerformance.keepAliveRuntimeFact") {
+            val whitelist = runCatching {
+                AdbClient.execute("dumpsys deviceidle whitelist 2>/dev/null", 5000, expectRoot = true)
+            }.getOrElse { Pair(1, "ERR_KEEP_ALIVE_WHITELIST_READ: ${it.javaClass.simpleName}") }
+            val facts = LinkedHashMap<String, KeepAliveFact>()
+            selected.forEach { pkg ->
+                val command = PerformanceFacts.keepAliveOomReadCommand(pkg)
+                val fact = if (command == null) {
+                    KeepAliveFact("unknown", "invalid_package", null, "")
+                } else {
+                    val oom = runCatching {
+                        AdbClient.execute(command, 5000, expectRoot = true)
+                    }.getOrElse { Pair(1, "ERR_KEEP_ALIVE_OOM_READ: ${it.javaClass.simpleName}") }
+                    PerformanceFacts.keepAlive(pkg, whitelist.first, whitelist.second, oom.first, oom.second)
+                }
+                facts[pkg] = fact
+            }
+            val snapshot = KeepAliveSnapshot(selectedSet, facts)
+            val stillCurrent = KEEP_ALIVE_RUNTIME_GENERATION.get() == generation &&
+                getKeepAliveApps(app).distinct().toSet() == selectedSet
+            if (stillCurrent) {
+                KEEP_ALIVE_RUNTIME_SNAPSHOT.set(snapshot)
+                KEEP_ALIVE_RUNTIME_FACT_AT.set(System.currentTimeMillis())
+            }
+            runCatching { onDone(snapshot) }
+        }
+    }
+
         fun getInstalledAppsInfo(context: Context): com.google.gson.JsonArray {
         val pm = context.packageManager
         val installed = pm.getInstalledApplications(0)
@@ -127,6 +206,7 @@ object AppPerformance {
     fun setKeepAliveApps(context: Context, packages: List<String>): ToolsResult {
         val joined = packages.joinToString(",")
         getKeepAlivePrefs(context).edit().putString(PREF_PACKAGES, joined).apply()
+        invalidateKeepAliveRuntimeFacts()
         BgWorker.assertNotMain("AppPerformance.setKeepAliveApps")
         val steps = mutableListOf<ToolsStep>()
         // Применяем защиту в adb / system (deviceidle whitelist + oom_score_adj),
@@ -260,30 +340,78 @@ object AppPerformance {
      * строка в `/proc/mounts` + сверка inode источника и цели.
      * Ни umount, ни mount, ни `ctl.restart`, ни `sleep` здесь нет.
      */
-    fun isVideoApplied(): Boolean = runCatching {
-        val (_, out) = AdbClient.execute(
-            "M=\$(grep -F \" $TARGET_VCODEC_PATH \" /proc/mounts 2>/dev/null | head -n1); " +
-                "echo MOUNT_LINE=\$M; " +
-                "echo SRC_INODE=\$(stat -c '%i' $STAGING_VCODEC_PATH 2>/dev/null); " +
-                "echo TGT_INODE=\$(stat -c '%i' $TARGET_VCODEC_PATH 2>/dev/null)", 4000, expectRoot = false)
-        val src = parseTag(out, "SRC_INODE")
-        val tgt = parseTag(out, "TGT_INODE")
-        // MOUNT_LINE=<строка /proc/mounts> — пустое значение значит «не смонтировано».
-        val mountLine = Regex("MOUNT_LINE=([^\\n]*)").find(out)?.groupValues?.get(1)?.trim().orEmpty()
-        mountLine.contains(TARGET_VCODEC_PATH) && src != null && src == tgt && src != "0"
-    }.getOrDefault(false)
+    private fun readVideoRuntimeFact(): RuntimeFact = try {
+        val command = PerformanceFacts.videoReadCommand(STAGING_VCODEC_PATH, TARGET_VCODEC_PATH)
+        val (rc, output) = AdbClient.execute(command, 4000, expectRoot = false)
+        PerformanceFacts.videoApplied(rc, output, TARGET_VCODEC_PATH)
+    } catch (t: Throwable) {
+        RuntimeFact("unknown", "read_exception:${t.javaClass.simpleName}")
+    }
+
+    internal fun videoRuntimeFactCached(): RuntimeFact? = VIDEO_RUNTIME_FACT.get()
+
+    internal fun videoRuntimeGeneration(): Int = VIDEO_RUNTIME_GENERATION.get()
+
+    /** Synchronous UI click marker; stale readbacks from before the click must not be displayed. */
+    internal fun markVideoClick() = invalidateVideoRuntimeFact()
+
+    private fun invalidateVideoRuntimeFact() {
+        VIDEO_RUNTIME_GENERATION.incrementAndGet()
+        VIDEO_RUNTIME_FACT.set(null)
+        VIDEO_RUNTIME_FACT_AT.set(0L)
+    }
+
+    internal fun refreshVideoRuntimeAsync(
+        minIntervalMs: Long = 5_000L,
+        onDone: (RuntimeFact) -> Unit = {},
+    ) {
+        val now = System.currentTimeMillis()
+        val cached = VIDEO_RUNTIME_FACT.get()
+        if (cached != null && now - VIDEO_RUNTIME_FACT_AT.get() < minIntervalMs) {
+            runCatching { onDone(cached) }
+            return
+        }
+        val generation = VIDEO_RUNTIME_GENERATION.get()
+        BgWorker.post("AppPerformance.videoRuntimeFact") {
+            val fact = readVideoRuntimeFact()
+            if (VIDEO_RUNTIME_GENERATION.get() == generation) {
+                VIDEO_RUNTIME_FACT.set(fact)
+                VIDEO_RUNTIME_FACT_AT.set(System.currentTimeMillis())
+            }
+            runCatching { onDone(fact) }
+        }
+    }
+
+    /** Read-only fact. Failure stays `unknown`; it is never promoted to a successful mount. */
+    fun isVideoApplied(): Boolean = readVideoRuntimeFact().state == "on"
 
     /** Только диагностика (watchdog/бут): никаких изменений в системе. */
     fun verifyVideoOnly(context: Context) {
-        if (!isVideo60FpsEnabled(context)) { LogKit.stateVideo(false); return }
-        val applied = isVideoApplied()
-        LogKit.stateVideo(applied)
-        if (applied) AppLog.i(TAG, "video_codec_swap: SKIP (already applied) — watchdog ничего не делает")
-        else AppLog.i(TAG, "video_codec_swap: not applied (boot/watchdog, no action) — включите тумблер «видео 60 fps» по клику")
+        if (!isVideo60FpsEnabled(context)) return
+        val generation = VIDEO_RUNTIME_GENERATION.get()
+        val fact = readVideoRuntimeFact()
+        if (VIDEO_RUNTIME_GENERATION.get() != generation) {
+            AppLog.i(TAG, "VIDEO_STATE stale readback skipped generation_changed")
+            return
+        }
+        VIDEO_RUNTIME_FACT.set(fact)
+        VIDEO_RUNTIME_FACT_AT.set(System.currentTimeMillis())
+        when (fact.state) {
+            "on" -> {
+                LogKit.stateVideo(true)
+                AppLog.i(TAG, "video_codec_swap: SKIP (already applied) — watchdog ничего не делает")
+            }
+            "off" -> {
+                LogKit.stateVideo(false)
+                AppLog.i(TAG, "video_codec_swap: not applied (boot/watchdog, no action) — включите тумблер «видео 60 fps» по клику")
+            }
+            else -> AppLog.w(TAG, "video_codec_swap: runtime state unknown reason=${fact.reason}")
+        }
     }
 
     fun setVideo60Fps(context: Context, enabled: Boolean): ToolsResult {
         BgWorker.assertNotMain("AppPerformance.setVideo60Fps")
+        invalidateVideoRuntimeFact()
         val steps = mutableListOf<ToolsStep>()
         val now = System.currentTimeMillis()
         try {

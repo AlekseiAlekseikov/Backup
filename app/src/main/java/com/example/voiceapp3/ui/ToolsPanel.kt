@@ -757,6 +757,7 @@ class ToolsPanel(
     private fun pagePerformance() {
         addHead("page.performance", "performance")
         addToggle("perfVideo", "Оптимизация видео (1080p 60fps)", "desc.perfVideo", def = false)
+        addVideoRuntimeLine()
         addDiv()
         addToggle("perfJit", "Учиться и оптимизировать самостоятельно (JIT)", "desc.perfJit", def = false)
         // iter33p-review2 §0.1(3): факт отдельно от запроса. Тумблер показывает намерение,
@@ -774,6 +775,7 @@ class ToolsPanel(
                 send("perf.getKeepAliveList", "{}")
             },
         )
+        addKeepAliveRuntimeLine()
     }
 
     /** Список от UiBridge: [{label, packageName, enabled}]. Диалог с чекбоксами, как в cxOpenKeepAliveModal. */
@@ -1230,6 +1232,7 @@ class ToolsPanel(
             // Само событие клика (до любых фоновых задач): устаревшие async-ответы, посчитанные
             // раньше, уже не применятся к тумблеру, тексту и предупреждению.
             if (key == "perfJit") runCatching { AppPerformance.markJitClick() }
+            if (key == "perfVideo") runCatching { AppPerformance.markVideoClick() }
             // iter53 §9.1: у клика есть номер. Он едет на backend и возвращается в снимке вместе
             // с ревизией записи — только это доказывает, что снимок видел ИМЕННО нашу запись.
             // Пока доказательства нет, показываем выбор владельца; новые клики перекрывают старые.
@@ -1430,6 +1433,130 @@ class ToolsPanel(
             setPadding(0, dp(6f), 0, 0)
         }, matchWrap())
         return box
+    }
+
+    /** Runtime evidence for video is displayed separately from the saved perfVideo preference. */
+    private fun addVideoRuntimeLine() {
+        val generation = AppPerformance.videoRuntimeGeneration()
+        val initial = AppPerformance.videoRuntimeFactCached()
+        val intent = videoIntentText()
+        val line = text(videoRuntimeLineText(initial, intent), 11.5f, palette.muted, bold = false)
+        line.setPadding(0, dp(2f), 0, dp(6f))
+        page.addView(line, matchWrap())
+        runCatching {
+            AppPerformance.refreshVideoRuntimeAsync { fresh ->
+                handler.post {
+                    if (AppPerformance.videoRuntimeGeneration() != generation) return@post
+                    line.text = videoRuntimeLineText(fresh, intent)
+                    if (initial != fresh) runCatching { onNeedState("perfVideo_runtime_readback") }
+                }
+            }
+        }
+    }
+
+    private fun videoIntentText(): String {
+        pendingClicks["perfVideo"]?.let {
+            return "ожидается ${if (it.value) "включение" else "выключение"} (запись ещё не подтверждена)"
+        }
+        return when (strState("perfVideoState")) {
+            "on" -> "включено"
+            "off" -> "выключено"
+            "unknown" -> "не подтверждено"
+            else -> "ещё не прочитано"
+        }
+    }
+
+    private fun videoRuntimeLineText(
+        fact: com.example.voiceapp3.tools.RuntimeFact?,
+        intent: String,
+    ): String {
+        val prefix = "Сохранённое намерение: $intent. Фактически на устройстве: "
+        if (fact == null) return prefix + "проверка ещё не выполнена."
+        return prefix + when (fact.state) {
+            "on" -> "включено — bind mount и inode источника/цели подтверждены."
+            "off" -> when (fact.reason) {
+                "target_mount_absent" -> "выключено — bind mount целевого файла не найден."
+                "target_inode_differs" -> "выключено — inode цели не совпадает с источником."
+                else -> "выключено (${performanceReasonText(fact.reason)})."
+            }
+            else -> "состояние неизвестно — ${performanceReasonText(fact.reason)}."
+        }
+    }
+
+    /** Runtime evidence for the saved Keep-Alive package list; readback never runs on main. */
+    private fun addKeepAliveRuntimeLine() {
+        val generation = AppPerformance.keepAliveRuntimeGeneration()
+        val initial = AppPerformance.keepAliveRuntimeSnapshot(activity)
+        val line = text(keepAliveRuntimeLineText(initial), 11.5f, palette.muted, bold = false)
+        line.setPadding(0, dp(2f), 0, dp(8f))
+        page.addView(line, matchWrap())
+        runCatching {
+            AppPerformance.refreshKeepAliveRuntimeAsync(activity) { fresh ->
+                handler.post {
+                    if (AppPerformance.keepAliveRuntimeGeneration() != generation ||
+                        AppPerformance.getKeepAliveApps(activity).distinct().toSet() != fresh.selected
+                    ) return@post
+                    line.text = keepAliveRuntimeLineText(fresh)
+                    if (initial != fresh) runCatching { onNeedState("keepAlive_runtime_readback") }
+                }
+            }
+        }
+    }
+
+    private fun keepAliveRuntimeLineText(snapshot: com.example.voiceapp3.tools.KeepAliveSnapshot?): String {
+        if (snapshot == null) {
+            val selected = AppPerformance.getKeepAliveApps(activity).distinct()
+            return if (selected.isEmpty()) {
+                "Фактически на устройстве: нет выбранных приложений."
+            } else {
+                "Фактически на устройстве: проверка ещё не выполнена для ${selected.size} приложений."
+            }
+        }
+        if (snapshot.selected.isEmpty()) return "Фактически на устройстве: нет выбранных приложений."
+        val summary = com.example.voiceapp3.tools.PerformanceFacts.keepAliveSummary(
+            snapshot.selected, snapshot.facts,
+        )
+        val details = snapshot.selected.take(8).map { pkg ->
+            val fact = snapshot.facts[pkg]
+            val status = if (fact == null) {
+                "неизвестно: ${performanceReasonText("not_read_yet")}"
+            } else when (fact.state) {
+                "on" -> performanceReasonText(fact.reason)
+                "off" -> "не применено: ${performanceReasonText(fact.reason)}"
+                else -> "неизвестно: ${performanceReasonText(fact.reason)}"
+            }
+            "$pkg — $status"
+        }
+        val remaining = snapshot.selected.size - details.size
+        return buildString {
+            append("Фактическое состояние Keep-Alive: ").append(summary)
+            if (details.isNotEmpty()) append("\n").append(details.joinToString("\n"))
+            if (remaining > 0) append("\n… и ещё ").append(remaining).append(" приложений")
+        }
+    }
+
+    private fun performanceReasonText(reason: String): String = when (reason) {
+        "mount_and_inode_match" -> "bind mount и inode подтверждены"
+        "target_mount_absent" -> "целевой mount не найден"
+        "target_inode_differs" -> "inode цели отличается"
+        "proc_mounts_unreadable" -> "не удалось прочитать /proc/mounts"
+        "mount_query_rc_missing" -> "нет кода результата проверки mount"
+        "mount_line_missing" -> "строка mount не получена"
+        "mount_line_mismatch" -> "строка mount не совпадает с целевым путём"
+        "source_inode_unreadable" -> "не удалось прочитать inode источника"
+        "target_inode_unreadable" -> "не удалось прочитать inode цели"
+        "zero_inode" -> "inode вернул нулевое значение"
+        "invalid_package" -> "некорректное имя пакета"
+        "whitelist_read_failed" -> "не удалось прочитать whitelist"
+        "not_in_deviceidle_whitelist" -> "пакет отсутствует в device-idle whitelist"
+        "oom_read_failed" -> "не удалось прочитать oom_score_adj"
+        "oom_read_empty" -> "пустой ответ о процессах"
+        "oom_read_malformed" -> "ответ о процессах некорректен"
+        "oom_score_adj_not_confirmed" -> "oom_score_adj не равен -900"
+        "whitelisted_no_running_process" -> "whitelist подтверждён; процесс сейчас не запущен"
+        "whitelist_and_oom_confirmed" -> "whitelist и oom_score_adj=-900 подтверждены"
+        "not_read_yet" -> "проверка ещё не выполнена"
+        else -> reason
     }
 
     /**
