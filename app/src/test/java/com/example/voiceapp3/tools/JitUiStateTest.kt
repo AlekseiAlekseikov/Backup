@@ -2,6 +2,7 @@ package com.example.voiceapp3.tools
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -14,33 +15,41 @@ import java.io.File
  * текст — `master_perf_jit_on/off`. ОТЛИЧИЕ (по требованию владельца): при нечитаемом `getprop`
  * показывается «состояние неизвестно», а не ложное «выключено».
  *
- * Логика положения вынесена в [JitRef.switchPosition]/[JitRef.switchUpdate], поэтому проверяется
- * целиком на JVM; в самой панели дополнительно проверяется, что программное обновление НЕ вызывает
- * обработчик пользовательского клика.
+ * Логика фактического положения вынесена в трёхзначный [JitRef.switchPositionOrNull], поэтому
+ * `unknown` остаётся нейтральным, а не превращается в preference/default. В самой панели отдельно
+ * проверяется, что программное обновление НЕ вызывает обработчик пользовательского клика.
  */
 class JitUiStateTest {
 
     private fun code(rel: String): String =
         listOf(File(rel), File("app/$rel")).first { it.isFile }.readText()
 
+    private fun runtimePosition(confirmed: String): Boolean? {
+        val method = JitRef::class.java.methods.firstOrNull {
+            it.name == "switchPositionOrNull" && it.parameterCount == 1
+        }
+        assertNotNull("JIT runtime position is explicitly three-valued", method)
+        return method!!.invoke(JitRef, confirmed) as Boolean?
+    }
+
     @Test
     fun confirmedOnWinsOverPreferenceOff() {
         // `getprop=true`, preference=false ⇒ тумблер включён (раньше был выключен — это и был баг).
-        assertTrue(JitRef.switchPosition("on", preference = false))
+        assertEquals(true, runtimePosition("on"))
         assertEquals("программное обновление переставляет тумблер",
             true, JitRef.switchUpdate(false, "on"))
     }
 
     @Test
     fun confirmedOffWinsOverPreferenceOn() {
-        assertFalse(JitRef.switchPosition("off", preference = true))
+        assertEquals(false, runtimePosition("off"))
         assertEquals(false, JitRef.switchUpdate(true, "off"))
     }
 
     @Test
-    fun unknownKeepsPreferenceAndSaysUnknown() {
-        assertTrue(JitRef.switchPosition("unknown", preference = true))
-        assertFalse(JitRef.switchPosition("unknown", preference = false))
+    fun unknownHasNoPositionAndSaysUnknown() {
+        assertNull("неизвестное — нейтральное состояние, не preference/default",
+            runtimePosition("unknown"))
         assertNull("неизвестное не переставляется программно", JitRef.switchUpdate(true, "unknown"))
         assertNull(JitRef.switchUpdate(false, "unknown"))
         assertEquals("unknown", JitRef.confirmedState(null))
@@ -68,7 +77,12 @@ class JitUiStateTest {
         // НЕ выдаётся за OFF (в заголовке появляется «состояние ещё не прочитано»).
         // iter54 §10: при `unknown` сначала ПОСЛЕДНЕЕ ИЗВЕСТНОЕ, и только затем значение из
         // снимка/дефолт — иначе подставленный default выглядел как подтверждённый факт.
-        assertTrue(panel.contains("JitRef.switchPosition(jitConfirmed ?: \"unknown\", lastKnown ?: raw ?: def)"))
+        assertTrue("позиция строится только из runtime-факта",
+            panel.contains("JitRef.switchPositionOrNull(jitConfirmed ?: \"unknown\")"))
+        assertFalse("unknown не падает обратно на preference/last-known/default",
+            panel.contains("JitRef.switchPosition(jitConfirmed ?: \"unknown\", lastKnown ?: raw ?: def)"))
+        assertTrue("unknown не выдаётся за активное бинарное положение",
+            panel.contains("jitPosition != null || pend != null"))
         assertTrue(panel.contains("val raw = boolState(key)"))
         assertTrue(panel.contains("состояние ещё не прочитано"))
         assertTrue("подпись про неизвестное состояние есть",
