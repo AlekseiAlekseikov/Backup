@@ -14,6 +14,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.example.voiceapp3.R
+import com.example.voiceapp3.handlers.VehicleModeModel
+import com.example.voiceapp3.handlers.VehicleModePreferences
 import com.example.voiceapp3.nav.NavTheme
 import com.google.gson.JsonObject
 import java.util.concurrent.Executors
@@ -128,8 +130,8 @@ class QuickPanel(
     }
 
     private fun resetState() {
-        modeSel = "Комфорт"
-        recupSel = "Средняя"
+        modeSel = VehicleModeModel.driveLabel(VehicleModePreferences.savedDrive(activity)) ?: "Комфорт"
+        recupSel = VehicleModeModel.recupLabel(VehicleModePreferences.savedRecup(activity)) ?: "Средняя"
         airSel = "Лицо"
         recircOn = false
         heatOn.clear()

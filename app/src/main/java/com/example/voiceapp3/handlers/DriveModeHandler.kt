@@ -1,5 +1,6 @@
 package com.example.voiceapp3.handlers
 
+import android.content.Context
 import android.util.Log
 import com.example.voiceapp3.IntentHandler
 import com.example.voiceapp3.PredictionResult
@@ -22,7 +23,8 @@ import com.example.voiceapp3.car.VehiclePropertyHelper
  * Успех = запись прошла.
  */
 class DriveModeHandler(
-    private val vehiclePropertyHelper: VehiclePropertyHelper
+    private val vehiclePropertyHelper: VehiclePropertyHelper,
+    private val context: Context,
 ) : IntentHandler {
 
     companion object {
@@ -38,16 +40,15 @@ class DriveModeHandler(
         val text = (prediction.normalizedText.ifBlank { prediction.text })
             .lowercase()
             .replace('ё', 'е')
-        val mode = (prediction.entities["mode"] as? String) ?: detectMode(text)
+        val rawMode = (prediction.entities["mode"] as? String) ?: detectMode(text)
+        val mode = VehicleModeModel.normalizeDrive(rawMode)
         Log.i(TAG, "cmd='${prediction.text}' mode=$mode")
         if (mode == null) {
             Log.w(TAG, "не понял режим: '$text'")
             return false
         }
-        val value = valueFor(mode) ?: return false
-        val written = Ex2Vehicle.setInt(
-            vehiclePropertyHelper, Ex2Vehicle.DRIVE_MODE, 0, value
-        )
+        val value = VehicleModeModel.driveValue(mode) ?: return false
+        val written = VehicleModePreferences.selectDrive(context, vehiclePropertyHelper, mode)
         if (!written) {
             Log.w(TAG, "drive mode $mode value=$value не записалось")
             return false
@@ -55,13 +56,6 @@ class DriveModeHandler(
         val read = Ex2Vehicle.getInt(vehiclePropertyHelper, Ex2Vehicle.DRIVE_MODE, 0)
         Log.i(TAG, "drive mode $mode value=$value read=$read")
         return true
-    }
-
-    private fun valueFor(mode: String): Int? = when (mode) {
-        MODE_COMFORT -> Ex2Vehicle.MODE_COMFORT
-        MODE_ECO -> Ex2Vehicle.MODE_ECO
-        MODE_SPORT -> Ex2Vehicle.MODE_SPORT
-        else -> null
     }
 
     internal fun detectMode(text: String): String? = when {

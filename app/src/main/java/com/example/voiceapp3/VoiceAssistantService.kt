@@ -41,6 +41,7 @@ import com.example.voiceapp3.car.MediaCenterBridge
 import com.example.voiceapp3.car.VehiclePropertyDumper
 import com.example.voiceapp3.car.VehiclePropertyHelper
 import com.example.voiceapp3.handlers.AcControlHandler
+import com.example.voiceapp3.handlers.VehicleModePreferences
 import com.example.voiceapp3.media.MediaSessionCoordinator
 import com.example.voiceapp3.tools.AppLog
 import com.example.voiceapp3.tools.AppPerformance
@@ -300,6 +301,7 @@ class VoiceAssistantService : Service() {
 
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         vehiclePropertyHelper = VehiclePropertyHelper(applicationContext)
+        requestVehicleModeRestore("service_start")
 
         initMediaPlayer()
         initAudioFocusRequest()
@@ -612,6 +614,48 @@ class VoiceAssistantService : Service() {
     private val BRIGHTNESS_SYNC_MS = 60_000L
     private val SETTINGS_WATCHDOG_MS = 60_000L
 
+    private fun requestVehicleModeRestore(trigger: String) {
+        if (!::vehiclePropertyHelper.isInitialized) {
+            AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger skipped=helper_not_initialized")
+            return
+        }
+        val app = applicationContext
+        val helper = vehiclePropertyHelper
+        BgWorker.post("VehicleMode.restore.$trigger") {
+            val pending = runCatching { VehicleModePreferences.restoreSaved(app, helper) }
+                .getOrElse {
+                    AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger failed=${it.javaClass.simpleName}")
+                    return@post
+                }
+            scheduleVehicleModeRestoreRetry(app, helper, pending, trigger, attempt = 1)
+        }
+    }
+
+    private fun scheduleVehicleModeRestoreRetry(
+        app: Context,
+        helper: VehiclePropertyHelper,
+        pending: VehicleModePreferences.RestoreReport,
+        trigger: String,
+        attempt: Int,
+    ) {
+        if (!pending.retryNeeded) return
+        if (attempt > 2) {
+            AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger pending_drive=${pending.retryDrive} " +
+                "pending_recup=${pending.retryRecup} retries=2 exhausted")
+            return
+        }
+        BgWorker.postDelayed("VehicleMode.restoreRetry.$trigger.$attempt", 600L * attempt) {
+            val next = runCatching {
+                VehicleModePreferences.retryFailed(app, helper, pending.retryDrive, pending.retryRecup)
+            }.getOrElse {
+                AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger retry=$attempt " +
+                    "failed=${it.javaClass.simpleName}")
+                return@postDelayed
+            }
+            scheduleVehicleModeRestoreRetry(app, helper, next, trigger, attempt + 1)
+        }
+    }
+
     private fun registerScreenWakeReceiver() {
         if (screenWakeReceiver != null) return
         screenWakeReceiver = object : BroadcastReceiver() {
@@ -619,6 +663,9 @@ class VoiceAssistantService : Service() {
                 when (intent.action) {
                     Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                         launchIfWakeEnabled()
+                        if (intent.action == Intent.ACTION_SCREEN_ON) {
+                            requestVehicleModeRestore("screen_on")
+                        }
                         /* Stage CXT-2: восстановление яркости после
                            пробуждения — порт w0.m.w: применяется корзина
                            текущего режима (день/ночь). До включённого

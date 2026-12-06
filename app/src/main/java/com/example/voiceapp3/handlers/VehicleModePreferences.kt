@@ -1,0 +1,133 @@
+package com.example.voiceapp3.handlers
+
+import android.content.Context
+import com.example.voiceapp3.car.Ex2Vehicle
+import com.example.voiceapp3.car.VehiclePropertyHelper
+import com.example.voiceapp3.tools.AppLog
+import com.example.voiceapp3.tools.Prefs2
+import com.example.voiceapp3.tools.Toggles45
+
+/** Durable owner selections for the two VHAL modes reset by parking/wake. */
+internal object VehicleModePreferences {
+    const val DRIVE_KEY = "vehicle_drive_mode_selected"
+    const val RECUP_KEY = "vehicle_recup_mode_selected"
+
+    data class RestoreReport(
+        val retryDrive: String? = null,
+        val retryRecup: String? = null,
+    ) {
+        val retryNeeded: Boolean get() = retryDrive != null || retryRecup != null
+    }
+
+    /** Serializes lifecycle restoration with a new selection so an old restore cannot win. */
+    private val applyLock = Any()
+
+    fun savedDrive(context: Context): String? =
+        readMode(context, DRIVE_KEY, VehicleModeModel::normalizeDrive)
+
+    fun savedRecup(context: Context): String? =
+        readMode(context, RECUP_KEY, VehicleModeModel::normalizeRecup)
+
+    /** Save the owner's choice before touching VHAL; failed VHAL writes remain eligible for retry. */
+    fun selectDrive(context: Context, helper: VehiclePropertyHelper, raw: String): Boolean {
+        val mode = VehicleModeModel.normalizeDrive(raw) ?: return false
+        synchronized(applyLock) {
+            if (!saveMode(context, DRIVE_KEY, mode, "drive")) {
+                AppLog.w(TAG, "select drive=$mode aborted reason=selection_not_persisted")
+                return false
+            }
+            val value = VehicleModeModel.driveValue(mode) ?: return false
+            val written = Ex2Vehicle.setInt(helper, Ex2Vehicle.DRIVE_MODE, 0, value)
+            AppLog.i(TAG, "select drive=$mode persisted=yes vhal_write=${if (written) "ok" else "failed"}")
+            return written
+        }
+    }
+
+    /** Save the owner's choice before touching VHAL; failed VHAL writes remain eligible for retry. */
+    fun selectRecup(context: Context, helper: VehiclePropertyHelper, raw: String): Boolean {
+        val mode = VehicleModeModel.normalizeRecup(raw) ?: return false
+        synchronized(applyLock) {
+            if (!saveMode(context, RECUP_KEY, mode, "recup")) {
+                AppLog.w(TAG, "select recup=$mode aborted reason=selection_not_persisted")
+                return false
+            }
+            val value = VehicleModeModel.recupValue(mode) ?: return false
+            val written = Ex2Vehicle.setInt(helper, Ex2Vehicle.RECUP_MODE, 0, value)
+            AppLog.i(TAG, "select recup=$mode persisted=yes vhal_write=${if (written) "ok" else "failed"}")
+            return written
+        }
+    }
+
+    /** Restore only selections that were actually saved; absence/conflict never becomes a default. */
+    fun restoreSaved(context: Context, helper: VehiclePropertyHelper): RestoreReport =
+        synchronized(applyLock) {
+            val plan = VehicleModeModel.restorePlan(savedDrive(context), savedRecup(context))
+            if (plan.isEmpty) {
+                AppLog.i(TAG, "restore action=none reason=no_confirmed_selection")
+                RestoreReport()
+            } else {
+                apply(plan, helper)
+            }
+        }
+
+    /** Retry failed writes only while the owner's stored selection still matches the failed value. */
+    fun retryFailed(
+        context: Context,
+        helper: VehiclePropertyHelper,
+        drive: String?,
+        recup: String?,
+    ): RestoreReport = synchronized(applyLock) {
+        val current = VehicleModeModel.restorePlan(savedDrive(context), savedRecup(context))
+        val plan = VehicleModeModel.restorePlan(
+            drive = drive?.takeIf { it == current.drive },
+            recup = recup?.takeIf { it == current.recup },
+        )
+        if (plan.isEmpty) {
+            AppLog.i(TAG, "restore retry=skip reason=selection_changed_or_no_pending_mode")
+            RestoreReport()
+        } else {
+            apply(plan, helper)
+        }
+    }
+
+    private fun apply(plan: VehicleModeModel.RestorePlan, helper: VehiclePropertyHelper): RestoreReport {
+        val driveWritten = plan.drive?.let { mode ->
+            VehicleModeModel.driveValue(mode)?.let { value ->
+                Ex2Vehicle.setInt(helper, Ex2Vehicle.DRIVE_MODE, 0, value)
+            }
+        }
+        val recupWritten = plan.recup?.let { mode ->
+            VehicleModeModel.recupValue(mode)?.let { value ->
+                Ex2Vehicle.setInt(helper, Ex2Vehicle.RECUP_MODE, 0, value)
+            }
+        }
+        AppLog.i(TAG, "restore drive=${plan.drive ?: "none"}:${driveWritten ?: "skip"} " +
+            "recup=${plan.recup ?: "none"}:${recupWritten ?: "skip"} " +
+            "(owner preference only; retries only on VHAL write failure)")
+        return RestoreReport(
+            retryDrive = plan.drive?.takeIf { driveWritten != true },
+            retryRecup = plan.recup?.takeIf { recupWritten != true },
+        )
+    }
+
+    private fun readMode(
+        context: Context,
+        key: String,
+        normalize: (String?) -> String?,
+    ): String? = runCatching {
+        when (val read = Prefs2.readString(context, key)) {
+            is Toggles45.Resolved.Value -> normalize(read.v)
+            else -> null
+        }
+    }.onFailure { AppLog.w(TAG, "read key=$key failed: ${it.javaClass.simpleName}") }
+        .getOrNull()
+
+    private fun saveMode(context: Context, key: String, value: String, label: String): Boolean {
+        val saved = runCatching { Prefs2.putString(context, key, value) }.getOrDefault(false)
+        if (!saved) AppLog.w(TAG, "save mode=$label value=$value persisted=no")
+        else AppLog.i(TAG, "save mode=$label value=$value persisted=yes")
+        return saved
+    }
+
+    private const val TAG = "CENTRAL_VehicleModes"
+}
