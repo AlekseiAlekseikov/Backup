@@ -72,11 +72,14 @@ object JitRef {
         null, Prop.UNKNOWN -> "unknown"
     }
 
-    /** Положение тумблера: `on`/`off` — по подтверждённому факту, при `unknown` — preference. */
-    fun switchPosition(confirmed: String, preference: Boolean): Boolean = when (confirmed) {
+    /**
+     * Runtime-only положение тумблера: `on` → true, `off` → false, unknown/неожиданное → null.
+     * `null` специально не подменяется preference, default или last-known значением.
+     */
+    fun switchPositionOrNull(runtimeState: String?): Boolean? = when (runtimeState) {
         "on" -> true
         "off" -> false
-        else -> preference
+        else -> null
     }
 
     /** Что сделать с тумблером после фонового чтения: `true/false` — переставить, `null` — нет. */

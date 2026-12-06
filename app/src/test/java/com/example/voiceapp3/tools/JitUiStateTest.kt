@@ -72,11 +72,8 @@ class JitUiStateTest {
         assertTrue("и возвращается после", fn.contains("setOnCheckedChangeListener { _, checked -> listener(checked) }"))
         assertFalse("программное обновление не пишет настройку", fn.contains("addProperty(key"))
         assertFalse(fn.contains("send(\"settings.change\""))
-        // Положение при построении — из подтверждённого факта.
-        // §4 iter45: значение берётся один раз в `raw` — и `null` («не прочитано») больше
-        // НЕ выдаётся за OFF (в заголовке появляется «состояние ещё не прочитано»).
-        // iter54 §10: при `unknown` сначала ПОСЛЕДНЕЕ ИЗВЕСТНОЕ, и только затем значение из
-        // снимка/дефолт — иначе подставленный default выглядел как подтверждённый факт.
+        // Положение JIT строится только из runtime getprop-факта. При `unknown` оно `null`:
+        // UI показывает нейтральное выключенное/disabled-положение, без preference/default/last-known.
         assertTrue("позиция строится только из runtime-факта",
             panel.contains("JitRef.switchPositionOrNull(jitConfirmed ?: \"unknown\")"))
         assertFalse("unknown не падает обратно на preference/last-known/default",

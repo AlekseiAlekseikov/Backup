@@ -159,8 +159,8 @@ enum class Choice(
         val o = JsonObject().apply {
         // §Г iter48: неизвестность доходит до UI. Раньше конфликт/нечитаемое значение молча
         // превращались в `default`, и тумблер показывал выдуманное состояние владельца.
-        // Теперь для каждого тумблера есть трёхзначный `*State` (on|off|unknown) и список
-        // `prefsUnknown`; значение `t.key` остаётся для совместимости, но не выдаётся за факт.
+        // Preference tri-state и `prefsUnknown` остаются раздельными; `perfJitState` ниже —
+        // отдельный runtime getprop факт, не сохранённое намерение.
         val unknownPrefs = com.google.gson.JsonArray()
         Toggle.values().forEach { t ->
             // §6.1 iter47: снимок читает ЧЕРЕЗ согласование CPS/DPS, а не прямо из CPS.
@@ -172,7 +172,10 @@ enum class Choice(
                 Toggles45.Resolved.Conflict, Toggles45.Resolved.Unknown -> null
             }
             addProperty(t.key, tri ?: t.default)
-            addProperty(t.key + "State", when (tri) {
+            // perfJitState is reserved for the runtime getprop fact below; keep the saved-intent
+            // certainty separately so an unknown preference cannot masquerade as runtime state.
+            val stateKey = if (t.key == "perfJit") "perfJitPreferenceState" else t.key + "State"
+            addProperty(stateKey, when (tri) {
                 true -> "on"
                 false -> "off"
                 null -> "unknown"
@@ -235,12 +238,7 @@ enum class Choice(
         val videoFact = AppPerformance.videoRuntimeFactCached()
         addProperty("perfVideoApplied", videoFact?.state ?: "unknown")
         addProperty("perfVideoReason", videoFact?.reason ?: "not_read_yet")
-        /* iter33p-review2 §0.1(3): `perfJit` — это ЗАПРОШЕННОЕ состояние (preference тумблера),
-           а не подтверждение применения. Факт читается отдельно и честно: on / off / unknown. */
-        /* iter33p (4-й заход) §0.0(5): `perfJit` — НАМЕРЕНИЕ драйвера (preference). Тумблер в UI
-           берёт состояние из `perfJitConfirmed`, который выводится из ФАКТА: runtime=true ⇒ вкл,
-           runtime=false И подтверждённая операция с `want=false` ⇒ выкл, иначе `unknown`.
-           Ложный `off` при недоступном property больше невозможен. */
+        /* `perfJit` remains the saved user intent; it is not runtime evidence. */
         addProperty("perfJit", AppPerformance.isAutoOptimizeEnabled(appContext))
         val jitFact = AppPerformance.jitRuntimeFactCached()
         addProperty("perfJitRuntime", when (jitFact?.value) {
@@ -250,9 +248,10 @@ enum class Choice(
         })
         addProperty("perfJitRuntimeRaw", jitFact?.raw ?: "")
         addProperty("perfJitRuntimeReason", jitFact?.reason ?: "not_read_yet")
+        // Runtime-only state consumed by the UI: getprop true/false → on/off, unreadable → unknown.
+        addProperty("perfJitState", AppPerformance.jitConfirmedState(appContext))
+        // Compatibility alias for existing diagnostics/consumers.
         addProperty("perfJitConfirmed", AppPerformance.jitConfirmedState(appContext))
-        /* iter65: `perfJitState`/`perfJitWhy`/`perfJitText` (модель JitUi) удалены — потребителей в UI
-           не было; тумблер рисуется по факту getprop (`perfJitRuntime`/`perfJitConfirmed`). */
         addProperty("unlockSound", LockSound.isUnlockSoundEnabled(appContext))
         addProperty("unlockSoundPath", LockSound.getUnlockSelectedPath(appContext))
         val selectedKeepAlive = AppPerformance.getKeepAliveApps(appContext).distinct()

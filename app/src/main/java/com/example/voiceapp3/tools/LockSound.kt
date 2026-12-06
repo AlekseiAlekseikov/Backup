@@ -936,9 +936,12 @@ object LockSound {
         val appCtx = ctx.applicationContext
         // P1: всё что ниже — ADB/mount, на BgWorker а не на main.
         BgWorker.post("LockSound.bind") {
+            // Обычная отправка ждёт полной сверки. Только для изолированного late-shell ниже
+            // передадим bind-скрипту точные старые stage-пути, чтобы новый слой мог безопасно
+            // лечь поверх них, не снимая их и не заменяя их evidence/state.
+            var lateShellStages = emptyList<String>()
             // iter52 §5.1(2): незавершённую операцию нельзя перетирать новой. Сверяем журнал
-            // ДО записи собственного PLANNED; если сверка показала чужой/недоказанный слой —
-            // он останется в журнале как UNDEFINED, и мы это увидим в логе, а не потеряем.
+            // ДО записи собственного PLANNED; конфликт/unknown в общем случае остаётся блокировкой.
             // reconcileFirst=false — это вызов ИЗ сверки: иначе сверка → применение → сверка
             // зацикливается на записи, которую снять нельзя (чужой слой).
             gateEnter("bind")
@@ -963,19 +966,57 @@ object LockSound {
                             return@post
                         }
                         is LockOp.SoundRecovery.Conflict -> {
-                            AppLog.e(appCtx, TAG, "LOCKSOUND_BIND BLOCKED ${recovery.wire()} " +
-                                "action=no_send (журнал/слой не разрешён: намерение сохранено, " +
-                                "новый bind не отправляется)")
-                            recordBindFailure("reconcile_conflict:" + recovery.reason, appCtx, deterministic = false)
-                            markUnknown(appCtx, "recovery_conflict:" + recovery.reason)
-                            lastReconcilePendingReason = recovery.reason
-                            return@post
+                            if (recovery.mayStartDistinctBind) {
+                                val lateIds = recovery.lateShellOps.distinct()
+                                val journalRead = readOpJournal(appCtx)
+                                val journal = (journalRead as? LockOp.JournalRead.Readable)?.value
+                                val oldOps = lateIds.mapNotNull { journal?.ops?.get(it) }
+                                val unresolvedIds = journal?.unresolved()?.map { it.id }?.toSet()
+                                val journalConfirmsSeparateAttempt = journal != null && journal.broken == 0 &&
+                                    lateIds.isNotEmpty() && unresolvedIds == lateIds.toSet() &&
+                                    oldOps.size == lateIds.size && oldOps.all { old ->
+                                        old.state == LockOp.State.UNDEFINED &&
+                                            old.evidence.isNotBlank() &&
+                                            old.stage.startsWith(MountInfo.STAGE_PREFIX) &&
+                                            old.stage.endsWith(".wav") &&
+                                            old.targets.isNotEmpty() && old.targets.all { isOurLockPath(it) }
+                                    }
+                                if (!journalConfirmsSeparateAttempt) {
+                                    AppLog.e(appCtx, TAG, "LOCKSOUND_BIND BLOCKED ${recovery.wire()} " +
+                                        "reason=late_shell_journal_mismatch action=no_send " +
+                                        "(неизвестная операция не переписана; нет подтверждённого набора её stage/evidence)")
+                                    recordBindFailure("reconcile_conflict:late_shell_journal_mismatch", appCtx,
+                                        deterministic = false)
+                                    markUnknown(appCtx, "recovery_conflict:" + recovery.reason)
+                                    lastReconcilePendingReason = recovery.reason
+                                    return@post
+                                }
+                                // Сохраняем адреса/состояния старых операций как есть. Новый nonce,
+                                // stage и opId ниже создадут самостоятельную запись; mount-скрипт
+                                // может только накрыть известный старый слой, но не снять его.
+                                lateShellStages = oldOps.map { it.stage }
+                                markUnknown(appCtx, "late_shell_possible:" + lateIds.joinToString(",") +
+                                    ":separate_bind_pending")
+                                AppLog.w(appCtx, TAG, "LOCKSOUND_BIND RECOVERY ${recovery.wire()} " +
+                                    "action=send_separate old_terminal=unknown old_evidence=preserved " +
+                                    "old_ops=${lateIds.joinToString(",")} " +
+                                    "(отправляется новая bind-операция; старые записи остаются UNDEFINED до своего terminal-свидетельства)")
+                                lastReconcilePendingReason = recovery.reason
+                            } else {
+                                AppLog.e(appCtx, TAG, "LOCKSOUND_BIND BLOCKED ${recovery.wire()} " +
+                                    "action=no_send (журнал/слой не разрешён: намерение сохранено, " +
+                                    "новый bind не отправляется)")
+                                recordBindFailure("reconcile_conflict:" + recovery.reason, appCtx, deterministic = false)
+                                markUnknown(appCtx, "recovery_conflict:" + recovery.reason)
+                                lastReconcilePendingReason = recovery.reason
+                                return@post
+                            }
                         }
                     }
                 }
-                // §5.2 iter47: staging-файл УНИКАЛЕН для (поколение + содержимое). Раньше все
-                // задачи писали в один и тот же путь: параллельная задача могла подменить файл
-                // между копированием и bind, и на цель монтировался ЧУЖОЙ звук.
+                // §5.2 iter47 + late-shell fence: staging уникален для поколения, содержимого
+                // И конкретной попытки. Иначе старый late-shell слой и новый bind могли бы иметь
+                // одинаковый source-root, и reconciliation старой операции снял бы новый слой.
                 val ourMountsBefore = readOwnMounts(ctx)
                 val bytes0 = runCatching { soundFile.readBytes() }.getOrNull()
                 if (bytes0 == null) {
@@ -984,7 +1025,8 @@ object LockSound {
                 }
                 val contentHash = String.format("%08x",
                     java.util.zip.CRC32().apply { update(bytes0) }.value)
-                val stagePath = "/data/local/tmp/carlock_custom_g${gen}_$contentHash.wav"
+                val bindNonce = ScriptDelivery.newNonce()
+                val stagePath = "/data/local/tmp/carlock_custom_g${gen}_${contentHash}_$bindNonce.wav"
                 if (!soundFile.exists() || !soundFile.canRead()) {
                     recordBindFailure("source file unreadable: ${soundFile.absolutePath}", appCtx, deterministic = true)
                     return@post
@@ -1032,7 +1074,7 @@ object LockSound {
                 // доказывается по /proc/self/mountinfo (mount ID + root), а не по первому полю
                 // /proc/mounts (там устройство ФС). `umount … || true` внутри больше нет:
                 // rc фиксируется, результат перечитывается, «снято» заявляется только по факту.
-                val bindScript = LockMountScripts.bindScript(stagePath)
+                val bindScript = LockMountScripts.bindScript(stagePath, lateShellStages)
                 // iter33h A1.5: перед любой записью маунта — проверка пути. Скрипт трогает только
                 // /vendor/etc/carlock/*.wav; если глоб вдруг вернёт что-то другое, это отсекается здесь.
                 // iter51 §3.2: список целей читается ДО монтирования и с проверкой rc. Раньше
@@ -1076,12 +1118,12 @@ object LockSound {
                 // после ответа: потеря ответа/смерть процесса оставляла реально созданные слои
                 // без учёта, и снять их было нечем. Если запись не подтверждена чтением —
                 // bind не отправляется (иначе возможно необратимое неучтённое монтирование).
-                val opId = "bind_" + gen + "_" + Stage0.hash(stagePath)
+                val opId = "bind_${gen}_$bindNonce"
                 // iter57 §5.1: IDENTITY И СВИДЕТЕЛЬСТВО — ДО ЖУРНАЛА И ДО ОТПРАВКИ.
                 // Раньше запись была `PLANNED` без пути, путь появлялся только из результата
                 // доставки: смерть процесса между отправкой и возвратом оставляла возможный
                 // старый shell без адреса, по которому его terminal можно дочитать.
-                val prepared = ScriptDelivery.prepare("lock_bind", bindScript)
+                val prepared = ScriptDelivery.prepare("lock_bind", bindScript, nonce = bindNonce)
                 val op = LockOp.BindOp(
                     id = opId, gen = gen, desired = true, stage = stagePath,
                     targets = glideTargets, state = LockOp.State.PLANNED,
@@ -1097,7 +1139,7 @@ object LockSound {
                 AppLog.i(ctx, TAG, "LOCKSOUND_OP planned ${op.wire()} evidence=${op.evidence} " +
                     "(запись журнала подтверждена чтением ДО mount; путь-свидетельство известен " +
                     "ДО отправки; fsync не заявляется)")
-                val bindPlan = ScriptDelivery.plan("lock_bind", bindScript)
+                val bindPlan = prepared.plan
                 AppLog.i(ctx, TAG, "LOCKSOUND_BIND TRANSPORT ${bindPlan.wire()} " +
                     "(длина измерена по фактическим UTF-8 байтам, не по оценке)")
                 // iter54 §5: bind — операция с НЕОБРАТИМЫМ side effect (mount), поэтому её

@@ -103,9 +103,9 @@ class V68LateBindJitUiTest {
             lockSound.contains("LockMountScripts.bindScript(stagePath, lateShellStages)"))
         assertTrue("each attempt has a fresh nonce in its stage identity",
             lockSound.contains("val bindNonce = ScriptDelivery.newNonce()") &&
-                lockSound.contains("carlock_custom_g\${'$'}{gen}_\${'$'}{contentHash}_\${'$'}bindNonce.wav"))
+                lockSound.contains("carlock_custom_g${'$'}{gen}_${'$'}{contentHash}_${'$'}bindNonce.wav"))
         assertTrue("journal operation ID is tied to the new attempt nonce",
-            lockSound.contains("val opId = \"bind_\${'$'}{gen}_\${'$'}bindNonce\""))
+            lockSound.contains("val opId = \"bind_${'$'}{gen}_${'$'}bindNonce\""))
         assertTrue("delivery evidence uses that same nonce",
             lockSound.contains("ScriptDelivery.prepare(\"lock_bind\", bindScript, nonce = bindNonce)"))
         assertTrue("the new operation still gates applied on complete mount evidence and its own durable DONE",

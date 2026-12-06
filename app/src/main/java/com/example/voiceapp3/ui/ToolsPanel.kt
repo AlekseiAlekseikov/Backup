@@ -1159,46 +1159,40 @@ class ToolsPanel(
     }
 
     private fun addToggle(key: String, title: String, descKey: String?, def: Boolean): android.view.View? {
-        // iter33p §0.0(5): у JIT тумблер показывает ПОДТВЕРЖДЁННЫЙ факт (`on`/`off`), а при
-        // недоступном property — `unknown` с явной пометкой, а не ложное «выключено».
-        val jitConfirmed = if (key == "perfJit") strState("perfJitConfirmed") else null
-        // Положение тумблера JIT = ПОДТВЕРЖДЁННЫЙ факт getprop (`on`/`off`), как
-        // `toggle.setActive(getprop)` в `w0/r7`; preference участвует только когда факта нет
-        // (`unknown`) — и тогда это видно по подписи «состояние неизвестно».
-        // §4 iter45: `null` здесь означает «значение ещё не прочитано» (снимка не было или
-        // ключа нет), а НЕ «выключено». Раньше такое состояние рисовалось как OFF.
+        // JIT switch position is runtime-only: perfJitState is on/off/unknown from getprop,
+        // never the saved preference or a last-known/default substitute.
+        val jitConfirmed = if (key == "perfJit") strState("perfJitState") else null
+        val jitPosition = if (key == "perfJit")
+            JitRef.switchPositionOrNull(jitConfirmed ?: "unknown") else null
+        // §4 iter45: `null` for other toggles means «not read yet» (no snapshot/key), not OFF.
         val raw = boolState(key)
-        // iter49 §6: backend печатает трёхзначное `<key>State` (on|off|unknown) и список
-        // `prefsUnknown`. Раньше UI это НЕ использовал: при конфликте копий CPS/DPS тумблер
-        // показывал `t.key`=default как факт. Теперь «unknown» из снимка означает «состояние
-        // НЕ подтверждено» — подпись говорит об этом прямо, без красного текста и без новых кнопок.
-        val prefsState = strState(key + "State")
+        // For ordinary toggles, `<key>State` is the saved-preference tri-state. JIT's preference
+        // certainty is separate; its `<key>State` key is reserved for the runtime getprop fact.
+        val prefsState = if (key == "perfJit") strState("perfJitPreferenceState")
+            else strState(key + "State")
         val prefsUnknownByBackend = prefsState == "unknown"
         // §4.1 iter46: «известность» теперь ПО КЛЮЧУ, а не по факту «хоть один снимок пришёл».
         // Раньше при частичном/повреждённом снимке отсутствующий ключ считался прочитанным и
         // подменялся дефолтом (у 17 из 19 тумблеров это false) — ложное «выключено».
         val unknownToggle = raw == null || prefsUnknownByBackend
-        // §6.3 iter50: положение при `unknown` больше НЕ берётся из `raw ?: def` (raw == default,
-        // который backend подставляет при неизвестности). Используется трёхзначная модель:
-        // подтверждённое on/off — факт (и запоминается как последнее известное), `unknown` —
-        // последнее известное в этой сессии, и только при полном отсутствии информации `def`.
+        // Для остальных тумблеров остаётся трёхзначная модель и last-known fallback.
+        // JIT намеренно не участвует: его позиция берётся только из `perfJitState` выше.
         val triState = prefsState?.takeIf { it.isNotEmpty() }
             ?: when (raw) { true -> "on"; false -> "off"; null -> "unknown" }
-        // Холодный старт: последнее известное берётся с диска (если в этой сессии ещё не читали).
         val pend = pendingClicks[key]
-        val lastKnown = lastKnownOf(key)
+        val lastKnown = if (key == "perfJit") null else lastKnownOf(key)
         val on = when {
             // iter53 §9.1: пока запись не доказана, показываем ВЫБОР ВЛАДЕЛЬЦА (и отдельной
             // подписью честно говорим, что он не подтверждён), а не «старое» значение.
             pend != null -> pend.value
             key != "perfJit" -> Toggles45.switchPosition(triState, lastKnown, def)
-            // iter54 §10: подтверждённый getprop — факт; при `unknown` показываем ПОСЛЕДНЕЕ
-            // ИЗВЕСТНОЕ положение, а не подставленный default (он выглядел как факт).
-            else -> JitRef.switchPosition(jitConfirmed ?: "unknown", lastKnown ?: raw ?: def)
+            else -> jitPosition ?: false // unknown is visually neutral and disabled below
         }
-        Toggles45.knownPosition(triState)?.let { known ->
-            // Последним известным считаем только то, что не перекрыто неподтверждённым выбором.
-            if (pend == null) rememberKnown(key, known)
+        if (key != "perfJit") {
+            Toggles45.knownPosition(triState)?.let { known ->
+                // Последним известным считаем только то, что не перекрыто неподтверждённым выбором.
+                if (pend == null) rememberKnown(key, known)
+            }
         }
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1215,12 +1209,9 @@ class ToolsPanel(
             // без красного и без превращения в «выключено».
             pend == null && applyNotes[key] == "pending" -> "$title · сохранено, ждёт применения"
             pend == null && applyNotes[key] == "apply_failed" -> "$title · сохранено, применение не удалось"
-            prefsUnknownByBackend -> "$title · состояние не подтверждено"
-            unknownToggle -> "$title · состояние ещё не прочитано"
-            key == "perfJit" && jitConfirmed == "unknown" && lastKnown == null ->
-                "$title · состояние неизвестно"
-            key == "perfJit" && jitConfirmed == "unknown" ->
-                "$title · состояние не подтверждено (последнее известное)"
+            key == "perfJit" && jitPosition == null -> "$title · состояние неизвестно"
+            key != "perfJit" && prefsUnknownByBackend -> "$title · состояние не подтверждено"
+            key != "perfJit" && unknownToggle -> "$title · состояние ещё не прочитано"
             else -> title
         }
         val titleView = text(titleText, 14.5f, palette.ink, bold = true)
@@ -1259,6 +1250,9 @@ class ToolsPanel(
         }
         val sw = Switch(activity).apply {
             isChecked = on
+            // Unknown JIT renders neutral (unchecked) and is not clickable until a runtime fact
+            // exists; an already-pending explicit user click remains visible and enabled.
+            isEnabled = key != "perfJit" || jitPosition != null || pend != null
             // Слушатель ставим после начального значения: программная установка не шлёт запись.
             setOnCheckedChangeListener { _, checked -> userClick(checked) }
         }
@@ -1616,20 +1610,27 @@ class ToolsPanel(
     }
 
     /**
-     * Программно приводит тумблер JIT к подтверждённому факту — БЕЗ вызова обработчика клика.
+     * Программно приводит тумблер JIT к свежему runtime-факту — БЕЗ вызова обработчика клика.
      *
-     * `unknown` не выдаётся за факт: положение остаётся прежним (preference), а подпись прямо
-     * говорит «состояние неизвестно». Новых кнопок/подтверждений здесь нет.
+     * При unknown позиция нейтральная и выключена для взаимодействия; preference/default/last-known
+     * не используются. Только уже ожидающий явный клик сохраняет выбранную пользователем позицию.
      */
     private fun applyJitFact(fact: JitRef.PropFact?) {
         val sw = jitSwitch ?: return
         val stateNow = JitRef.confirmedState(fact)
-        jitTitleView?.text = if (stateNow == "unknown") "$jitTitleText · состояние неизвестно"
+        val position = JitRef.switchPositionOrNull(stateNow)
+        val pending = pendingClicks["perfJit"]
+
+        // Keep the runtime fact in the same key used by the snapshot-driven first render.
+        state.addProperty("perfJitState", stateNow)
+        snapshotKeys.add("perfJitState")
+        jitTitleView?.text = if (position == null) "$jitTitleText · состояние неизвестно"
                             else jitTitleText
-        val want = JitRef.switchUpdate(sw.isChecked, stateNow) ?: return
         val listener = jitSwitchListener
         sw.setOnCheckedChangeListener(null)   // программное обновление не пишет настройку
-        sw.isChecked = want
+        sw.isChecked = pending?.value ?: (position ?: false)
+        sw.isEnabled = position != null
+        if (pending != null) sw.isEnabled = true
         if (listener != null) sw.setOnCheckedChangeListener { _, checked -> listener(checked) }
     }
 
