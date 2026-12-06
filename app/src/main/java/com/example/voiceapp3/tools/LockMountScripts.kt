@@ -155,11 +155,40 @@ expected_root_for() {
      * печатается ВСЕГДА после успешного `mount`), `MOUNT_VERIFY_FAIL:…`,
      * `MOUNT_VERIFY_UNKNOWN:…`, `OWN_LAYERS_TOTAL=<n>`.
      */
-    fun bindScript(stagePath: String): String {
+    fun bindScript(stagePath: String): String = bindScript(stagePath, emptyList())
+
+    /**
+     * Новый bind может стекаться только поверх конкретных staging-слоёв из journal-операций
+     * `late_shell_possible`. Эти старые слои не снимаются до их собственного terminal-доказательства;
+     * любой другой верхний слой по-прежнему считается чужим и блокирует mount.
+     */
+    fun bindScript(stagePath: String, knownPreviousStages: List<String>): String {
         val stage = shQuote(stagePath)
+        val previousStages = knownPreviousStages
+            .filter { it.startsWith(MountInfo.STAGE_PREFIX) && it.endsWith(".wav") &&
+                it != stagePath && !it.contains('\n') && !it.contains('\r') }
+            .distinct()
+        val knownPreviousRootHelper = if (previousStages.isEmpty()) "" else buildString {
+            append("is_known_previous_root() {\n")
+            append("  candidate_root=\"${'$'}1\"\n")
+            append("  [ -n \"${'$'}candidate_root\" ] || return 1\n")
+            for (previous in previousStages) {
+                append("  old_root=${'$'}(expected_root_for ${shQuote(previous)} 2>/dev/null)\n")
+                append("  [ -n \"${'$'}old_root\" ] && [ \"${'$'}candidate_root\" = \"${'$'}old_root\" ] && return 0\n")
+            }
+            append("  return 1\n")
+            append("}\n\n")
+        }
+        val knownPreviousRootCheck = if (previousStages.isEmpty()) "" else """
+    if is_known_previous_root "${'$'}ROOT"; then
+      echo "LATE_SHELL_OWN_LAYER:${'$'}t mid=${'$'}MID root=${'$'}ROOT action=stack_without_removal"
+      return 2
+    fi
+"""
         val sb = StringBuilder()
         sb.append(commonPrologue())
         sb.append("\n")
+        sb.append(knownPreviousRootHelper)
         // Каталог целей: значение по умолчанию — боевой; в тестах переопределяется окружением,
         // чтобы стенд не трогал /vendor/etc/carlock на машине разработчика.
         sb.append("TARGET_DIR=${'$'}{TARGET_DIR:-${TARGET_DIR}}\n")
@@ -173,8 +202,8 @@ expected_root_for() {
         sb.append("echo \"MOUNT_ORDER method=mountinfo_order_with_mount_id_corroboration top_guaranteed=only_if_order_and_id_agree\"\n")
         sb.append(
             """
-# Снять ТОЛЬКО свои слои на цели. Возврат: 0 — своих не осталось; 3 — сверху чужой/неопознанный
-# слой; 4 — снятие не подтверждено; 5 — предел попыток; 6 — таблица/строка не читаются.
+# Снять ТОЛЬКО свои слои на цели. 0 — своих нет; 2 — известный late-shell слой оставлен для stack;
+# 3 — сверху чужой/неопознанный; 4 — снятие не подтверждено; 5 — предел; 6 — таблица не читается.
 drop_own_layers() {
   t="${'$'}1"; n=0
   while [ "${'$'}n" -lt $MAX_LAYERS_PER_TARGET ]; do
@@ -185,10 +214,15 @@ drop_own_layers() {
     # Владение: корень слоя обязан совпасть с ожидаемым root нашего staging-источника.
     # Литеральный префикс сам по себе доказательством не считается (чужой bind может иметь
     # похожий корень), а несовпадение — это чужой слой, его НЕ снимаем.
-    if [ -z "${'$'}EXPECTED_ROOT" ]; then
-      case "${'$'}ROOT" in ${'$'}STAGE_PATH) : ;; *) echo "FOREIGN_MOUNT:${'$'}t mid=${'$'}MID root=${'$'}ROOT reason=ownership_not_proven expected=unknown"; return 3 ;; esac
+    is_current_layer=0
+    if [ -n "${'$'}EXPECTED_ROOT" ]; then
+      [ "${'$'}ROOT" = "${'$'}EXPECTED_ROOT" ] && is_current_layer=1
     else
-      [ "${'$'}ROOT" = "${'$'}EXPECTED_ROOT" ] || { echo "FOREIGN_MOUNT:${'$'}t mid=${'$'}MID root=${'$'}ROOT expected=${'$'}EXPECTED_ROOT reason=ownership_not_proven"; return 3; }
+      [ "${'$'}ROOT" = "${'$'}STAGE_PATH" ] && is_current_layer=1
+    fi
+    if [ "${'$'}is_current_layer" != "1" ]; then
+$knownPreviousRootCheck
+      echo "FOREIGN_MOUNT:${'$'}t mid=${'$'}MID root=${'$'}ROOT expected=${'$'}{EXPECTED_ROOT:-unknown} reason=ownership_not_proven"; return 3
     fi
     echo "OWN_PROOF:${'$'}t method=root mid=${'$'}MID root=${'$'}ROOT"
     before=${'$'}(mi_count "${'$'}t")
@@ -217,6 +251,10 @@ if [ "${'$'}NS_OK" = "1" ] && [ -s "${'$'}STAGE_PATH" ]; then
   for f in "${'$'}TARGET_DIR"/*.wav; do
     [ -f "${'$'}f" ] || continue
     drop_own_layers "${'$'}f"; rm_rc=${'$'}?
+    if [ "${'$'}rm_rc" = "2" ]; then
+      echo "LATE_SHELL_STACK target=${'$'}f action=preserve_previous_layer"
+      rm_rc=0
+    fi
     if [ "${'$'}rm_rc" != "0" ]; then
       case "${'$'}rm_rc" in
         3) echo "TARGET_SKIP:${'$'}f reason=foreign_layer_present rc=3" ;;
