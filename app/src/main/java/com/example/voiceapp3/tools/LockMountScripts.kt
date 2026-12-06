@@ -91,7 +91,9 @@ mi_top() {
 mi_split() {
   case "${'$'}1" in *"|"*"|"*) ;; *) return 2 ;; esac
   MID=${'$'}{1%%"|"*}; rest=${'$'}{1#*"|"}; MMIN=${'$'}{rest%%"|"*}; ROOT=${'$'}{rest#*"|"}
-  [ -n "${'$'}MID" ] && [ -n "${'$'}MMIN" ] && [ -n "${'$'}ROOT" ] || return 2
+  case "${'$'}MID" in ''|*[!0-9]*) return 2 ;; esac
+  case "${'$'}MMIN" in ''|*[!0-9:]*|:*|*:|*:*:*) return 2 ;; esac
+  [ -n "${'$'}ROOT" ] || return 2
   return 0
 }
 
