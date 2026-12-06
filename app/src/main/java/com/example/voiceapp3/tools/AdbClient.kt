@@ -655,6 +655,9 @@ object AdbClient {
         val name = prep.name
         val script = prep.script
         if (prep.plan.transport == ScriptDelivery.Transport.DIRECT) {
+            // DIRECT не проходит через deliver(preserveEvidenceOnSuccess): его prepared-скрипт
+            // пишет .done по prep.evidencePath и здесь ничего не очищается. Для lock_bind это
+            // сохраняет terminal до того, как вызывающий подтвердит durable DONE.
             val (rc, out) = execute(
                 ScriptDelivery.directScript(script, prep.nonce, prep.evidencePath),
                 timeoutMs, expectRoot
@@ -666,7 +669,11 @@ object AdbClient {
         // Выбор транспорта уже сделан в [ScriptDelivery.prepare] по фактической длине UTF-8:
         // здесь только исполнение. Прямой путь несёт device-side terminal (`<path>.done`).
         val res = synchronized(scriptUploadLock) {
-            ScriptDelivery.deliver(name, script, timeoutMs, expectRoot, ::execute, nonce = prep.nonce)
+            ScriptDelivery.deliver(
+                name, script, timeoutMs, expectRoot, ::execute,
+                nonce = prep.nonce,
+                preserveEvidenceOnSuccess = prep.name == "lock_bind"
+            )
         }
         when (res.state) {
             ScriptDelivery.State.RUN_CONFIRMED, ScriptDelivery.State.RUN_SENT ->

@@ -1230,17 +1230,32 @@ object LockSound {
                     val ev = LockOp.evidence(glideTargets, allFacts, targetsReadable)
                     AppLog.i(ctx, TAG, LockOp.evidenceLine("bind", ev))
                     val complete = ev.complete
-                    finishOpJournal(appCtx, op,
+                    val journalConfirmed = finishOpJournal(appCtx, op,
                         if (complete) LockOp.State.DONE else LockOp.State.UNDEFINED,
                         if (complete) "" else ev.reason)
-                    markApplied(ctx, complete, if (complete) "" else
-                        "partial:${ev.reason} verified=${ev.verified}/${ev.expected}")
-                    AppLog.i(ctx, TAG, "VERIFY lockSound: ${if (complete) "SUCCESS" else "PARTIAL"} " +
+                    val appliedConfirmed = complete && journalConfirmed
+                    if (appliedConfirmed) {
+                        cleanupCommittedBindEvidence(appCtx, op.id, op.evidence)
+                    }
+                    if (!journalConfirmed) {
+                        // Даже полные mount-факты не закрывают операцию: без прочитанного durable
+                        // DONE сохраняем неизвестное состояние и terminal для reconciliation.
+                        markUnknown(ctx, "journal_unconfirmed:${if (complete) "done" else "undefined"}")
+                    } else {
+                        markApplied(ctx, complete, if (complete) "" else
+                            "partial:${ev.reason} verified=${ev.verified}/${ev.expected}")
+                    }
+                    val verifyResult = when {
+                        appliedConfirmed -> "SUCCESS"
+                        !journalConfirmed -> "UNCONFIRMED"
+                        else -> "PARTIAL"
+                    }
+                    AppLog.i(ctx, TAG, "VERIFY lockSound: $verifyResult journal_confirmed=$journalConfirmed " +
                         "verified=${ev.verified}/${ev.expected} unverified=${ev.unverified} " +
                         "unknown=${ev.unknown} missing=${ev.missing.size} extra=${ev.extra.size} " +
                         "paths=${mounted.joinToString(",") { it.target }} " +
-                        "(наличие файла, Settings и mount readback — разные факты; слышимость " +
-                        "подтверждает только владелец)")
+                        "(наличие файла, Settings и mount readback — разные факты; durable DONE " +
+                        "обязателен для «применено», слышимость подтверждает только владелец)")
                 } else {
                     val reason = if (bindRes.second.contains("ERR_ROOT_CHANNEL_UNAVAILABLE")) "root unavailable"
                                  else if (bindRes.second.contains("Permission denied")) "Permission denied"
@@ -1741,8 +1756,10 @@ object LockSound {
         val r = runCatching {
             AdbClient.execute(ScriptDelivery.evidenceCommand(path), 8000, expectRoot = false)
         }.getOrNull()
-        if (r == null) {
-            AppLog.w(ctx, TAG, "LOCKSOUND_EVIDENCE op=$opId path=$path action=unreadable " +
+        if (r == null || r.first != 0 || r.second.contains("ERR_")) {
+            AppLog.w(ctx, TAG, "LOCKSOUND_EVIDENCE op=$opId path=$path " +
+                "rc=${r?.first ?: "none"} action=unreadable " +
+                "out=${r?.second.orEmpty().replace('\n', ' ').take(200)} " +
                 "(прочитать свидетельство не удалось: исход остаётся неизвестным)")
             return null
         }
@@ -1752,6 +1769,31 @@ object LockSound {
                 "action=no_fields out=${r.second.replace('\n', ' ').take(200)}")
         }
         return facts
+    }
+
+    /**
+     * После durable DONE terminal можно удалить. До этой точки он остаётся на устройстве:
+     * crash между завершением shell и записью журнала иначе превращает успешный запуск в
+     * вечный `late_shell_possible`.
+     */
+    private fun cleanupCommittedBindEvidence(ctx: Context, opId: String, path: String) {
+        if (path.isEmpty()) return
+        val safePath = Regex("^/data/local/tmp/voiceapp3_lock_bind_[0-9a-f]{8,32}\\.sh$")
+            .matches(path)
+        if (!safePath) {
+            AppLog.w(ctx, TAG, "LOCKSOUND_EVIDENCE_CLEAN op=$opId action=skip reason=unsafe_path")
+            return
+        }
+        val result = runCatching {
+            AdbClient.execute(ScriptDelivery.cleanCommand(path), 8000, expectRoot = true)
+        }.getOrNull()
+        if (result != null && result.first == 0 && result.second.contains("RM_OK")) {
+            AppLog.i(ctx, TAG, "LOCKSOUND_EVIDENCE_CLEAN op=$opId action=removed path=$path")
+        } else {
+            AppLog.w(ctx, TAG, "LOCKSOUND_EVIDENCE_CLEAN op=$opId action=retained " +
+                "rc=${result?.first ?: "none"} path=$path " +
+                "out=${result?.second.orEmpty().replace('\n', ' ').take(160)}")
+        }
     }
 
     /**
@@ -1984,6 +2026,9 @@ object LockSound {
             AppLog.i(appCtx, TAG, "LOCKSOUND_RECONCILE op=${op.id} ${step.wire()} " +
                 "evidence=${op.evidence.ifEmpty { "none" }} restore_ev=${op.restoreEv.ifEmpty { "none" }} " +
                 "note=«${step.note}»")
+            if (journalOk && step.newState == LockOp.State.DONE) {
+                cleanupCommittedBindEvidence(appCtx, op.id, (step.persist ?: op).evidence)
+            }
             if (step.lateShell) lateShell.add(op.id)
             if (step.unresolved) {
                 unresolvedNow += op.id

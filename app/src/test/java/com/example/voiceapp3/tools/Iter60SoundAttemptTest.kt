@@ -234,6 +234,46 @@ class Iter60SoundAttemptTest {
                 .containsMatchIn(src))
     }
 
+    @Test
+    fun completeMountEvidenceIsNotAppliedWithoutConfirmedDone() {
+        val src = File("app/src/main/java/com/example/voiceapp3/tools/LockSound.kt").readText()
+        val begin = src.indexOf("val complete = ev.complete")
+        assertTrue("успешная ветка найдена", begin > 0)
+        val end = src.indexOf("\n                } else {", begin)
+        assertTrue("конец успешной ветки найден", end > begin)
+        val block = src.substring(begin, end)
+
+        assertTrue("DONE readback вместе с mount-фактами определяет применение",
+            block.contains("val appliedConfirmed = complete && journalConfirmed"))
+        assertTrue("evidence очищается только при подтверждённом применении",
+            block.contains("if (appliedConfirmed)") && block.contains("cleanupCommittedBindEvidence"))
+        assertTrue("при неподтверждённом журнале состояние остаётся unknown",
+            block.contains("if (!journalConfirmed)") &&
+                block.contains("markUnknown(ctx, \"journal_unconfirmed:"))
+        val guard = block.indexOf("} else {", block.indexOf("if (!journalConfirmed)"))
+        val publish = block.indexOf("markApplied(ctx, complete")
+        assertTrue("markApplied(complete) находится только в durable-ветке: $block",
+            guard >= 0 && publish > guard)
+        assertTrue("лог SUCCESS тоже gated по appliedConfirmed",
+            block.contains("appliedConfirmed -> \"SUCCESS\""))
+        assertTrue("журнал не подтверждён — отдельный результат без ложного SUCCESS",
+            block.contains("!journalConfirmed -> \"UNCONFIRMED\""))
+    }
+
+    @Test
+    fun failedEvidenceTransportReadRemainsUnreadable() {
+        val src = File("app/src/main/java/com/example/voiceapp3/tools/LockSound.kt").readText()
+        val begin = src.indexOf("internal fun readEvidencePath(")
+        assertTrue("production reader found", begin > 0)
+        val end = src.indexOf("\n    /**", begin)
+        assertTrue("reader body bounded", end > begin)
+        val body = src.substring(begin, end)
+        val reject = body.indexOf("r == null || r.first != 0 || r.second.contains(\"ERR_\")")
+        val parse = body.indexOf("LockOp.parseEvidence(r.second)")
+        assertTrue("nonzero rc and ERR_ are rejected", reject >= 0)
+        assertTrue("failure guard runs before parsing output as facts", reject < parse)
+    }
+
     // ─────────────── 5. §5.4 матрица: caller → фаза → исход → действие ───────────────
 
     @Test

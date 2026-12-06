@@ -462,7 +462,8 @@ internal object LockOp {
             return ReconStep(
                 op.id, State.UNDEFINED, why, conflict = conflict, unresolved = true, lateShell = true,
                 persist = op.copy(reason = why), deferReread = op.evidence.isNotEmpty(),
-                note = "terminal bind не доказан: restore и новый bind не отправляются"
+                note = "terminal bind не доказан facts=${bindFacts?.wire() ?: "unreadable"}: " +
+                    "restore и новый bind не отправляются"
             )
         }
 

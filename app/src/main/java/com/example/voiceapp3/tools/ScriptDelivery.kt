@@ -98,8 +98,9 @@ object ScriptDelivery {
         /** Каким инструментом сверено содержимое: `cksum`/`md5`/`odsum`/`none`. */
         val contentKind: String = "none",
         /**
-         * iter53 §6.2: файлы-свидетельства (`<path>`, `<path>.started`, `<path>.done`),
-         * ОСТАВЛЕННЫЕ на устройстве, когда исход неизвестен. Пусто — свидетельств не осталось.
+         * Файлы-свидетельства (`<path>`, `<path>.started`, `<path>.done`), оставленные на
+         * устройстве при неизвестном исходе или до durable commit вызывающего. Пусто — файлов
+         * свидетельства не осталось.
          */
         val evidencePath: String = "",
         /**
@@ -533,7 +534,9 @@ object ScriptDelivery {
      */
     fun cleanCommand(path: String, withTerminal: Boolean = true): String {
         val targets = if (withTerminal) "$path $path.done $path.started" else "$path $path.started"
-        val check = if (withTerminal) "[ -e $path ] || [ -e $path.done ]" else "[ -e $path ]"
+        val check = if (withTerminal)
+            "[ -e $path ] || [ -e $path.done ] || [ -e $path.started ]"
+        else "[ -e $path ]"
         return "rm -f $targets 2>/dev/null; RMC=\$?; " +
             "if $check; then echo \"RM_FAIL rc=\$RMC exists=1\"; else echo \"RM_OK rc=\$RMC exists=0\"; fi"
     }
@@ -559,7 +562,9 @@ object ScriptDelivery {
         expectRoot: Boolean,
         exec: (String, Int, Boolean) -> Pair<Int, String>,
         tries: Int = 3,
-        nonce: String = newNonce()
+        nonce: String = newNonce(),
+        /** Keep the terminal until the caller durably commits its operation journal. */
+        preserveEvidenceOnSuccess: Boolean = false
     ): Result {
         val plan = plan(name, script, nonce)
         if (plan.reason.startsWith("script_too_large")) {
@@ -657,14 +662,16 @@ object ScriptDelivery {
             if (outRun.contains("SCRIPT_CONTENT_OK") && sizeOk) {
                 val finished = Regex("SCRIPT_RUN_DONE rc=(-?\\d+)").find(outRun)
                 if (finished != null) {
-                    // Исход известен и прочитан → свидетельства можно убрать (и это проверяется).
-                    val leftover = cleanup(path, exec, expectRoot)
+                    // У потребителя с durable-журналом terminal должен пережить возврат из этой
+                    // функции: crash до записи DONE тогда разрешается по сохранённому .done.
+                    val leftover = if (preserveEvidenceOnSuccess) "" else cleanup(path, exec, expectRoot)
                     return Result(
                         rc = finished.groupValues[1].toIntOrNull() ?: rcRun,
                         out = outRun, plan = plan.copy(path = path), attempts = attempt,
                         state = State.RUN_CONFIRMED, sizeChecked = true, contentChecked = contentOk,
                         leftoverPath = leftover, mayHaveRun = false,
-                        contentKind = contentKind, evidencePath = if (leftover.isEmpty()) "" else path,
+                        contentKind = contentKind,
+                        evidencePath = if (preserveEvidenceOnSuccess || leftover.isNotEmpty()) path else "",
                         transportRc = rcRun,
                         payloadRc = finished.groupValues[1].toIntOrNull() ?: RC_UNKNOWN
                     )
@@ -672,12 +679,13 @@ object ScriptDelivery {
                 // Запуск начался, но `SCRIPT_RUN_DONE` не доехал: сначала read-only сверка.
                 val rec = reconcile(path, exec, expectRoot)
                 if (rec != null) {
-                    val leftover = cleanup(path, exec, expectRoot)
+                    val leftover = if (preserveEvidenceOnSuccess) "" else cleanup(path, exec, expectRoot)
                     return Result(
                         rc = rec, out = outRun, plan = plan.copy(path = path), attempts = attempt,
                         state = State.RUN_CONFIRMED, sizeChecked = true, contentChecked = contentOk,
                         leftoverPath = leftover, mayHaveRun = false,
-                        contentKind = contentKind, evidencePath = if (leftover.isEmpty()) "" else path,
+                        contentKind = contentKind,
+                        evidencePath = if (preserveEvidenceOnSuccess || leftover.isNotEmpty()) path else "",
                         transportRc = rcRun, payloadRc = rec, rcFromDone = true
                     )
                 }
@@ -693,13 +701,15 @@ object ScriptDelivery {
             // Ни маркера содержимого, ни явного отказа: ответ потерян. Запуск МОГ произойти.
             val reconciled = reconcile(path, exec, expectRoot)
             if (reconciled != null) {
-                // Исход доказан terminal-файлом — теперь свидетельства можно убрать.
-                val leftover = cleanup(path, exec, expectRoot)
+                // Исход доказан terminal-файлом. Для caller с durable-журналом сохраняем
+                // свидетельство до его commit; остальные потребители чистят по-прежнему.
+                val leftover = if (preserveEvidenceOnSuccess) "" else cleanup(path, exec, expectRoot)
                 return Result(
                     rc = reconciled, out = outRun, plan = plan.copy(path = path), attempts = attempt,
                     state = State.RUN_CONFIRMED, sizeChecked = sizeOk, contentChecked = false,
                     leftoverPath = leftover, mayHaveRun = false,
-                    contentKind = contentKind, evidencePath = if (leftover.isEmpty()) "" else path,
+                    contentKind = contentKind,
+                    evidencePath = if (preserveEvidenceOnSuccess || leftover.isNotEmpty()) path else "",
                     transportRc = rcRun, payloadRc = reconciled, rcFromDone = true
                 )
             }

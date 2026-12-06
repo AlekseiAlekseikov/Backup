@@ -206,6 +206,31 @@ class Iter54DeliveryTest {
     }
 
     @Test
+    fun preparedDirectBindKeepsTerminalUntilCallerCommit() {
+        val prep = ScriptDelivery.prepare("lock_bind", "echo direct; exit 0", "0123456789abcdef")
+        assertEquals(ScriptDelivery.Transport.DIRECT, prep.plan.transport)
+        assertTrue("prepared DIRECT получает durable путь", prep.evidencePath.endsWith(".sh"))
+
+        val (rc, out) = dev.exec(
+            ScriptDelivery.directScript(prep.script, prep.nonce, prep.evidencePath), 15_000, true
+        )
+        val result = ScriptDelivery.directResult(
+            prep.name, prep.script, rc, out, prep.nonce, prep
+        )
+
+        assertEquals(ScriptDelivery.State.RUN_CONFIRMED, result.state)
+        assertEquals("терминал виден вызывающему", prep.evidencePath, result.evidencePath)
+        assertTrue(".done остаётся до durable commit: ${result.wire()}",
+            localPath(prep.evidencePath + ".done").isFile)
+        assertEquals("терминал можно прочитать до commit", 0,
+            ScriptDelivery.reconcile(prep.evidencePath, dev::exec, true))
+
+        val (_, cleanupOut) = dev.exec(ScriptDelivery.cleanCommand(prep.evidencePath), 8000, true)
+        assertTrue("очистка возможна после commit: $cleanupOut", cleanupOut.contains("RM_OK"))
+        assertFalse(localPath(prep.evidencePath + ".done").exists())
+    }
+
+    @Test
     fun directLostResponseIsUnknownNotSuccess() {
         val res = ScriptDelivery.deliver("direct_test", "echo hi", 15_000, true,
             exec = { cmd, t, r ->
@@ -240,6 +265,40 @@ class Iter54DeliveryTest {
     // ─────────────── 7. потребители действительно различают исход ───────────────
 
     @Test
+    fun successfulBindKeepsTerminalUntilJournalCommit() {
+        val path = "/data/local/tmp/voiceapp3_lock_bind_0123456789abcdef.sh"
+        val res = ScriptDelivery.deliver(
+            "lock_bind", bigScript(9), 30_000, true, dev::exec,
+            nonce = "0123456789abcdef",
+            preserveEvidenceOnSuccess = true,
+        )
+
+        assertEquals(ScriptDelivery.State.RUN_CONFIRMED, res.state)
+        assertEquals(path, res.evidencePath)
+        assertTrue(".done retained: ${res.wire()}", localPath(path + ".done").isFile)
+        assertTrue(".started retained: ${res.wire()}", localPath(path + ".started").isFile)
+        assertTrue("terminal can still be read before caller commit",
+            ScriptDelivery.reconcile(path, dev::exec, true) != null)
+
+        val (_, cleanupOut) = dev.exec(ScriptDelivery.cleanCommand(path), 8000, true)
+        assertTrue("caller can clean after durable commit: $cleanupOut", cleanupOut.contains("RM_OK"))
+        assertFalse(localPath(path + ".done").exists())
+        assertFalse(localPath(path + ".started").exists())
+    }
+
+    @Test
+    fun cleanupDoesNotClaimSuccessWhenStartedMarkerSurvives() {
+        val scriptPath = "/data/local/tmp/marker-check.sh"
+        val started = localPath(scriptPath + ".started")
+        assertTrue(started.mkdirs())
+
+        val (_, out) = dev.exec(ScriptDelivery.cleanCommand(scriptPath), 8000, true)
+
+        assertTrue("leftover marker must prevent RM_OK: $out", out.contains("RM_FAIL"))
+        assertTrue("directory marker remains for diagnosis", started.exists())
+    }
+
+    @Test
     fun sideEffectConsumersUseTheOutcome() {
         fun src(name: String): String = listOf(
             File("src/main/java/com/example/voiceapp3/tools/$name"),
@@ -253,6 +312,15 @@ class Iter54DeliveryTest {
             sound.contains("DeliveryOutcome.NotSent") && sound.contains("DeliveryOutcome.Unknown"))
         assertTrue("неизвестность НЕ повторяется вслепую",
             sound.contains("action=pending_no_retry"))
+        val adb = src("AdbClient.kt")
+        assertTrue("terminal для upload lock_bind сохраняется до durable commit",
+            adb.contains("preserveEvidenceOnSuccess = prep.name == \"lock_bind\""))
+        assertTrue("prepared DIRECT пишет terminal по заранее записанному evidence path",
+            adb.contains("directScript(script, prep.nonce, prep.evidencePath)"))
+        assertTrue("prepared DIRECT возвращает тот же путь для journal/reconciliation",
+            adb.contains("directResult(name, script, rc, out, prep.nonce, prep)"))
+        assertTrue("evidence удаляется только после закрытия операции",
+            sound.contains("cleanupCommittedBindEvidence"))
 
         val ttl = src("NetworkTtl.kt")
         assertTrue("TTL получает исход доставки", ttl.contains("TTL_DELIVERY"))
