@@ -115,18 +115,17 @@ class MainActivity : AppCompatActivity() {
         navHost = com.example.voiceapp3.nav.NavigationHostController(this)
         bridge.navHost = navHost
         // Нативный док вкладок: клик → UiBridge.selectTab (W2, без JS).
-        // Вырез под док для Flutter-телеметрии и карты:
+        // Нижний inset для Flutter-телеметрии и карты:
         // высота дока + 14dp (низ) + 8dp — тот же состав, что у прежнего замера
-        // telFrame в JS. Верх дока уходит в JS (dock.geometry) для проекций.
+        // telFrame. Проекции занимают полный shellRoot и рисуются под sibling-доком.
         nativeDock = com.example.voiceapp3.ui.NativeDock(this) { id ->
             bridge.selectTab(id)
         }.also { dock ->
-            dock.onGeometryChanged = { heightPx, topPx ->
+            dock.onGeometryChanged = { heightPx, _topPx ->
                 val inset = heightPx + dpPx(14) + dpPx(8)
                 telemetryHost?.setDockInsetPx(inset)
                 navHost?.setDockInsetPx(inset)
-                // Верх дока — для высоты видео CarPlay / AA (нативная геометрия).
-                bridge.shellGeometry?.setDockTop(topPx.toInt())
+                // Док остаётся верхним sibling-слоем; CarPlay/AA под ним занимают весь shellRoot.
             }
         }
         bridge.nativeDock = nativeDock

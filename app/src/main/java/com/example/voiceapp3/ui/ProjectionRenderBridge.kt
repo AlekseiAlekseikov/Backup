@@ -3,8 +3,10 @@ package com.example.voiceapp3.ui
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.Gravity
 import android.view.TextureView
 import android.view.View
+import android.widget.FrameLayout
 import com.example.voiceapp3.MainActivity
 import com.example.voiceapp3.R
 import com.timhss.capyenergy.androidauto.AndroidAutoStatus
@@ -12,6 +14,7 @@ import com.timhss.capyenergy.androidauto.AndroidAutoSurfaceHost
 import com.timhss.capyenergy.carplay.CarplaySurfaceHost
 import com.timhss.capyenergy.projection.ProjectionStack
 import com.timhss.capyenergy.projection.ProjectionTouchController
+import kotlin.math.roundToInt
 import org.json.JSONObject
 
 /**
@@ -26,11 +29,10 @@ import org.json.JSONObject
  *    (эквиваленты EventChannel `.../carplay/status` и `.../android_auto/status`,
  *    тело — CarplayStatus.toMap() / AndroidAutoStatus.toMap());
  *  - прямоугольник области видео приходит синхронным вызовом
- *    `GeelyNative.projectionFrame(stack, x, y, w, h)` — UI GeelyTools живёт в
- *    WebView, поэтому SurfaceTexture показывают два TextureView-оверлея поверх
- *    него; мост раскладывает активный оверлей ровно по прямоугольнику,
- *    который измерил JS (в физических пикселях: CSS px × devicePixelRatio —
- *    WebView занимает всё окно, системы координат совпадают).
+ *    `GeelyNative.projectionFrame(stack, x, y, w, h)` из ShellGeometry;
+ *    координаты заданы в физических пикселях `shellRoot`. Активный TextureView
+ *    получает width/height/margins через FrameLayout.LayoutParams, поэтому
+ *    следующий проход layout не сбрасывает его полноэкранную рамку.
  *
  * Гарантии, перенесённые из capy:
  *  - ровно один источник истины на протокол: Surface создаётся и владеется
@@ -195,16 +197,31 @@ class ProjectionRenderBridge(
         mainHandler.post {
             if (stack != activeStack) return@post
             val view = viewFor(stack)
-            if (w <= 0f || h <= 0f) {
+            if (!x.isFinite() || !y.isFinite() || !w.isFinite() || !h.isFinite() ||
+                w <= 0f || h <= 0f
+            ) {
                 view.visibility = View.GONE
                 return@post
             }
-            view.layout(
-                x.toInt(),
-                y.toInt(),
-                (x + w).toInt(),
-                (y + h).toInt(),
-            )
+            val left = x.roundToInt()
+            val top = y.roundToInt()
+            val right = (x + w).roundToInt()
+            val bottom = (y + h).roundToInt()
+            val width = (right - left).coerceAtLeast(0)
+            val height = (bottom - top).coerceAtLeast(0)
+            if (width == 0 || height == 0) {
+                view.visibility = View.GONE
+                return@post
+            }
+            val lp = view.layoutParams as? FrameLayout.LayoutParams
+                ?: FrameLayout.LayoutParams(width, height)
+            lp.width = width
+            lp.height = height
+            lp.gravity = Gravity.TOP or Gravity.LEFT
+            lp.leftMargin = left
+            lp.topMargin = top
+            view.layoutParams = lp
+            view.visibility = View.VISIBLE
         }
     }
 

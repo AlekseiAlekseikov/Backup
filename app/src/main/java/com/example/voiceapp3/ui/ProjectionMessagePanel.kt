@@ -20,8 +20,8 @@ import kotlin.math.roundToInt
  *
  * Данные: статусы `carplay.status` / `android_auto.status` и снимок
  * `projection.presence` — те же пуши, что раньше уходили в HTML (UiBridge.pushToUi).
- * Рамка: `projectionFrame` из JS — та же, что у видео.
- * Активация: `projection.activate` / `projection.deactivate` из JS.
+ * Рамка: `projectionFrame` из ShellGeometry — та же, что у TextureView.
+ * Активация: переключение вкладки через UiBridge.syncProjectionTab.
  *
  * Стеки в вайре: "carplay" и "androidAuto".
  */

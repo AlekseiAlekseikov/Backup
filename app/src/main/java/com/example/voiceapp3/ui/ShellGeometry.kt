@@ -14,7 +14,8 @@ import kotlin.math.max
  *  · колонки: 1 : 1,35 с минимумами 380 / 460 dp; при ширине ≤ 1100 dp — 1 : 1;
  *  · полноэкранные вкладки (CarPlay, AA, телеметрия, видеорегистратор, навигация):
  *    карточка автомобиля скрыта, #content занимает всю ширину;
- *  · CarPlay / AA: видео — от (0,0) на всю ширину, высота до верха дока минус 10 dp, не меньше 320 dp.
+ *  · CarPlay / AA: видео занимает всё окно шелла от (0,0); нативный док — отдельный верхний слой,
+ *    который плавает поверх видео, а не вырезает из него нижнюю полосу.
  *
  * Все прямоугольники — физические пиксели, как раньше. Потребители
  * (карточка, нативные вкладки, проекции) получают их через UiBridge.
@@ -26,7 +27,6 @@ class ShellGeometry(
 ) {
     private val density = activity.resources.displayMetrics.density
     private var tab: String = "quick"
-    private var dockTopPx: Int = 0
 
     private fun dp(v: Int): Float = v * density
 
@@ -34,12 +34,6 @@ class ShellGeometry(
     fun setTab(id: String, fresh: Boolean) {
         tab = id
         refresh(fresh)
-    }
-
-    /** Верх нативного дока (физ. px), из dock.geometry. */
-    fun setDockTop(px: Int) {
-        dockTopPx = px
-        refresh(false)
     }
 
     /** Пересчёт по текущему размеру экрана. */
@@ -81,8 +75,8 @@ class ShellGeometry(
 
         if (tab == "carplay" || tab == "aa") {
             val stack = if (tab == "aa") "androidAuto" else "carplay"
-            val videoH = max(dp(320), dockTopPx - dp(10))
-            bridge.projectionFrame(stack, 0f, 0f, w, videoH)
+            val frame = ProjectionFramePolicy.fullWindow(w, h)
+            bridge.projectionFrame(stack, frame.x, frame.y, frame.width, frame.height)
         }
     }
 

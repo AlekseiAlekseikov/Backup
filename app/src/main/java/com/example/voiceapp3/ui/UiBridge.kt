@@ -1040,10 +1040,9 @@ class UiBridge(
     }
 
     /**
-     * Stage CPv2: прямоугольник видео-области projection-вкладки, в
-     * физических пикселях окна (JS: getBoundingClientRect × devicePixelRatio;
-     * WebView занимает всё окно, системы координат совпадают). Мост кладёт
-     * TextureView-оверлей ровно по этому прямоугольнику.
+     * Прямоугольник проекции из ShellGeometry в физических пикселях shellRoot.
+     * Тот же bounds применяется к TextureView и панели состояния; док — более
+     * поздний sibling-слой и плавает поверх полноэкранного видео.
      */
     fun projectionFrame(stack: String, x: Float, y: Float, w: Float, h: Float) {
         projectionRender?.frame(stack, x, y, w, h)
