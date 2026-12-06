@@ -93,25 +93,40 @@ internal object LockOp {
      *  • [Ready]    — история прочитана, незавершённых/конфликтующих операций нет;
      *  • [Pending]  — исход прошлой операции ещё не доказан: bind НЕ отправляется, нужна
      *                 повторная read-only сверка (событие/повтор), свидетельство сохраняется;
-     *  • [Conflict] — прочитать/разрешить нельзя (журнал недоступен/повреждён, чужой слой):
-     *                 bind НЕ отправляется, намерение владельца сохраняется и сообщается причина.
+     *  • [Conflict] — журнал/слой обычно блокирует действие. Узкое исключение: если ВСЕ
+     *                 незавершённые операции — `late_shell_possible`, разрешается только НОВАЯ
+     *                 отдельная bind-операция; старые операции остаются UNDEFINED со своим
+     *                 evidence до фактического terminal-свидетельства.
      */
     sealed interface SoundRecovery {
         data object Ready : SoundRecovery
 
         data class Pending(val reason: String, val evidence: String = "") : SoundRecovery
 
-        data class Conflict(val reason: String) : SoundRecovery
+        data class Conflict(
+            val reason: String,
+            /** Только операции late-shell, которые можно оставить отдельными от нового bind. */
+            val lateShellOps: List<String> = emptyList()
+        ) : SoundRecovery
 
         fun wire(): String = when (this) {
             is Ready -> "recovery=ready"
             is Pending -> "recovery=pending reason=$reason" +
                 (if (evidence.isEmpty()) "" else " evidence=$evidence")
-            is Conflict -> "recovery=conflict reason=$reason"
+            is Conflict -> "recovery=conflict reason=$reason" +
+                (if (lateShellOps.isEmpty()) "" else
+                    " separate_bind=allowed old_ops=${lateShellOps.joinToString(",")}")
         }
 
-        /** Отправлять ли bind/restore прямо сейчас. */
+        /** Старое правило: обычная сходимость разрешена только после полностью Ready. */
         val mayBind: Boolean get() = this is Ready
+
+        /**
+         * Разрешена ли обычная отправка или строго отдельная новая bind-операция.
+         * Это НЕ закрывает старые операции и не меняет их evidence/state.
+         */
+        val mayStartDistinctBind: Boolean get() = this is Ready ||
+            (this is Conflict && lateShellOps.isNotEmpty())
     }
 
     /**
@@ -341,7 +356,21 @@ internal object LockOp {
         readOnlyPass: Boolean
     ): SoundRecovery? {
         val why = conflict ?: lateShell.firstOrNull()?.let { "late_shell_possible:" + it }
-        if (why != null) return SoundRecovery.Conflict(why)
+        if (why != null) {
+            // Разрешение действует ТОЛЬКО для отдельного bind, когда этот проход не read-only,
+            // список unresolved точно совпадает с lateShell и причина конфликта именует один из
+            // этих операций. Любая дополнительная/иная проблема сохраняет прежний fail-closed.
+            val unresolvedIds = unresolved.distinct()
+            val lateShellIds = lateShell.distinct()
+            val onlyLateShell = !readOnlyPass && unresolved.isNotEmpty() && lateShell.isNotEmpty() &&
+                unresolvedIds.size == unresolved.size && lateShellIds.size == lateShell.size &&
+                unresolvedIds.toSet() == lateShellIds.toSet()
+            val conflictMatchesLateShell = conflict == null ||
+                (conflict.startsWith("late_shell_possible:") &&
+                    conflict.substringAfter("late_shell_possible:").let { it.isNotBlank() && it in lateShellIds })
+            val separateBindOps = if (onlyLateShell && conflictMatchesLateShell) lateShellIds else emptyList()
+            return SoundRecovery.Conflict(why, lateShellOps = separateBindOps)
+        }
         if (unresolved.isNotEmpty()) {
             return SoundRecovery.Pending("unresolved:" + unresolved.joinToString(","))
         }
