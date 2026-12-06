@@ -115,17 +115,21 @@ class V68LateBindJitUiTest {
 
         val stackMethod = reflectedMethod(LockMountScripts, "bindScript", 2)
         assertNotNull("bindScript must accept explicit prior late-shell stages only", stackMethod)
+        val newStage = "/data/local/tmp/carlock_custom_g3_abcdef12_0123456789abcdef.wav"
+        val oldStage = "/data/local/tmp/carlock_custom_g2_12345678.wav"
         val script = stackMethod!!.invoke(
             LockMountScripts,
-            "/data/local/tmp/new.wav",
-            listOf("/data/local/tmp/old.wav")
+            newStage,
+            listOf(oldStage)
         ) as String
         assertTrue(script.contains("is_known_previous_root"))
         assertTrue(script.contains("action=stack_without_removal"))
+        assertTrue("only the journaled prior staging path is allowlisted",
+            script.contains("expected_root_for '$oldStage'"))
 
         val normalMethod = reflectedMethod(LockMountScripts, "bindScript", 1)
         assertNotNull("ordinary bind overload remains available", normalMethod)
-        val ordinary = normalMethod!!.invoke(LockMountScripts, "/data/local/tmp/new.wav") as String
+        val ordinary = normalMethod!!.invoke(LockMountScripts, newStage) as String
         assertFalse("ordinary binds do not gain permission to stack over arbitrary layers",
             ordinary.contains("action=stack_without_removal"))
     }
