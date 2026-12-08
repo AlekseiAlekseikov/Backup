@@ -14,9 +14,10 @@ import kotlin.math.roundToInt
  *
  * Порт `_message()` из carplay_v2_screen.dart: четыре состояния — сервис
  * недоступен на ГУ → ошибка моста → подключение / ждём телефон.
- * Показывается, когда projection-вкладка активна и рендер не идёт
- * (нет attached или textureId). Пока рендер идёт, сообщения нет:
- * TextureView закрывает область.
+ * Показывается, когда projection-вкладка активна, подключение телефона
+ * фактически не подтверждено и рендер не идёт (нет attached или textureId).
+ * `projection.presence` — источник истины о подключении; состояние Surface
+ * говорит только о готовности TextureView этого приложения.
  *
  * Данные: статусы `carplay.status` / `android_auto.status` и снимок
  * `projection.presence` — те же пуши, что раньше уходили в HTML (UiBridge.pushToUi).
@@ -41,6 +42,7 @@ class ProjectionMessagePanel(private val activity: Activity) {
     /** Стек активной projection-вкладки; null — вкладки проекции нет. */
     private var activeStack: String? = null
     private val statuses = HashMap<String, Status>()
+    /** Фактическое подключение из projection.presence, отдельно от статуса Surface. */
     private val connected = HashMap<String, Boolean>()
 
     /** Рамка видео активного стека, физические пиксели; null — ещё не измерена. */
@@ -99,7 +101,12 @@ class ProjectionMessagePanel(private val activity: Activity) {
         }
         // Отсутствующий статус = недоступен (как PRST = {} в прежнем JS).
         val st = statuses[stack] ?: Status(available = false, rendering = false, lastError = null)
-        if (st.rendering) {
+        val isConnected = connected[stack] == true
+        if (!ProjectionMessagePolicy.shouldShowMessage(
+                isConnected = isConnected,
+                isRendering = st.rendering,
+            )
+        ) {
             root.visibility = View.GONE
             return
         }
@@ -112,11 +119,7 @@ class ProjectionMessagePanel(private val activity: Activity) {
             st.lastError != null -> errorText(st.lastError)
             else -> "Подключение к телефону…"
         }
-        sub.text = if (connected[stack] == true) {
-            "Телефон подключён — экран появится с минуты на минуту"
-        } else {
-            "Подключите телефон, и его экран появится здесь"
-        }
+        sub.text = "Подключите телефон, и его экран появится здесь"
 
         val lp = root.layoutParams as? FrameLayout.LayoutParams ?: FrameLayout.LayoutParams(0, 0)
         lp.width = r[2]
