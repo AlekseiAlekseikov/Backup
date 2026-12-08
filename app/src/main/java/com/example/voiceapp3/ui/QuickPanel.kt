@@ -4,6 +4,7 @@ import android.app.Activity
 import android.graphics.PorterDuff
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -14,11 +15,14 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.example.voiceapp3.R
+import com.example.voiceapp3.car.HvacPanelState
 import com.example.voiceapp3.handlers.VehicleModeModel
 import com.example.voiceapp3.handlers.VehicleModePreferences
 import com.example.voiceapp3.nav.NavTheme
 import com.google.gson.JsonObject
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 /**
@@ -29,16 +33,16 @@ import kotlin.math.roundToInt
  * и сиденья. Вид повторяет CSS прежней панели; палитра — из [NavTheme] плюс
  * `--sel`/`--onsel` по теме (в NavTheme их нет, значения взяты из CSS шелла).
  *
- * Логики здесь нет: каждое нажатие шлёт то же событие с той же нагрузкой, что
- * делал делегированный обработчик JS (drive.mode, drive.recup, climate.air,
- * climate.recirc, climate.heat, climate.seat), и показывает тот же тост, что
- * `say()` в JS. Состояние выбора локально и при каждом открытии вкладки
- * сбрасывается к значениям по умолчанию JS: Комфорт, Средняя, Лицо.
+ * Каждое нажатие отправляет действие через JS-мост. Режим движения и
+ * рекуперация показывают сохранённый выбор; HVAC-плитки отображают только
+ * readback VHAL/props. Неизвестное состояние не подменяется последней командой
+ * или значением по умолчанию и обновляется, пока вкладка видима.
  *
  * Геометрию накрытия задаёт JS (`quick.frame`) по прямоугольнику #content.
  */
 class QuickPanel(
     private val activity: Activity,
+    private val readHvacState: () -> HvacPanelState,
     /** Отправка события в JS-мост, как у JS-вызова GeelyNative.onEvent. */
     private val send: (name: String, json: String) -> Unit,
 ) {
@@ -49,29 +53,30 @@ class QuickPanel(
     private val heatBox: LinearLayout = activity.findViewById(R.id.quickHeat)
     private val title: TextView = activity.findViewById(R.id.quickTitle)
     private val subtitle: TextView = activity.findViewById(R.id.quickSubtitle)
+    private val airStatus: TextView = activity.findViewById(R.id.quickAirStatus)
+    private val heatStatus: TextView = activity.findViewById(R.id.quickHeatStatus)
     private val sections: List<TextView> = listOf(
         R.id.quickSectMode, R.id.quickSectRecup, R.id.quickSectAir, R.id.quickSectHeat,
     ).map { activity.findViewById(it) }
 
     private val density = activity.resources.displayMetrics.density
 
-    /** События уходят в фоне, по порядку — как вызовы из JavaBridge-потока WebView. */
-    private val out = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "quick-bridge").apply { isDaemon = true }
+    /** Команды и readback идут в фоне, чтобы не блокировать UI-поток. */
+    private val out = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "quick-hvac-bridge").apply { isDaemon = true }
     }
+    private var hvacPolling: ScheduledFuture<*>? = null
 
     private var palette: NavTheme = NavTheme.byId(null)
     private var selBg: Int = SEL_SEPIA.first
     private var selFg: Int = SEL_SEPIA.second
-    private var visible = false
+    @Volatile private var visible = false
 
-    // Локальное состояние выбора (по умолчанию — как у JS-панели).
+    // Preferences используются только для режима движения/рекуперации.
     private var modeSel = "Комфорт"
     private var recupSel = "Средняя"
-    private var airSel = "Лицо"
-    private var recircOn = false
-    private val heatOn = HashMap<String, Boolean>()
-    private val seatLevel = HashMap<String, Int>()
+    // Нативная панель не хранит намерение HVAC как факт; null = readback неизвестен.
+    private var hvacState = HvacPanelState()
 
     init {
         view.visibility = View.GONE
@@ -90,8 +95,8 @@ class QuickPanel(
 
     /**
      * Геометрия из JS (`quick.frame`): активна ли вкладка и прямоугольник
-     * #content в физических пикселях. [fresh] — JS только что отрисовал
-     * вкладку заново, значит состояние выбора сбрасывается, как при render().
+     * #content в физических пикселях. [fresh] обновляет только сохранённые
+     * режим движения/рекуперацию; HVAC перечитывается из VHAL независимо.
      */
     fun onFrame(active: Boolean, x: Float, y: Float, w: Float, h: Float, fresh: Boolean) {
         if (!active) {
@@ -121,21 +126,62 @@ class QuickPanel(
         view.visibility = View.VISIBLE
         view.scrollTo(0, 0)
         view.bringToFront()
+        startHvacPolling()
     }
 
     private fun hide() {
         if (!visible) return
         visible = false
+        hvacPolling?.cancel(false)
+        hvacPolling = null
+        // Не показываем прошлый readback повторно после скрытой вкладки: сначала —
+        // нейтральное «нет данных», затем новый фактический снимок из VHAL.
+        hvacState = HvacPanelState()
         view.visibility = View.GONE
+    }
+
+    fun dispose() {
+        visible = false
+        hvacPolling?.cancel(false)
+        hvacPolling = null
+        out.shutdownNow()
+    }
+
+    private fun startHvacPolling() {
+        if (hvacPolling != null || out.isShutdown) return
+        hvacPolling = out.scheduleWithFixedDelay(
+            { refreshHvacSnapshot() },
+            0L,
+            HVAC_REFRESH_MS,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    private fun refreshHvacSoon() {
+        if (!visible || out.isShutdown) return
+        out.schedule({ refreshHvacSnapshot() }, HVAC_ACTION_READBACK_DELAY_MS, TimeUnit.MILLISECONDS)
+    }
+
+    /** Читаем факты вне UI-потока, затем меняем подсветку только по новому readback. */
+    private fun refreshHvacSnapshot() {
+        if (!visible) return
+        val snapshot = try {
+            readHvacState()
+        } catch (t: Throwable) {
+            Log.w(TAG, "HVAC readback failed; UI stays unknown", t)
+            HvacPanelState()
+        }
+        activity.runOnUiThread {
+            if (!visible || snapshot == hvacState) return@runOnUiThread
+            hvacState = snapshot
+            buildAir()
+            buildHeat()
+        }
     }
 
     private fun resetState() {
         modeSel = VehicleModeModel.driveLabel(VehicleModePreferences.savedDrive(activity)) ?: "Комфорт"
         recupSel = VehicleModeModel.recupLabel(VehicleModePreferences.savedRecup(activity)) ?: "Средняя"
-        airSel = "Лицо"
-        recircOn = false
-        heatOn.clear()
-        seatLevel.clear()
     }
 
     private fun rebuild() {
@@ -150,6 +196,8 @@ class QuickPanel(
         view.background = rounded(p.card, CARD_RADIUS_DP)
         title.setTextColor(p.ink)
         subtitle.setTextColor(p.muted)
+        airStatus.setTextColor(p.muted)
+        heatStatus.setTextColor(p.muted)
         sections.forEach { it.setTextColor(p.muted) }
     }
 
@@ -231,39 +279,43 @@ class QuickPanel(
 
     private fun buildAir() {
         airBox.removeAllViews()
+        val knownDirection = hvacState.airflowDirection != null
         val cells = AIR_ITEMS.map { (value, label, icon) ->
-            val on = value == airSel
+            val on = hvacState.airflowDirection == airflowValue(value)
             tile(
                 label = label,
                 icon = icon,
                 fg = if (on) palette.onbtn else palette.ink,
                 bg = if (on) palette.btn else palette.card2,
+                strokeColor = if (knownDirection) null else palette.muted,
             ) {
-                airSel = value
-                buildAir()
-                toast("Обдув: $value")
+                toast("Запрос обдува: $value")
                 dispatch("climate.air", JsonObject().apply {
                     addProperty("value", value)
                     addProperty("on", true)
                 })
+                refreshHvacSoon()
             }
         } + listOf(
             tile(
                 label = "Рециркуляция",
                 icon = R.drawable.ic_quick_recirc,
-                fg = if (recircOn) palette.onbtn else palette.ink,
-                bg = if (recircOn) palette.btn else palette.card2,
+                fg = if (hvacState.recirculationOn == true) palette.onbtn else palette.ink,
+                bg = if (hvacState.recirculationOn == true) palette.btn else palette.card2,
+                strokeColor = if (hvacState.recirculationOn == null) palette.muted else null,
             ) {
-                recircOn = !recircOn
-                buildAir()
-                toast("Рециркуляция " + if (recircOn) "вкл" else "выкл")
+                val requested = hvacState.recirculationOn != true
+                toast("Запрос: рециркуляция " + if (requested) "вкл" else "выкл")
                 dispatch("climate.recirc", JsonObject().apply {
                     addProperty("value", "Рециркуляция")
-                    addProperty("on", recircOn)
+                    addProperty("on", requested)
                 })
+                refreshHvacSoon()
             },
         )
         addGrid(airBox, cells, cols = 3)
+        airStatus.text = "Текущее состояние: направление — ${hvacState.airflowLabel()}; " +
+            "рециркуляция — ${HvacPanelState.onOffLabel(hvacState.recirculationOn)}"
     }
 
     // ── Обогрев: 4 обогревателя + 2 сиденья (одна сетка, как в JS) ──────────
@@ -271,52 +323,97 @@ class QuickPanel(
     private fun buildHeat() {
         heatBox.removeAllViews()
         val cells = HEAT_ITEMS.map { (name, label, icon) ->
-            val on = heatOn[name] == true
+            val current = heaterState(name)
+            val on = current == true
+            val stroke = when {
+                current == null -> palette.muted
+                on -> HOT
+                else -> null
+            }
             tile(
                 label = label,
                 icon = icon,
                 fg = if (on) WHITE else palette.ink,
                 bg = if (on) HOT else palette.card2,
+                strokeColor = stroke,
             ) {
-                val now = !(heatOn[name] == true)
-                heatOn[name] = now
-                buildHeat()
-                toast(name + if (now) " · вкл" else " · выкл")
+                // При неизвестном факте отправляем команду «включить», но не подсвечиваем
+                // кнопку до подтверждённого VHAL-readback.
+                val requested = current != true
+                toast("Запрос: $name " + if (requested) "вкл" else "выкл")
                 dispatch("climate.heat", JsonObject().apply {
                     addProperty("name", name)
-                    addProperty("on", now)
+                    addProperty("on", requested)
                 })
+                refreshHvacSoon()
             }
         } + SEAT_ITEMS.map { (name, label) ->
-            val level = seatLevel[name] ?: 0
+            val level = seatLevel(name)
             val bars = seatBars(level)
+            val stroke = when {
+                level == null -> palette.muted
+                level > 0 -> HOT
+                else -> null
+            }
             tile(
                 label = label,
                 icon = R.drawable.ic_quick_seat,
                 fg = palette.ink,
                 bg = palette.card2,
-                strokeColor = if (level > 0) HOT else null,
+                strokeColor = stroke,
                 extra = bars,
             ) {
-                val next = (level + 1) % 4
-                seatLevel[name] = next
-                buildHeat()
-                toast("$name: уровень $next")
+                val next = if (level == null) 1 else (level + 1) % 4
+                toast("Запрос: $name, уровень $next")
                 dispatch("climate.seat", JsonObject().apply {
                     addProperty("name", name)
                     addProperty("level", next)
                 })
+                refreshHvacSoon()
             }
         }
         addGrid(heatBox, cells, cols = 3)
+        heatStatus.text = "Текущее состояние: лобовое — ${HvacPanelState.onOffLabel(hvacState.windshieldHeatOn)}; " +
+            "заднее — ${HvacPanelState.onOffLabel(hvacState.rearGlassHeatOn)}; руль — " +
+            "${HvacPanelState.levelLabel(hvacState.steeringWheelHeatLevel)}\n" +
+            "Сиденье водителя — ${HvacPanelState.levelLabel(hvacState.driverSeatHeatLevel)}; " +
+            "пассажира — ${HvacPanelState.levelLabel(hvacState.passengerSeatHeatLevel)}; " +
+            "макс. обдув — ${HvacPanelState.onOffLabel(hvacState.maxDefrostOn)}"
     }
 
-    /** Полоски уровня сиденья: 3 сегмента 15×4 dp, заполненные — оранжевые. */
-    private fun seatBars(level: Int): View {
+    private fun airflowValue(label: String): Int? = when (label) {
+        "Лицо" -> 1
+        "Ноги" -> 2
+        "Лицо+Ноги" -> 3
+        "Стекло" -> 4
+        "Ноги+Стекло" -> 6
+        else -> null
+    }
+
+    private fun heaterState(name: String): Boolean? = when (name) {
+        "Руль" -> hvacState.steeringWheelHeatLevel?.let { it > 0 }
+        "Лобовое стекло" -> hvacState.windshieldHeatOn
+        "Заднее стекло" -> hvacState.rearGlassHeatOn
+        "Стекло Макс" -> hvacState.maxDefrostOn
+        else -> null
+    }
+
+    private fun seatLevel(name: String): Int? = when (name) {
+        "Сиденье пассажира" -> hvacState.passengerSeatHeatLevel
+        else -> hvacState.driverSeatHeatLevel
+    }
+
+    /** Полоски уровня сиденья: 3 сегмента 15×4 dp; unknown визуально отделён от нуля. */
+    private fun seatBars(level: Int?): View {
         val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         for (i in 0 until 3) {
             val seg = View(activity).apply {
-                background = rounded(if (i < level) HOT else palette.line, 2f)
+                val color = when {
+                    level == null -> palette.muted
+                    i < level -> HOT
+                    else -> palette.line
+                }
+                background = rounded(color, 2f)
             }
             row.addView(
                 seg,
@@ -425,6 +522,9 @@ class QuickPanel(
 
     companion object {
         const val CARD_RADIUS_DP = 22f
+        private const val TAG = "QuickPanel"
+        private const val HVAC_REFRESH_MS = 1_500L
+        private const val HVAC_ACTION_READBACK_DELAY_MS = 450L
 
         /** Оранжевый акцент обогрева и сидений (#E86A33 в CSS). */
         val HOT: Int = 0xFFE86A33.toInt()

@@ -99,6 +99,14 @@
             android:orientation="vertical" />
 
         <TextView
+            android:id="@+id/quickAirStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Текущее состояние: направление — нет данных; рециркуляция — нет данных"
+            android:textSize="12sp" />
+
+        <TextView
             android:id="@+id/quickSectHeat"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -115,6 +123,14 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical" />
+
+        <TextView
+            android:id="@+id/quickHeatStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Текущее состояние: нет данных"
+            android:textSize="12sp" />
 
     </LinearLayout>
 </ScrollView>

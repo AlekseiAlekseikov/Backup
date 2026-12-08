@@ -47,6 +47,7 @@ object Ex2Vehicle {
     const val STEERING_WHEEL_HEAT = 289408269
     const val HVAC_FAN_SPEED_VENDOR = 557846559     // 0x2140101F, копия скорости обдува
     const val HVAC_FAN_DIR_VENDOR = 557846560       // 0x21401020, копия направления
+    const val HVAC_RECIRC_ON_VENDOR = 557846566     // 0x21401026, рециркуляция Sapo
     const val HVAC_HEAT_MODE = 557883737            // 0x2140A159
     const val HVAC_HEAT_MODE_COOL = 268567041       // 0x10020201
     const val HVAC_HEAT_MODE_HEAT = 268567042       // 0x10020202, дамп «быстрый обогрев»

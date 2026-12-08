@@ -4,6 +4,7 @@ import android.car.Car
 import android.car.hardware.property.CarPropertyManager
 import android.content.Context
 import android.util.Log
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Доступ к VHAL на EX2 / IHU629G, Android 9 (API 28).
@@ -16,6 +17,7 @@ import android.util.Log
  */
 class VehiclePropertyHelper(context: Context) {
     private val TAG: String = "VehiclePropertyHelper"
+    private val loggedNullableReadFailures = ConcurrentHashMap.newKeySet<String>()
     private var car: Car? = null
     var propertyManager: CarPropertyManager? = null
 
@@ -60,6 +62,47 @@ class VehiclePropertyHelper(context: Context) {
             Log.e(TAG, "getBool $propertyId area=$areaId", t)
             false
         }
+    }
+
+    /**
+     * Readback для UI, где false/0 — реальные значения, а ошибка/нет VHAL — null.
+     * Старые getBoolProperty/getIntProperty остаются с их прежним контрактом.
+     */
+    fun getIntPropertyOrNull(propertyId: Int, areaId: Int): Int? {
+        val key = "int:$propertyId:$areaId"
+        val pm = propertyManager
+        if (pm == null) {
+            logNullableReadFailure(key, "getInt $propertyId area=$areaId", null)
+            return null
+        }
+        return try {
+            pm.getIntProperty(propertyId, areaId).also { loggedNullableReadFailures.remove(key) }
+        } catch (t: Throwable) {
+            logNullableReadFailure(key, "getInt $propertyId area=$areaId", t)
+            null
+        }
+    }
+
+    fun getBooleanPropertyOrNull(propertyId: Int, areaId: Int): Boolean? {
+        val key = "bool:$propertyId:$areaId"
+        val pm = propertyManager
+        if (pm == null) {
+            logNullableReadFailure(key, "getBool $propertyId area=$areaId", null)
+            return null
+        }
+        return try {
+            pm.getBooleanProperty(propertyId, areaId).also { loggedNullableReadFailures.remove(key) }
+        } catch (t: Throwable) {
+            logNullableReadFailure(key, "getBool $propertyId area=$areaId", t)
+            null
+        }
+    }
+
+    private fun logNullableReadFailure(key: String, operation: String, error: Throwable?) {
+        if (!loggedNullableReadFailures.add(key)) return
+        val message = "$operation unavailable for readback"
+        if (error == null) Log.w(TAG, "$message (pm=null)")
+        else Log.w(TAG, "$message: ${error.message}", error)
     }
 
     fun getFloatProperty(propertyId: Int, areaId: Int): Float {

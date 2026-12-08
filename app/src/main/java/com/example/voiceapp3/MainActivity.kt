@@ -12,6 +12,8 @@ import android.util.Log
 import android.view.ViewGroup
 import androidx.appcompat.app.AppCompatActivity
 import com.example.voiceapp3.ui.VehicleLiveAdapter
+import com.example.voiceapp3.car.HvacPanelStateReader
+import com.example.voiceapp3.car.VehiclePropertyHelper
 import android.database.Cursor
 import android.provider.OpenableColumns
 import com.google.gson.JsonObject
@@ -46,6 +48,20 @@ class MainActivity : AppCompatActivity() {
     // GeelyTools deviation: тонкий live-фид движка телеметрии для шелла
     // (навигация/кузов/карточка батареи); экраны телеметрии — TelemetryActivity.
     private lateinit var vehicleLive: VehicleLiveAdapter
+
+    // Отдельный read-only VHAL-клиент для QuickPanel. Lazy вызывается её
+    // фоновым poller-ом, не блокируя UI при создании CarPropertyManager.
+    @Volatile private var quickPanelVehiclePropertyHelper: VehiclePropertyHelper? = null
+    @Volatile private var quickPanelHvacDisposed = false
+    private val quickPanelHvacStateReader: HvacPanelStateReader by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val helper = VehiclePropertyHelper(applicationContext)
+        quickPanelVehiclePropertyHelper = helper
+        if (quickPanelHvacDisposed) {
+            helper.disconnect()
+            quickPanelVehiclePropertyHelper = null
+        }
+        HvacPanelStateReader(helper)
+    }
 
     // Stage CPv2: рендер-мост CarPlay/AA (capy CarplayBridge+AndroidAutoBridge+
     // ProjectionTouchBridge → ProjectionRenderBridge). Живёт с активностью,
@@ -143,7 +159,10 @@ class MainActivity : AppCompatActivity() {
         bridge.shellTabs?.refresh()
         // Нативная вкладка «Быстрый доступ» (ui/QuickPanel.kt): клики уходят в тот
         // же мост onEvent, что и вызовы из прежней HTML-панели.
-        bridge.quickPanel = com.example.voiceapp3.ui.QuickPanel(this) { name, json ->
+        bridge.quickPanel = com.example.voiceapp3.ui.QuickPanel(
+            activity = this,
+            readHvacState = { quickPanelHvacStateReader.read() },
+        ) { name, json ->
             bridge.onEvent(name, json)
         }
         // Нативная верхняя строка и тосты (ui/TopBarPanel.kt, ui/ToastPanel.kt).
@@ -411,6 +430,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         lifecycle("onDestroy")
+        quickPanelHvacDisposed = true
         // Stage CPv2: dispose рендер-моста до UiBridge (аналог
         // cleanUpFlutterEngine в capy): хосты отпускают binder-связи,
         // touch-контроллер снимает свои binding-и.
@@ -424,6 +444,8 @@ class MainActivity : AppCompatActivity() {
         navHost?.dispose()
         navHost = null
         if (::bridge.isInitialized) bridge.dispose()
+        quickPanelVehiclePropertyHelper?.disconnect()
+        quickPanelVehiclePropertyHelper = null
         if (::vehicleLive.isInitialized) vehicleLive.dispose()
         super.onDestroy()
     }

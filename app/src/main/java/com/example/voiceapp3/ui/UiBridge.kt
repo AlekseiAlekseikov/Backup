@@ -1263,6 +1263,7 @@ class UiBridge(
     /** MainActivity.onDestroy: сервис больше не должен считать мост живым. */
     fun dispose() {
         updateHandler.removeCallbacks(autoCheckTask)
+        quickPanel?.dispose()
         if (companionInstance == this) companionInstance = null
     }
 
