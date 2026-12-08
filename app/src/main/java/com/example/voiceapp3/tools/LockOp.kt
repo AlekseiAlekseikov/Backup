@@ -636,6 +636,28 @@ internal object LockOp {
     fun journalLine(op: BindOp, now: Long): String = "$now|${op.encode()}"
 
     /**
+     * Append one physical row, inserting a delimiter if an older/cleaned journal has no final LF.
+     * The caller serializes journal writes; a missing delimiter must never merge two operations
+     * into one parseable row and silently discard the new operation.
+     */
+    fun appendJournalLine(journalFile: java.io.File, line: String): Boolean {
+        if (line.isBlank() || line.contains('\n') || line.contains('\r')) return false
+        return runCatching {
+            journalFile.parentFile?.mkdirs()
+            val hasContent = journalFile.exists() && journalFile.length() > 0L
+            val needsSeparator = if (!hasContent) {
+                false
+            } else {
+                java.io.RandomAccessFile(journalFile, "r").use { input ->
+                    input.seek(input.length() - 1L)
+                    input.read() != '\n'.code
+                }
+            }
+            journalFile.appendText((if (needsSeparator) "\n" else "") + line + "\n")
+        }.isSuccess
+    }
+
+    /**
      * iter52 §5.1(3) — вердикт сверки незавершённой операции по выводу restore-скрипта.
      *
      * Почему отдельная функция: решение «что делать с потерянной операцией» должно быть

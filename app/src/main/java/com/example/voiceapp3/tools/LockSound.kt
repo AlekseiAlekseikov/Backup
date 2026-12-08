@@ -1670,25 +1670,29 @@ object LockSound {
     internal fun appendOp(ctx: Context, op: LockOp.BindOp, tag: String): Boolean {
         val file = opFile(ctx)
         val line = LockOp.journalLine(op, System.currentTimeMillis())
-        val written = runCatching {
-            file.parentFile?.mkdirs()
-            file.appendText(line + "\n")
-        }.isSuccess
-        // Читаем ВСЕГДА: подтверждение — это факт чтения, а не отсутствие исключения.
-        val back = LockOp.parseJournal(runCatching { file.readText() }.getOrNull())
-        // iter59 §3.2.3: подтверждение — это совпадение ВСЕЙ значимой записи, а не только
-        // `state`+`gen`. Иначе копия без новой identity попытки (`restoreEv`) считалась
-        // записанной, а её строка затирала сохранённый адрес свидетельства (last wins).
-        val backOp = back.ops[op.id]
-        val confirmed = backOp != null && LockOp.sameIdentity(op, backOp)
-        if (!written || !confirmed) {
-            AppLog.e(ctx, TAG, "LOCKSOUND_OP write=unconfirmed tag=$tag ${op.wire()} " +
-                "written=$written journal=«${back.wire()}» (журнал не подтверждён: неизвестно, " +
-                "а не «операции не было»)")
-            return false
+        // Keep the delimiter check, append, and readback in the same serialized critical section.
+        // Cleanup can leave a valid final row without LF; the appender inserts one before writing.
+        ioGate.lock()
+        try {
+            val written = LockOp.appendJournalLine(file, line)
+            // Читаем ВСЕГДА: подтверждение — это факт чтения, а не отсутствие исключения.
+            val back = LockOp.parseJournal(runCatching { file.readText() }.getOrNull())
+            // iter59 §3.2.3: подтверждение — это совпадение ВСЕЙ значимой записи, а не только
+            // `state`+`gen`. Иначе копия без новой identity попытки (`restoreEv`) считалась
+            // записанной, а её строка затирала сохранённый адрес свидетельства (last wins).
+            val backOp = back.ops[op.id]
+            val confirmed = backOp != null && LockOp.sameIdentity(op, backOp)
+            if (!written || !confirmed) {
+                AppLog.e(ctx, TAG, "LOCKSOUND_OP write=unconfirmed tag=$tag ${op.wire()} " +
+                    "written=$written journal=«${back.wire()}» (журнал не подтверждён: неизвестно, " +
+                    "а не «операции не было»)")
+                return false
+            }
+            AppLog.i(ctx, TAG, "LOCKSOUND_OP tag=$tag ${op.wire()} journal=«${back.wire()}»")
+            return true
+        } finally {
+            ioGate.unlock()
         }
-        AppLog.i(ctx, TAG, "LOCKSOUND_OP tag=$tag ${op.wire()} journal=«${back.wire()}»")
-        return true
     }
 
     /** Обновить состояние операции (append новой строки) и подтвердить запись. */
