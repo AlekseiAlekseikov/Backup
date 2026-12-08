@@ -129,4 +129,50 @@ class JitUiStateTest {
         assertTrue("state snapshots are constructed by BgWorker",
             bridge.contains("BgWorker.run(\"UiBridge.toolsState/"))
     }
+
+    @Test
+    fun openingToolsPanelRequestsRuntimeFactSeparatelyFromPedidoVerification() {
+        val panel = code("src/main/java/com/example/voiceapp3/ui/ToolsPanel.kt")
+        val showStart = panel.indexOf("private fun show()")
+        val hideStart = panel.indexOf("private fun hide()", showStart)
+        assertTrue("show() body can be located", showStart >= 0 && hideStart > showStart)
+        val show = panel.substring(showStart, hideStart)
+        assertTrue("cold panel open requests a state snapshot", show.contains("onNeedState(\"panel_open\")"))
+        assertTrue("reopening the panel also refreshes the snapshot",
+            show.contains("onNeedState(\"panel_open_refresh\")"))
+        assertTrue("the performance page has its own read-only runtime refresh",
+            panel.contains("AppPerformance.refreshJitRuntimeAsync(activity)"))
+
+        val activity = code("src/main/java/com/example/voiceapp3/MainActivity.kt")
+        assertTrue("the panel-open callback reaches UiBridge.requestToolsState",
+            activity.contains("{ reason -> bridge.requestToolsState(reason) }"))
+
+        val bridge = code("src/main/java/com/example/voiceapp3/ui/UiBridge.kt")
+        assertTrue("requested snapshots are built off the UI thread",
+            bridge.contains("BgWorker.run(\"UiBridge.toolsState/\$reason\""))
+        assertTrue("the requested snapshot is delivered back to the native panel",
+            bridge.contains("toolsPanel?.onToolsState(snapshot)"))
+
+        // `no_pedido` gates the verification operation only; it must not gate the independent
+        // read-only runtime fact that ToolsBackend.state() requests for the panel snapshot.
+        val performance = code("src/main/java/com/example/voiceapp3/tools/AppPerformance.kt")
+        val factStart = performance.indexOf("fun jitRuntimeFact(context: Context)")
+        val factEnd = performance.indexOf("fun jitRuntimeFactCached()", factStart)
+        assertTrue("runtime fact reader can be located", factStart >= 0 && factEnd > factStart)
+        val factReader = performance.substring(factStart, factEnd)
+        assertTrue("runtime fact reader executes getprop directly",
+            factReader.contains("JitMechAndroid.AndroidShell.exec(JitMech.GETPROP_CMD"))
+        assertFalse("runtime getprop reader does not require a saved pedido",
+            factReader.contains("hasPedido"))
+        val verifyStart = performance.indexOf("fun verifyJitOnly(context: Context)")
+        val verifyEnd = performance.indexOf("private fun runSuCommand(", verifyStart)
+        assertTrue("verification body can be located", verifyStart >= 0 && verifyEnd > verifyStart)
+        val verify = performance.substring(verifyStart, verifyEnd)
+        assertTrue("no_pedido skip belongs to the separate verify path",
+            verify.contains("JIT_PROBE skipped reason=no_pedido"))
+        val pedidoCheck = verify.indexOf("JitMechAndroid.hasPedido(app)")
+        val verifyCall = verify.indexOf("JitMechAndroid.verify(app)")
+        assertTrue("verify checks pedido before its separate shell operation",
+            pedidoCheck >= 0 && verifyCall > pedidoCheck)
+    }
 }
