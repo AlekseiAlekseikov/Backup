@@ -61,7 +61,8 @@ data class HvacPanelPropertyIds(
     val seatTemperature: Int,
     val vendorSeatHeat: Int,
     val steeringWheelHeat: Int,
-    val windshieldHeat: Int,
+    /** Optional direct readback; null when a property is command-only/unverified on this vehicle. */
+    val windshieldHeat: Int?,
     val glassHeatEnable: Int,
     val glassHeatScene: Int,
     val rearGlassHeat: Int,
@@ -76,7 +77,9 @@ data class HvacPanelPropertyIds(
             seatTemperature = Ex2Vehicle.HVAC_SEAT_TEMPERATURE,
             vendorSeatHeat = Ex2Vehicle.HVAC_SEAT_HEAT_VENDOR,
             steeringWheelHeat = Ex2Vehicle.STEERING_WHEEL_HEAT,
-            windshieldHeat = Ex2Vehicle.WINDSHIELD_HEAT,
+            // 270535680 is a Sapo SET alias absent from the captured VHAL dump.
+            // Its GET contract is unverified, so it is not a UI readback source.
+            windshieldHeat = null,
             glassHeatEnable = Ex2Vehicle.GLASS_HEAT_ENABLE,
             glassHeatScene = Ex2Vehicle.GLASS_HEAT_SCENE,
             rearGlassHeat = Ex2Vehicle.REAR_DEFROST,
@@ -86,11 +89,12 @@ data class HvacPanelPropertyIds(
 }
 
 /**
- * Читает только свойства, которые используются текущими HVAC-командами.
- * Для обогрева не используется 557884758 (его значение 2 не означает «вкл.»)
- * и не используется HVAC_DEFROSTER для спирали: он также меняется режимом
- * максимального обдува. При конфликте двух стекольных readback-флагов состояние
- * оставляется неизвестным, а не угадывается.
+ * Собирает фактический снимок из readback-свойств; неизвестное значение не заменяется
+ * намерением команды или default. Для обогрева не используется 557884758 (его значение 2 не означает «вкл.»),
+ * HVAC_DEFROSTER (он также меняется режимом максимального обдува) или
+ * WINDSHIELD_HEAT (270535680) в EX2: Sapo SET-id отсутствует в захваченном
+ * VHAL-дампе, а его GET-контракт не подтверждён; поэтому он намеренно исключён
+ * из readback. При конфликте стекольных readback-флагов состояние остаётся неизвестным.
  */
 class HvacPanelStateReader(
     private val properties: HvacPanelPropertySource,
@@ -109,10 +113,12 @@ class HvacPanelStateReader(
 
     fun read(): HvacPanelState {
         val glassFlag = readGlobalGlassHeatFlag()
-        val windshieldDirect = firstBoolean(
-            ids.windshieldHeat to Ex2Vehicle.HVAC_AREA,
-            ids.windshieldHeat to AREA_GLOBAL,
-        )
+        val windshieldDirect = ids.windshieldHeat?.let { propertyId ->
+            firstBoolean(
+                propertyId to Ex2Vehicle.HVAC_AREA,
+                propertyId to AREA_GLOBAL,
+            )
+        }
         val windshieldHeat = when {
             windshieldDirect != null && glassFlag != null && windshieldDirect != glassFlag -> null
             windshieldDirect != null -> windshieldDirect

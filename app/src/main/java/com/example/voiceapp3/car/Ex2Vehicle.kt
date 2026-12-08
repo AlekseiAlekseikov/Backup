@@ -75,8 +75,9 @@ object Ex2Vehicle {
     const val HVAC_DEFROSTER = 320865540
     const val HVAC_ELECTRIC_DEFROSTER = 320865556  // 0x13200514, WINDOW bool зоны 1/2; GET с ГУ всегда false
     /**
-     * EX Sapo Central (виджеты EX2): лобовая спираль.
-     * setBooleanProperty(270535680, 117, on). В дампе IHU id нет — HAL всё равно может принять.
+     * EX Sapo Central (виджеты EX2): команда лобовой спирали.
+     * setBooleanProperty(270535680, 117, on). ID отсутствует в VHAL-дампе; даже если HAL
+     * принимает SET, GET не подтверждён как факт. Для UI читать GLASS_HEAT_ENABLE / GLASS_HEAT_SCENE.
      */
     const val WINDSHIELD_HEAT = 270535680          // 0x10200C00
     /**

@@ -79,7 +79,7 @@ class HvacPanelStateReaderTest {
     fun explicitOffAndSeatLevelsAreReadAsFacts() {
         val props = FakeProperties().apply {
             booleans[ids.recirculation to 117] = false
-            booleans[ids.windshieldHeat to 117] = false
+            booleans[requireNotNull(ids.windshieldHeat) to 117] = false
             booleans[ids.rearGlassHeat to 2] = false
             booleans[ids.maxDefrost to 117] = false
             ints[ids.glassHeatEnable to 0] = 0
@@ -107,7 +107,7 @@ class HvacPanelStateReaderTest {
     @Test
     fun conflictingWindshieldReadbackIsUnknownAndVendorRecirculationCanSupplyMissingAospValue() {
         val props = FakeProperties().apply {
-            booleans[ids.windshieldHeat to 117] = false
+            booleans[requireNotNull(ids.windshieldHeat) to 117] = false
             ints[ids.glassHeatEnable to 0] = 1
             ints[ids.glassHeatScene to 0] = 1
             booleans[ids.vendorRecirculation to 0] = true
@@ -117,6 +117,40 @@ class HvacPanelStateReaderTest {
 
         assertNull(state.windshieldHeatOn)
         assertTrue(state.recirculationOn == true)
+    }
+
+    @Test
+    fun unverifiedSapoCommandReadbackCannotClearHeadUnitFactAcrossPolls() {
+        val commandAlias = Ex2Vehicle.WINDSHIELD_HEAT to Ex2Vehicle.HVAC_AREA
+        val props = FakeProperties().apply {
+            // Simulate the unverified SET alias reading false while moving.
+            booleans[commandAlias] = false
+        }
+        val reader = HvacPanelStateReader(props, HvacPanelPropertyIds.forEx2())
+
+        assertNull(reader.read().windshieldHeatOn)
+        props.ints[Ex2Vehicle.GLASS_HEAT_ENABLE to 0] = 1
+        props.ints[Ex2Vehicle.GLASS_HEAT_SCENE to 0] = 1
+        assertEquals(true, reader.read().windshieldHeatOn)
+        props.booleans[commandAlias] = true
+        assertEquals(true, reader.read().windshieldHeatOn)
+    }
+
+    @Test
+    fun conflictingHeadUnitFlagsRemainUnknownWhenEx2CommandAliasIsExcluded() {
+        val props = FakeProperties().apply {
+            ints[Ex2Vehicle.GLASS_HEAT_ENABLE to 0] = 1
+            ints[Ex2Vehicle.GLASS_HEAT_SCENE to 0] = 4
+        }
+
+        val state = HvacPanelStateReader(props, HvacPanelPropertyIds.forEx2()).read()
+
+        assertNull(state.windshieldHeatOn)
+    }
+
+    @Test
+    fun ex2DoesNotConfigureTheUnlistedSapoCommandAliasForReadback() {
+        assertNull(HvacPanelPropertyIds.forEx2().windshieldHeat)
     }
 
     @Test
@@ -132,7 +166,7 @@ class HvacPanelStateReaderTest {
     @Test
     fun inconsistentGlobalGlassFlagsDoNotOverrideAValidSpecificReadback() {
         val props = FakeProperties().apply {
-            booleans[ids.windshieldHeat to 117] = false
+            booleans[requireNotNull(ids.windshieldHeat) to 117] = false
             ints[ids.glassHeatEnable to 0] = 1
             ints[ids.glassHeatScene to 0] = 4
         }
