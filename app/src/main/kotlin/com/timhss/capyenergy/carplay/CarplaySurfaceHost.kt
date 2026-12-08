@@ -26,7 +26,7 @@ import com.njda.carplay.exfeature.IExFeatureManager
  *
  *  - R1+R7: attach только когда выполнены все условия ([CarplayAttachPolicy]);
  *  - R2: takeover — всегда `detach()` и только затем `attach()`;
- *  - R3: same-surface re-attach (repair 600/1800 мс, heartbeat 10 с);
+ *  - R3: two bounded same-surface repairs at 600/1800 ms; no blind periodic re-attach during playback;
  *  - R4: [onActivityPaused] синхронно на главном потоке, без post;
  *  - R8: detach → `Surface.release()` → освобождение буферов (в этом порту —
  *    до возврата `true` из `onSurfaceTextureDestroyed`);

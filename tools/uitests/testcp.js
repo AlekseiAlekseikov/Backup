@@ -24,7 +24,7 @@ const ROOT = path.resolve(__dirname, '../..');
 
   const cc = K('carplay/CarplayContract.kt');
   chk('Ф1. CarplayContract: exfeature-экшен и геометрия по умолчанию', cc.includes('"carplay.exfeature.service"') && cc.includes('DEFAULT_BUFFER_WIDTH = 1920'));
-  chk('Ф2. CarplayContract: repair 600/1800 мс + heartbeat 10 с (R3)', cc.includes('longArrayOf(600L, 1_800L)') && cc.includes('HEARTBEAT_MS = 10_000L'));
+  chk('Ф2. CarplayContract: repair 600/1800 мс + periodic heartbeat disabled', cc.includes('longArrayOf(600L, 1_800L)') && cc.includes('HEARTBEAT_MS = 0L'));
   const ac = K('androidauto/AndroidAutoContract.kt');
   chk('Ф3. AndroidAutoContract: свой экшен; heartbeat ВЫКЛЮЧЕН (различие стеков)', ac.includes('"aauto.exfeature.service"') && /HEARTBEAT_MS = 0L/.test(ac));
 

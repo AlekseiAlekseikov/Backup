@@ -20,14 +20,14 @@ object CarplayContract {
     val REFRESH_DELAYS_MS = longArrayOf(600L, 1_800L)
 
     /**
-     * Slow self-heal while attached, in ms. Set to 0 to disable.
-     *
-     * Recovers from any later teardown we do not observe (phone reconnect,
-     * OEM stack restart). Cheap: a same-surface attach re-posts two callables
-     * to the GL thread and does not touch EGL or the decoder (§5.2). Isolate
-     * this with the kill switch during hardware step T11 before trusting it.
+     * Periodic same-surface re-attach interval. Disabled by default: unlike the
+     * two bounded takeover repairs, this repeats the OEM
+     * `notifyMainSurfaceAttached` while playback is already running. Its
+     * idempotency/frame impact is not proven on this head unit, and an
+     * unobserved refresh is a plausible source of the reported freeze. Keep
+     * the explicit user refresh as the recovery path.
      */
-    const val HEARTBEAT_MS = 10_000L
+    const val HEARTBEAT_MS = 0L
 }
 
 /** Everything the attach decision depends on. No Android types — keep it that way. */

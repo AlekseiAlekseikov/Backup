@@ -83,9 +83,9 @@ class CarplayRenderCoordinator(
         val ok = gateway.attach(inputs.bufferWidth, inputs.bufferHeight)
         if (ok) {
             attached = true
-            // Only ownership transitions are counted. R3 refreshes (watchdog,
-            // heartbeat, manual Reconnect) re-attach the same Surface many
-            // times per takeover, and counting those would make the number
+            // Only ownership transitions are counted. R3 refreshes (bounded
+            // startup repairs, manual Reconnect) re-attach the same Surface,
+            // and counting those would make the number
             // climb on its own — which is exactly what validation.md T5/T6
             // read to tell a healthy takeover from a repeating one.
             if (isTakeOver) attachCount += 1
