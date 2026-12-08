@@ -1304,6 +1304,17 @@ object LockSound {
                     val appliedConfirmed = complete && journalConfirmed
                     if (appliedConfirmed) {
                         cleanupCommittedBindEvidence(appCtx, op.id, op.evidence)
+                        val archiveMarker = LockOp.readCorruptJournalMarker(opFile(appCtx))
+                            ?: corruptRecoveryMarker
+                        val archivedIds = archiveMarker?.unresolvedIds?.toSet().orEmpty()
+                        val journalAfter = (readOpJournal(appCtx) as? LockOp.JournalRead.Readable)?.value
+                        val journalUnresolved = journalAfter?.unresolved()?.size?.toString() ?: "unknown"
+                        val archivedUnresolved = journalAfter?.unresolved()
+                            ?.count { it.id in archivedIds }?.toString() ?: "unknown"
+                        AppLog.i(ctx, TAG, "LOCKSOUND_BIND sent=ok reason=none op=$opId " +
+                            "bind_sent=yes off_applied=no unresolved=0 unresolved_scope=bind_op:$opId " +
+                            "journal_unresolved=$journalUnresolved preserved_old_unresolved=$archivedUnresolved " +
+                            "(все цели проверены, durable DONE подтверждён; desired=true, OFF не применялся)")
                     }
                     if (!journalConfirmed) {
                         // Даже полные mount-факты не закрывают операцию: без прочитанного durable
