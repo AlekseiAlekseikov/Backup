@@ -1608,6 +1608,24 @@ object LockSound {
      */
     private fun opFile(ctx: Context): File = File(ctx.applicationContext.filesDir, "locksound_ops.log")
 
+    /** Archive the raw file before removing malformed physical journal rows. */
+    private fun cleanupCorruptedJournal(ctx: Context): LockOp.CorruptJournalCleanupResult {
+        val result = LockOp.cleanupCorruptedJournal(opFile(ctx))
+        if (result.changed) {
+            AppLog.w(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANED removed=${result.removedLines} " +
+                "corrupted lines archived=${result.marker?.archiveName ?: "none"} " +
+                "remaining=${result.remainingLines} (валидные операции и evidence сохранены)")
+        }
+        if (!result.success) {
+            AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANUP action=stop reason=${result.failure} " +
+                "archive=${result.marker?.archiveName ?: "none"} (неизвестное состояние; bind запрещён)")
+        } else if (result.marker != null && !result.changed) {
+            AppLog.w(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANUP action=blocked reason=journal_corrupt " +
+                "removed=${result.marker.removedLines} unresolved=${result.marker.unresolvedIds.joinToString(",")}")
+        }
+        return result
+    }
+
     /** Дописать состояние операции и ПОДТВЕРДИТЬ его чтением. */
     internal fun writeOpJournal(ctx: Context, op: LockOp.BindOp): Boolean =
         appendOp(ctx, op, "planned")
@@ -1865,6 +1883,18 @@ object LockSound {
     ): LockOp.SoundRecovery {
         gateEnter("reconcile")
         try {
+            val cleanup = cleanupCorruptedJournal(ctx)
+            if (!cleanup.success) {
+                return LockOp.SoundRecovery.Conflict("journal_cleanup_failed:${cleanup.failure}")
+            }
+            val marker = cleanup.marker
+            if (marker != null) {
+                AppLog.w(ctx, TAG, "LOCKSOUND_RECONCILE source=$source action=stop " +
+                    "reason=journal_corrupt broken=${marker.removedLines} " +
+                    "unresolved=${marker.unresolvedIds.joinToString(",")} " +
+                    "archive=${marker.archiveName} (требуется отдельный recovery-шаг)")
+                return LockOp.SoundRecovery.Conflict("journal_corrupt:broken=${marker.removedLines}")
+            }
             return reconcileLocked(ctx, source, allowRestore)
         } finally {
             gateExit()

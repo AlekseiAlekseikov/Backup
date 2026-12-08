@@ -306,6 +306,204 @@ internal object LockOp {
         return JournalRead.Readable(parseJournal(text))
     }
 
+    /** Durable record of a cleanup; the original bytes remain in an adjacent archive. */
+    data class CorruptJournalMarker(
+        val archiveName: String,
+        val removedLines: Int,
+        val unresolvedIds: List<String>,
+        val originalSha256: String,
+        val cleanedSha256: String
+    ) {
+        fun encode(): String = buildString {
+            append("version=1\narchive=").append(archiveName)
+            append("\nremoved=").append(removedLines)
+            append("\noriginal_sha256=").append(originalSha256)
+            append("\ncleaned_sha256=").append(cleanedSha256).append('\n')
+            unresolvedIds.distinct().sorted().forEach { id ->
+                append("op=").append(java.util.Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(id.toByteArray(Charsets.UTF_8))).append('\n')
+            }
+        }
+
+        companion object {
+            fun decode(raw: String?): CorruptJournalMarker? {
+                if (raw.isNullOrBlank()) return null
+                val lines = raw.lineSequence().filter { it.isNotEmpty() }.toList()
+                if (lines.firstOrNull() != "version=1") return null
+                var archive: String? = null
+                var removed: Int? = null
+                var original: String? = null
+                var cleaned: String? = null
+                val ids = ArrayList<String>()
+                for (line in lines.drop(1)) when {
+                    line.startsWith("archive=") && archive == null -> archive = line.substringAfter('=')
+                    line.startsWith("removed=") && removed == null -> removed = line.substringAfter('=').toIntOrNull()
+                    line.startsWith("original_sha256=") && original == null -> original = line.substringAfter('=')
+                    line.startsWith("cleaned_sha256=") && cleaned == null -> cleaned = line.substringAfter('=')
+                    line.startsWith("op=") -> {
+                        val id = runCatching {
+                            String(java.util.Base64.getUrlDecoder().decode(line.substringAfter('=')), Charsets.UTF_8)
+                        }.getOrNull() ?: return null
+                        if (id.isEmpty()) return null
+                        ids.add(id)
+                    }
+                    else -> return null
+                }
+                val name = archive?.takeIf { it.isNotBlank() && java.io.File(it).name == it } ?: return null
+                val count = removed?.takeIf { it > 0 } ?: return null
+                val hash = Regex("^[0-9a-f]{64}$")
+                val oldHash = original?.takeIf { hash.matches(it) } ?: return null
+                val newHash = cleaned?.takeIf { hash.matches(it) } ?: return null
+                if (ids.distinct().size != ids.size) return null
+                return CorruptJournalMarker(name, count, ids, oldHash, newHash)
+            }
+        }
+    }
+
+    data class CorruptJournalCleanupResult(
+        val removedLines: Int,
+        val remainingLines: Int,
+        val marker: CorruptJournalMarker? = null,
+        val failure: String? = null,
+        val changed: Boolean = false
+    ) {
+        val success: Boolean get() = failure == null
+    }
+
+    fun corruptJournalMarkerFile(journalFile: java.io.File): java.io.File =
+        java.io.File(journalFile.absoluteFile.parentFile, "${journalFile.name}.corrupt.marker")
+
+    /** Archive the exact original bytes, then atomically replace only malformed physical rows. */
+    fun cleanupCorruptedJournal(journalFile: java.io.File): CorruptJournalCleanupResult {
+        val markerFile = corruptJournalMarkerFile(journalFile)
+        val parent = journalFile.absoluteFile.parentFile
+        val prior = if (markerFile.exists()) {
+            val marker = runCatching { CorruptJournalMarker.decode(markerFile.readText(Charsets.UTF_8)) }
+                .getOrElse { return CorruptJournalCleanupResult(0, 0, failure = "marker_read") }
+                ?: return CorruptJournalCleanupResult(0, 0, failure = "marker_invalid")
+            if (!marker.archiveName.startsWith(journalFile.name + ".corrupt.") ||
+                !marker.archiveName.endsWith(".bak")) {
+                return CorruptJournalCleanupResult(0, 0, marker, "marker_archive_unsafe")
+            }
+            val archived = java.io.File(parent, marker.archiveName)
+            val bytes = runCatching { archived.takeIf { it.isFile }?.readBytes() }.getOrNull()
+                ?: return CorruptJournalCleanupResult(0, 0, marker, "marker_archive_missing")
+            if (sha256(bytes) != marker.originalSha256) {
+                return CorruptJournalCleanupResult(0, 0, marker, "marker_archive_mismatch")
+            }
+            marker
+        } else null
+
+        if (!journalFile.exists()) return if (prior == null) CorruptJournalCleanupResult(0, 0)
+            else CorruptJournalCleanupResult(0, 0, prior, "active_journal_missing")
+        if (!journalFile.isFile) return CorruptJournalCleanupResult(0, 0, prior, "journal_not_regular_file")
+        if (!parent.isDirectory) return CorruptJournalCleanupResult(0, 0, prior, "journal_parent_unavailable")
+        val original = runCatching { journalFile.readBytes() }.getOrElse {
+            return CorruptJournalCleanupResult(0, 0, prior, "journal_read_${it.javaClass.simpleName}")
+        }
+        val text = String(original, Charsets.UTF_8)
+        val before = parseJournal(text)
+        val trailingNewline = text.endsWith('\n')
+        val physical = text.split('\n').let { if (trailingNewline) it.dropLast(1) else it }
+        val kept = ArrayList<String>()
+        var removed = 0
+        for (line in physical) {
+            if (line.trim().isEmpty()) {
+                kept.add(line)
+            } else if (decode(line.trim().substringAfter('|', "")) == null) {
+                removed++
+            } else {
+                kept.add(line)
+            }
+        }
+        if (removed != before.broken) return CorruptJournalCleanupResult(
+            removed, before.lines, prior, "partition_count_mismatch")
+        val cleanedText = if (kept.isEmpty()) "" else kept.joinToString("\n") + if (trailingNewline) "\n" else ""
+        val cleaned = cleanedText.toByteArray(Charsets.UTF_8)
+        val after = parseJournal(cleanedText)
+        if (after.broken != 0 || before.ops != after.ops) return CorruptJournalCleanupResult(
+            removed, after.lines, prior, "partition_mismatch")
+        val ids = before.unresolved().map { it.id }.distinct().sorted()
+        val oldHash = sha256(original)
+        val newHash = sha256(cleaned)
+
+        if (prior != null) {
+            if (ids != prior.unresolvedIds.sorted() || newHash != prior.cleanedSha256) {
+                return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
+                    "pending_marker_journal_mismatch")
+            }
+            if (before.broken == 0) return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior)
+            if (before.broken != prior.removedLines || oldHash != prior.originalSha256) {
+                return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
+                    "pending_source_mismatch")
+            }
+        } else if (before.broken == 0) {
+            return CorruptJournalCleanupResult(0, before.lines)
+        }
+
+        val marker = prior ?: run {
+            val archive = runCatching { java.io.File.createTempFile("${journalFile.name}.corrupt.", ".bak", parent) }
+                .getOrElse { return CorruptJournalCleanupResult(removed, after.lines,
+                    failure = "archive_create_${it.javaClass.simpleName}") }
+            val archiveFailure = runCatching {
+                writeSynced(archive, original)
+                check(archive.readBytes().contentEquals(original))
+            }.exceptionOrNull()
+            if (archiveFailure != null) {
+                archive.delete()
+                return CorruptJournalCleanupResult(removed, after.lines,
+                    failure = "archive_write_${archiveFailure.javaClass.simpleName}")
+            }
+            val fresh = CorruptJournalMarker(archive.name, before.broken, ids, oldHash, newHash)
+            val markerFailure = writeAtomically(markerFile, fresh.encode().toByteArray(Charsets.UTF_8))
+            if (markerFailure != null) return CorruptJournalCleanupResult(
+                removed, after.lines, fresh, "marker_write_$markerFailure")
+            val back = runCatching { CorruptJournalMarker.decode(markerFile.readText(Charsets.UTF_8)) }.getOrNull()
+            if (back != fresh) return CorruptJournalCleanupResult(
+                removed, after.lines, fresh, "marker_readback_mismatch")
+            fresh
+        }
+        val replaceFailure = writeAtomically(journalFile, cleaned)
+        if (replaceFailure != null) return CorruptJournalCleanupResult(
+            marker.removedLines, after.lines, marker, "journal_replace_$replaceFailure")
+        val active = runCatching { journalFile.readBytes() }.getOrNull()
+        val activeJournal = active?.let { parseJournal(String(it, Charsets.UTF_8)) }
+        if (active == null || !active.contentEquals(cleaned) || activeJournal?.broken != 0 ||
+            activeJournal.ops != before.ops) {
+            val rollback = writeAtomically(journalFile, original)
+            return CorruptJournalCleanupResult(marker.removedLines, after.lines, marker,
+                "journal_readback_mismatch" + if (rollback == null) "_restored" else "_restore_$rollback")
+        }
+        return CorruptJournalCleanupResult(marker.removedLines, activeJournal.lines, marker, changed = true)
+    }
+
+    private fun sha256(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") {
+            "%02x".format(it.toInt() and 0xff)
+        }
+
+    private fun writeSynced(file: java.io.File, bytes: ByteArray) {
+        java.io.FileOutputStream(file, false).use { out -> out.write(bytes); out.fd.sync() }
+    }
+
+    private fun writeAtomically(destination: java.io.File, bytes: ByteArray): String? {
+        val parent = destination.absoluteFile.parentFile ?: return "parent_missing"
+        val temp = runCatching { java.io.File.createTempFile("${destination.name}.", ".tmp", parent) }
+            .getOrElse { return "temp_create_${it.javaClass.simpleName}" }
+        return try {
+            writeSynced(temp, bytes)
+            if (!temp.readBytes().contentEquals(bytes)) return "temp_readback_mismatch"
+            java.nio.file.Files.move(temp.toPath(), destination.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            if (!destination.isFile || !destination.readBytes().contentEquals(bytes)) "replace_readback_mismatch" else null
+        } catch (t: Throwable) {
+            t.javaClass.simpleName
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
+    }
+
     /** Строка журнала для добавления: время + закодированное состояние. */
     fun journalLine(op: BindOp, now: Long): String = "$now|${op.encode()}"
 
