@@ -120,8 +120,12 @@ class JitUiStateTest {
             runtimeRead >= 0 && runtimeState > runtimeRead)
         assertTrue("saved intent remains a separate compatibility property",
             backend.contains("addProperty(\"perfJit\", AppPerformance.isAutoOptimizeEnabled(appContext))"))
-        assertTrue("runtime details use the freshly updated fact cache",
-            backend.contains("val jitFact = AppPerformance.jitRuntimeFactCached()"))
+        assertTrue("snapshot keeps the exact fact returned by its own getprop read",
+            backend.contains("val jitFact = AppPerformance.jitRuntimeFact(appContext)"))
+        assertTrue("runtime state is derived from that local fact, not the shared cache",
+            backend.contains("JitRef.confirmedState(jitFact)"))
+        assertFalse("snapshot does not re-read a cache another concurrent probe can replace",
+            backend.contains("AppPerformance.jitRuntimeFactCached()"))
 
         val bridge = code("src/main/java/com/example/voiceapp3/ui/UiBridge.kt")
         assertTrue("snapshot pushes request background state construction",
