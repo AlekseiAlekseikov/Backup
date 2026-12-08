@@ -69,7 +69,7 @@ object Prefs2 {
         ).forEach { types[it] = "boolean" }
         listOf(
             "theme_mode", "ui_head_unit_theme_mode", "ui_shell_theme_id", "nav_style_mode",
-            "vehicle_mode", "lock_car_audio_path", "lock_car_audio_display_name", "unlock_car_audio_path",
+            "vehicle_mode", "recuperation_mode", "lock_car_audio_path", "lock_car_audio_display_name", "unlock_car_audio_path",
             "unlock_car_audio_display_name", "pref_car_paint"
         ).forEach { types[it] = "string" }
         listOf(
@@ -441,6 +441,7 @@ object Prefs2 {
                     )
                     "nav_style_mode" -> value in setOf("AUTO", "DAY", "NIGHT")
                     "vehicle_mode" -> value in setOf("eco", "comfort", "sport")
+                    "recuperation_mode" -> value in setOf("weak", "medium", "strong")
                     "pref_car_paint" -> value in setOf("beige", "green", "grey", "pink", "silver", "white")
                     "lock_car_audio_display_name", "unlock_car_audio_display_name" ->
                         value.length <= 255 && '/' !in value && '\\' !in value &&

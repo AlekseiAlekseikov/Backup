@@ -10,8 +10,9 @@ import com.example.voiceapp3.tools.Toggles45
 /** Durable owner selections for the two VHAL modes reset by parking/wake. */
 internal object VehicleModePreferences {
     const val DRIVE_KEY = "vehicle_mode"
-    const val RECUP_KEY = "vehicle_recup_mode_selected"
+    const val RECUP_KEY = "recuperation_mode"
     private const val LEGACY_DRIVE_KEY = "vehicle_drive_mode_selected"
+    private const val LEGACY_RECUP_KEY = "vehicle_recup_mode_selected"
 
     data class RestoreReport(
         val retryDrive: String? = null,
@@ -25,8 +26,7 @@ internal object VehicleModePreferences {
 
     fun savedDrive(context: Context): String? = readDriveMode(context, migrateLegacy = false)
 
-    fun savedRecup(context: Context): String? =
-        readMode(context, RECUP_KEY, VehicleModeModel::normalizeRecup)
+    fun savedRecup(context: Context): String? = readRecupMode(context, migrateLegacy = false)
 
     /** Save the owner's choice before touching VHAL; failed VHAL writes remain eligible for retry. */
     fun selectDrive(context: Context, helper: VehiclePropertyHelper, raw: String): Boolean {
@@ -63,7 +63,7 @@ internal object VehicleModePreferences {
         synchronized(applyLock) {
             val plan = VehicleModeModel.restorePlan(
                 readDriveMode(context, migrateLegacy = true),
-                savedRecup(context)
+                readRecupMode(context, migrateLegacy = true)
             )
             if (plan.isEmpty) {
                 AppLog.i(TAG, "restore action=none reason=no_confirmed_selection")
@@ -122,6 +122,21 @@ internal object VehicleModePreferences {
                 if (legacy != null && migrateLegacy) {
                     val persisted = saveMode(context, DRIVE_KEY, legacy, "drive_migration")
                     AppLog.i(TAG, "migrate drive from=$LEGACY_DRIVE_KEY to=$DRIVE_KEY value=$legacy " +
+                        "persisted=${if (persisted) "yes" else "no"}")
+                }
+                legacy
+            }
+        }
+
+    private fun readRecupMode(context: Context, migrateLegacy: Boolean): String? =
+        when (val current = readModeState(context, RECUP_KEY)) {
+            is Toggles45.Resolved.Value -> VehicleModeModel.normalizeRecup(current.v)
+            Toggles45.Resolved.Deleted, Toggles45.Resolved.Conflict -> null
+            Toggles45.Resolved.Unknown -> {
+                val legacy = readMode(context, LEGACY_RECUP_KEY, VehicleModeModel::normalizeRecup)
+                if (legacy != null && migrateLegacy) {
+                    val persisted = saveMode(context, RECUP_KEY, legacy, "recup_migration")
+                    AppLog.i(TAG, "migrate recup from=$LEGACY_RECUP_KEY to=$RECUP_KEY value=$legacy " +
                         "persisted=${if (persisted) "yes" else "no"}")
                 }
                 legacy

@@ -88,6 +88,10 @@ class Iter67RemainingFixTest {
             Prefs2.isCriticalBackupKey("vehicle_mode"))
         assertEquals("sport", Prefs2.decodeExternalBackupValue("vehicle_mode", "string", "sport"))
         assertNull(Prefs2.decodeExternalBackupValue("vehicle_mode", "string", "drift"))
+        assertTrue("the selected recuperation level is a backed-up user preference",
+            Prefs2.isCriticalBackupKey("recuperation_mode"))
+        assertEquals("medium", Prefs2.decodeExternalBackupValue("recuperation_mode", "string", "medium"))
+        assertNull(Prefs2.decodeExternalBackupValue("recuperation_mode", "string", "max"))
         assertFalse("arbitrary or secret-like keys are not backed up", Prefs2.isCriticalBackupKey("access_token"))
         assertFalse("JIT diagnostic state is not backed up", Prefs2.isCriticalBackupKey("jit_learning_next_round"))
         assertFalse("window ownership is vehicle runtime state", Prefs2.isCriticalBackupKey("vent_owners"))
