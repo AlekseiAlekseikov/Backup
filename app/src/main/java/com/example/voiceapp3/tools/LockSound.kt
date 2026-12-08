@@ -940,6 +940,7 @@ object LockSound {
             // передадим bind-скрипту точные старые stage-пути, чтобы новый слой мог безопасно
             // лечь поверх них, не снимая их и не заменяя их evidence/state.
             var lateShellStages = emptyList<String>()
+            var corruptRecoveryMarker: LockOp.CorruptJournalMarker? = null
             // iter52 §5.1(2): незавершённую операцию нельзя перетирать новой. Сверяем журнал
             // ДО записи собственного PLANNED; конфликт/unknown в общем случае остаётся блокировкой.
             // reconcileFirst=false — это вызов ИЗ сверки: иначе сверка → применение → сверка
@@ -968,14 +969,22 @@ object LockSound {
                         is LockOp.SoundRecovery.Conflict -> {
                             if (recovery.mayStartDistinctBind) {
                                 val lateIds = recovery.lateShellOps.distinct()
+                                val journalCorruptRecovery = recovery.reason.startsWith("journal_corrupt:")
+                                val marker = if (journalCorruptRecovery)
+                                    LockOp.readCorruptJournalMarker(opFile(appCtx)) else null
+                                val markerMatchesRecovery = !journalCorruptRecovery ||
+                                    (marker != null && marker.recoveryBindOpId.isEmpty() &&
+                                        marker.unresolvedIds.distinct().toSet() == lateIds.toSet())
                                 val journalRead = readOpJournal(appCtx)
                                 val journal = (journalRead as? LockOp.JournalRead.Readable)?.value
                                 val oldOps = lateIds.mapNotNull { journal?.ops?.get(it) }
                                 val unresolvedIds = journal?.unresolved()?.map { it.id }?.toSet()
-                                val journalConfirmsSeparateAttempt = journal != null && journal.broken == 0 &&
-                                    lateIds.isNotEmpty() && unresolvedIds == lateIds.toSet() &&
-                                    oldOps.size == lateIds.size && oldOps.all { old ->
-                                        old.state == LockOp.State.UNDEFINED &&
+                                val journalConfirmsSeparateAttempt = markerMatchesRecovery && journal != null &&
+                                    journal.broken == 0 && lateIds.isNotEmpty() &&
+                                    unresolvedIds == lateIds.toSet() && oldOps.size == lateIds.size &&
+                                    oldOps.all { old ->
+                                        (old.state == LockOp.State.UNDEFINED ||
+                                            (journalCorruptRecovery && old.state == LockOp.State.PLANNED)) &&
                                             old.evidence.isNotBlank() &&
                                             old.stage.startsWith(MountInfo.STAGE_PREFIX) &&
                                             old.stage.endsWith(".wav") &&
@@ -994,13 +1003,14 @@ object LockSound {
                                 // Сохраняем адреса/состояния старых операций как есть. Новый nonce,
                                 // stage и opId ниже создадут самостоятельную запись; mount-скрипт
                                 // может только накрыть известный старый слой, но не снять его.
+                                corruptRecoveryMarker = marker
                                 lateShellStages = oldOps.map { it.stage }
-                                markUnknown(appCtx, "late_shell_possible:" + lateIds.joinToString(",") +
-                                    ":separate_bind_pending")
+                                markUnknown(appCtx, (if (journalCorruptRecovery) "journal_corrupt:" else "late_shell_possible:") +
+                                    lateIds.joinToString(",") + ":separate_bind_pending")
                                 AppLog.w(appCtx, TAG, "LOCKSOUND_BIND RECOVERY ${recovery.wire()} " +
                                     "action=send_separate old_terminal=unknown old_evidence=preserved " +
                                     "old_ops=${lateIds.joinToString(",")} " +
-                                    "(отправляется новая bind-операция; старые записи остаются UNDEFINED до своего terminal-свидетельства)")
+                                    "(новая bind-операция получает отдельный ID; старые записи и evidence не перезаписываются)")
                                 lastReconcilePendingReason = recovery.reason
                             } else {
                                 AppLog.e(appCtx, TAG, "LOCKSOUND_BIND BLOCKED ${recovery.wire()} " +
@@ -1127,7 +1137,10 @@ object LockSound {
                 val op = LockOp.BindOp(
                     id = opId, gen = gen, desired = true, stage = stagePath,
                     targets = glideTargets, state = LockOp.State.PLANNED,
-                    evidence = prepared.evidencePath
+                    evidence = prepared.evidencePath,
+                    reason = corruptRecoveryMarker?.let {
+                        "journal_corrupt_recovery:${it.originalSha256}"
+                    }.orEmpty()
                 )
                 val journalOk = writeOpJournal(appCtx, op)
                 if (!journalOk) {
@@ -1135,6 +1148,19 @@ object LockSound {
                         "op=$opId action=none (учёт не записан — необратимый bind не отправляем)")
                     recordBindFailure("journal_not_confirmed", appCtx, deterministic = false)
                     return@post
+                }
+                corruptRecoveryMarker?.let { marker ->
+                    if (!LockOp.linkCorruptJournalRecovery(opFile(appCtx), marker, op.id)) {
+                        AppLog.e(ctx, TAG, "LOCKSOUND_BIND SKIP reason=corrupt_marker_link_unconfirmed " +
+                            "op=${op.id} archive=${marker.archiveName} action=no_send " +
+                            "(отдельная bind-операция записана, но marker не подтверждён; shell не отправлен)")
+                        recordBindFailure("corrupt_marker_link_unconfirmed", appCtx, deterministic = false)
+                        markUnknown(appCtx, "journal_corrupt_marker_link_unconfirmed")
+                        return@post
+                    }
+                    AppLog.i(ctx, TAG, "LOCKSOUND_JOURNAL_RECOVERY linked=1 " +
+                        "old_ops=${marker.unresolvedIds.joinToString(",")} new_op=${op.id} " +
+                        "(старая evidence не переписана; отдельный PLANNED сохранён до отправки)")
                 }
                 AppLog.i(ctx, TAG, "LOCKSOUND_OP planned ${op.wire()} evidence=${op.evidence} " +
                     "(запись журнала подтверждена чтением ДО mount; путь-свидетельство известен " +
@@ -1620,8 +1646,13 @@ object LockSound {
             AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANUP action=stop reason=${result.failure} " +
                 "archive=${result.marker?.archiveName ?: "none"} (неизвестное состояние; bind запрещён)")
         } else if (result.marker != null && !result.changed) {
-            AppLog.w(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANUP action=blocked reason=journal_corrupt " +
-                "removed=${result.marker.removedLines} unresolved=${result.marker.unresolvedIds.joinToString(",")}")
+            if (result.marker.recoveryBindOpId.isEmpty()) {
+                AppLog.w(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANUP action=blocked reason=journal_corrupt " +
+                    "removed=${result.marker.removedLines} unresolved=${result.marker.unresolvedIds.joinToString(",")}")
+            } else {
+                AppLog.i(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANUP action=recovery_linked " +
+                    "op=${result.marker.recoveryBindOpId} archive=${result.marker.archiveName}")
+            }
         }
         return result
     }
@@ -1888,12 +1919,17 @@ object LockSound {
                 return LockOp.SoundRecovery.Conflict("journal_cleanup_failed:${cleanup.failure}")
             }
             val marker = cleanup.marker
-            if (marker != null) {
+            if (marker != null && marker.recoveryBindOpId.isEmpty()) {
                 AppLog.w(ctx, TAG, "LOCKSOUND_RECONCILE source=$source action=stop " +
                     "reason=journal_corrupt broken=${marker.removedLines} " +
                     "unresolved=${marker.unresolvedIds.joinToString(",")} " +
-                    "archive=${marker.archiveName} (требуется отдельный recovery-шаг)")
-                return LockOp.SoundRecovery.Conflict("journal_corrupt:broken=${marker.removedLines}")
+                    "archive=${marker.archiveName} (отдельная bind-операция ещё не закреплена)")
+                return LockOp.recoveryGate(
+                    unresolved = marker.unresolvedIds,
+                    conflict = "journal_corrupt:broken=${marker.removedLines}",
+                    lateShell = emptyList(),
+                    readOnlyPass = !allowRestore
+                ) ?: LockOp.SoundRecovery.Conflict("journal_corrupt:broken=${marker.removedLines}")
             }
             return reconcileLocked(ctx, source, allowRestore)
         } finally {

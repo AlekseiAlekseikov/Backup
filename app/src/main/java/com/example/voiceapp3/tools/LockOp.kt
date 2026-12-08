@@ -312,13 +312,20 @@ internal object LockOp {
         val removedLines: Int,
         val unresolvedIds: List<String>,
         val originalSha256: String,
-        val cleanedSha256: String
+        val cleanedSha256: String,
+        /** A durable separate bind linked to this archive; empty means recovery is still gated. */
+        val recoveryBindOpId: String = ""
     ) {
         fun encode(): String = buildString {
             append("version=1\narchive=").append(archiveName)
             append("\nremoved=").append(removedLines)
             append("\noriginal_sha256=").append(originalSha256)
-            append("\ncleaned_sha256=").append(cleanedSha256).append('\n')
+            append("\ncleaned_sha256=").append(cleanedSha256)
+            if (recoveryBindOpId.isNotEmpty()) {
+                append("\nrecovery_bind_op=").append(java.util.Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(recoveryBindOpId.toByteArray(Charsets.UTF_8)))
+            }
+            append('\n')
             unresolvedIds.distinct().sorted().forEach { id ->
                 append("op=").append(java.util.Base64.getUrlEncoder().withoutPadding()
                     .encodeToString(id.toByteArray(Charsets.UTF_8))).append('\n')
@@ -334,12 +341,18 @@ internal object LockOp {
                 var removed: Int? = null
                 var original: String? = null
                 var cleaned: String? = null
+                var recoveryBindOpId: String? = null
                 val ids = ArrayList<String>()
                 for (line in lines.drop(1)) when {
                     line.startsWith("archive=") && archive == null -> archive = line.substringAfter('=')
                     line.startsWith("removed=") && removed == null -> removed = line.substringAfter('=').toIntOrNull()
                     line.startsWith("original_sha256=") && original == null -> original = line.substringAfter('=')
                     line.startsWith("cleaned_sha256=") && cleaned == null -> cleaned = line.substringAfter('=')
+                    line.startsWith("recovery_bind_op=") && recoveryBindOpId == null -> {
+                        recoveryBindOpId = runCatching {
+                            String(java.util.Base64.getUrlDecoder().decode(line.substringAfter('=')), Charsets.UTF_8)
+                        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+                    }
                     line.startsWith("op=") -> {
                         val id = runCatching {
                             String(java.util.Base64.getUrlDecoder().decode(line.substringAfter('=')), Charsets.UTF_8)
@@ -355,7 +368,7 @@ internal object LockOp {
                 val oldHash = original?.takeIf { hash.matches(it) } ?: return null
                 val newHash = cleaned?.takeIf { hash.matches(it) } ?: return null
                 if (ids.distinct().size != ids.size) return null
-                return CorruptJournalMarker(name, count, ids, oldHash, newHash)
+                return CorruptJournalMarker(name, count, ids, oldHash, newHash, recoveryBindOpId.orEmpty())
             }
         }
     }
@@ -372,6 +385,83 @@ internal object LockOp {
 
     fun corruptJournalMarkerFile(journalFile: java.io.File): java.io.File =
         java.io.File(journalFile.absoluteFile.parentFile, "${journalFile.name}.corrupt.marker")
+
+    private fun readCorruptArchive(journalFile: java.io.File, marker: CorruptJournalMarker): Journal? {
+        if (!marker.archiveName.startsWith(journalFile.name + ".corrupt.") ||
+            !marker.archiveName.endsWith(".bak")) return null
+        val archive = java.io.File(journalFile.absoluteFile.parentFile, marker.archiveName)
+        val bytes = runCatching { archive.takeIf { it.isFile }?.readBytes() }.getOrNull() ?: return null
+        if (sha256(bytes) != marker.originalSha256) return null
+        val journal = parseJournal(String(bytes, Charsets.UTF_8))
+        if (journal.broken != marker.removedLines ||
+            journal.unresolved().map { it.id }.distinct().sorted() != marker.unresolvedIds.distinct().sorted()) return null
+        return journal
+    }
+
+    /** Validate marker serialization and its byte-exact evidence archive. */
+    fun readCorruptJournalMarker(journalFile: java.io.File): CorruptJournalMarker? {
+        val markerFile = corruptJournalMarkerFile(journalFile)
+        if (!markerFile.isFile) return null
+        val marker = runCatching { CorruptJournalMarker.decode(markerFile.readText(Charsets.UTF_8)) }
+            .getOrNull() ?: return null
+        return marker.takeIf { readCorruptArchive(journalFile, it) != null }
+    }
+
+    private fun sameProtectedBindIdentity(original: BindOp, current: BindOp): Boolean =
+        original.id == current.id && original.gen == current.gen && original.desired == current.desired &&
+            original.stage == current.stage && original.targets == current.targets &&
+            original.evidence == current.evidence
+
+    private fun activeJournalPreservesArchive(
+        archive: Journal,
+        active: Journal,
+        marker: CorruptJournalMarker
+    ): Boolean = marker.unresolvedIds.all { id ->
+        val original = archive.ops[id] ?: return@all false
+        val current = active.ops[id] ?: return@all false
+        sameProtectedBindIdentity(original, current)
+    }
+
+    private fun isSafeSeparateRecoveryOp(
+        op: BindOp,
+        marker: CorruptJournalMarker,
+        requireMarkerReason: Boolean
+    ): Boolean {
+        val expectedReason = "journal_corrupt_recovery:${marker.originalSha256}"
+        val safeEvidence = Regex("^/data/local/tmp/voiceapp3_lock_bind_[0-9a-f]{8,32}\\.sh$")
+            .matches(op.evidence)
+        val safeTargets = op.targets.isNotEmpty() && op.targets.all { target ->
+            if (!target.startsWith("/vendor/etc/carlock/")) false else {
+                val name = target.removePrefix("/vendor/etc/carlock/")
+                name.isNotEmpty() && !name.contains('/') && name.endsWith(".wav")
+            }
+        }
+        return op.id.isNotBlank() && op.id !in marker.unresolvedIds && op.desired && safeEvidence &&
+            op.stage.startsWith(MountInfo.STAGE_PREFIX) && op.stage.endsWith(".wav") && safeTargets &&
+            (!requireMarkerReason || op.reason == expectedReason)
+    }
+
+    /** Link a durably journaled separate bind before any device-side effect is sent. */
+    fun linkCorruptJournalRecovery(
+        journalFile: java.io.File,
+        expectedMarker: CorruptJournalMarker,
+        recoveryOpId: String
+    ): Boolean {
+        val markerFile = corruptJournalMarkerFile(journalFile)
+        val marker = readCorruptJournalMarker(journalFile) ?: return false
+        if (marker != expectedMarker || marker.recoveryBindOpId.isNotEmpty()) return false
+        val archive = readCorruptArchive(journalFile, marker) ?: return false
+        val activeRead = readJournal(journalFile) as? JournalRead.Readable ?: return false
+        val active = activeRead.value
+        if (active.broken != 0 || !activeJournalPreservesArchive(archive, active, marker)) return false
+        val recovery = active.ops[recoveryOpId] ?: return false
+        if (!isSafeSeparateRecoveryOp(recovery, marker, requireMarkerReason = true)) return false
+        val expectedUnresolved = marker.unresolvedIds.toSet() + recoveryOpId
+        if (active.unresolved().map { it.id }.toSet() != expectedUnresolved) return false
+        val linked = marker.copy(recoveryBindOpId = recoveryOpId)
+        if (writeAtomically(markerFile, linked.encode().toByteArray(Charsets.UTF_8)) != null) return false
+        return readCorruptJournalMarker(journalFile) == linked
+    }
 
     /** Archive the exact original bytes, then atomically replace only malformed physical rows. */
     fun cleanupCorruptedJournal(journalFile: java.io.File): CorruptJournalCleanupResult {
@@ -428,14 +518,52 @@ internal object LockOp {
         val newHash = sha256(cleaned)
 
         if (prior != null) {
-            if (ids != prior.unresolvedIds.sorted() || newHash != prior.cleanedSha256) {
-                return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
-                    "pending_marker_journal_mismatch")
-            }
-            if (before.broken == 0) return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior)
-            if (before.broken != prior.removedLines || oldHash != prior.originalSha256) {
-                return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
-                    "pending_source_mismatch")
+            if (before.broken > 0) {
+                // Crash after marker persistence but before the active-file rename: finish the
+                // exact same transaction only if the active bytes still match the archived source.
+                if (prior.recoveryBindOpId.isNotEmpty() || ids != prior.unresolvedIds.sorted() ||
+                    before.broken != prior.removedLines || oldHash != prior.originalSha256 ||
+                    newHash != prior.cleanedSha256) {
+                    return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
+                        "pending_source_mismatch")
+                }
+            } else {
+                val archive = readCorruptArchive(journalFile, prior)
+                    ?: return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
+                        "marker_archive_invalid")
+                if (!activeJournalPreservesArchive(archive, after, prior)) {
+                    return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
+                        "pending_marker_identity_mismatch")
+                }
+                if (prior.recoveryBindOpId.isNotEmpty()) {
+                    val recovery = after.ops[prior.recoveryBindOpId]
+                        ?: return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
+                            "marker_recovery_op_missing")
+                    if (!isSafeSeparateRecoveryOp(recovery, prior, requireMarkerReason = false)) {
+                        return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
+                            "marker_recovery_op_invalid")
+                    }
+                    return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior)
+                }
+                if (ids == prior.unresolvedIds.sorted() && newHash == prior.cleanedSha256) {
+                    return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior)
+                }
+                val candidate = after.ops.values.filter { op ->
+                    isSafeSeparateRecoveryOp(op, prior, requireMarkerReason = true)
+                }
+                val expectedUnresolved = prior.unresolvedIds.toSet() + candidate.singleOrNull()?.id.orEmpty()
+                if (candidate.size != 1 || after.unresolved().map { it.id }.toSet() != expectedUnresolved) {
+                    return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
+                        "pending_marker_journal_mismatch")
+                }
+                val linked = prior.copy(recoveryBindOpId = candidate.single().id)
+                val writeFailure = writeAtomically(markerFile, linked.encode().toByteArray(Charsets.UTF_8))
+                if (writeFailure != null) return CorruptJournalCleanupResult(
+                    prior.removedLines, after.lines, prior, "marker_link_$writeFailure")
+                val readback = readCorruptJournalMarker(journalFile)
+                if (readback != linked) return CorruptJournalCleanupResult(
+                    prior.removedLines, after.lines, linked, "marker_link_readback_mismatch")
+                return CorruptJournalCleanupResult(prior.removedLines, after.lines, linked)
             }
         } else if (before.broken == 0) {
             return CorruptJournalCleanupResult(0, before.lines)
@@ -555,18 +683,26 @@ internal object LockOp {
     ): SoundRecovery? {
         val why = conflict ?: lateShell.firstOrNull()?.let { "late_shell_possible:" + it }
         if (why != null) {
-            // Разрешение действует ТОЛЬКО для отдельного bind, когда этот проход не read-only,
-            // список unresolved точно совпадает с lateShell и причина конфликта именует один из
-            // этих операций. Любая дополнительная/иная проблема сохраняет прежний fail-closed.
+            // Separate bind is allowed only on a writable pass with a fully identified unresolved
+            // set: either the established late-shell case, or rows preserved by a corruption archive.
+            // Unknown journal rows themselves are never treated as operation IDs.
             val unresolvedIds = unresolved.distinct()
             val lateShellIds = lateShell.distinct()
             val onlyLateShell = !readOnlyPass && unresolved.isNotEmpty() && lateShell.isNotEmpty() &&
                 unresolvedIds.size == unresolved.size && lateShellIds.size == lateShell.size &&
                 unresolvedIds.toSet() == lateShellIds.toSet()
+            val journalCorruptConflict = conflict?.startsWith("journal_corrupt:") == true
+            val onlyJournalCorrupt = !readOnlyPass && unresolved.isNotEmpty() &&
+                unresolvedIds.size == unresolved.size && unresolvedIds.all { it.isNotBlank() } &&
+                journalCorruptConflict
             val conflictMatchesLateShell = conflict == null ||
                 (conflict.startsWith("late_shell_possible:") &&
                     conflict.substringAfter("late_shell_possible:").let { it.isNotBlank() && it in lateShellIds })
-            val separateBindOps = if (onlyLateShell && conflictMatchesLateShell) lateShellIds else emptyList()
+            val separateBindOps = when {
+                onlyJournalCorrupt -> unresolvedIds
+                onlyLateShell && conflictMatchesLateShell -> lateShellIds
+                else -> emptyList()
+            }
             return SoundRecovery.Conflict(why, lateShellOps = separateBindOps)
         }
         if (unresolved.isNotEmpty()) {
