@@ -872,21 +872,9 @@ class UiBridge(
     }
 
     private fun pushToolsState() {
-        // Номер — ДО чтения состояния (§4.1 iter46).
-        val seq = toolsStateSeq.incrementAndGet()
-        val snap = readToolsStateWithRev()
-        val state = snap.json
-        if (!markToolsStateDelivered(seq, "push")) return
-        attachCausality(state, snap.rev)
-        state.addProperty("seq", seq)
-        state.addProperty("stateLoaded", true)
-        lastToolsResult?.let { state.add("last", it.toJson()) }
-        // W3: действующая палитра считается нативно (раньше — JS applyTheme).
-        refreshShellTheme()
-        pushToUi("tools.state", state.toString())
-        // Нативная панель «Инструменты» (5a) получает тот же снимок в UI-потоке.
-        val snapshot = state.toString()
-        activity.runOnUiThread { toolsPanel?.onToolsState(snapshot) }
+        // `ToolsBackend.state()` performs a read-only getprop probe for JIT. Build and deliver the
+        // snapshot on BgWorker, then keep the existing theme refresh and sequence guard.
+        requestToolsState("push", refreshTheme = true)
     }
 
     /**
@@ -896,10 +884,15 @@ class UiBridge(
      * «Инструментов» не имело ни одного снимка и рисовало значения по умолчанию — почти все
      * тумблеры выглядели выключенными, а первый клик «включал» сразу несколько.
      *
-     * Считается в фоновом потоке (чтение prefs/яркости/списка звуков — не работа для UI-потока),
-     * на UI-поток уходит только готовый результат. Сеть, shell и монтирования не трогаются.
+     * Считается в фоновом потоке (чтение prefs/яркости/списка звуков и read-only
+     * `getprop dalvik.vm.usejit`), на UI-поток уходит только готовый результат.
+     * Сеть и монтирования не трогаются.
      */
     fun requestToolsState(reason: String) {
+        requestToolsState(reason, refreshTheme = false)
+    }
+
+    private fun requestToolsState(reason: String, refreshTheme: Boolean) {
         // §4.1 iter46: номер выдаётся В МОМЕНТ ЗАПРОСА, до чтения состояния.
         val seq = toolsStateSeq.incrementAndGet()
         com.example.voiceapp3.tools.BgWorker.run("UiBridge.toolsState/$reason", {
@@ -912,9 +905,16 @@ class UiBridge(
             json.addProperty("seq", seq)
             json.addProperty("stateLoaded", true)
             lastToolsResult?.let { json.add("last", it.toJson()) }
+            if (refreshTheme) refreshShellTheme()
             val snapshot = json.toString()
-            activity.runOnUiThread { toolsPanel?.onToolsState(snapshot) }
-            pushToUi("tools.state", snapshot)
+            if (refreshTheme) {
+                // Preserve pushToolsState's historical delivery order for write/action results.
+                pushToUi("tools.state", snapshot)
+                activity.runOnUiThread { toolsPanel?.onToolsState(snapshot) }
+            } else {
+                activity.runOnUiThread { toolsPanel?.onToolsState(snapshot) }
+                pushToUi("tools.state", snapshot)
+            }
         }
     }
 

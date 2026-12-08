@@ -110,4 +110,23 @@ class JitUiStateTest {
         assertTrue("watchdog зовёт сверку только внутри ветки тяжёлых тиков",
             svc.contains("AppPerformance.verifyJitOnly(app)"))
     }
+
+    @Test
+    fun backendRefreshesRuntimeFactBeforeExposingItToUi() {
+        val backend = code("src/main/java/com/example/voiceapp3/tools/ToolsBackend.kt")
+        val runtimeRead = backend.indexOf("AppPerformance.jitRuntimeFact(appContext)")
+        val runtimeState = backend.indexOf("addProperty(\"perfJitState\"")
+        assertTrue("state() reads getprop before serializing the runtime UI state",
+            runtimeRead >= 0 && runtimeState > runtimeRead)
+        assertTrue("saved intent remains a separate compatibility property",
+            backend.contains("addProperty(\"perfJit\", AppPerformance.isAutoOptimizeEnabled(appContext))"))
+        assertTrue("runtime details use the freshly updated fact cache",
+            backend.contains("val jitFact = AppPerformance.jitRuntimeFactCached()"))
+
+        val bridge = code("src/main/java/com/example/voiceapp3/ui/UiBridge.kt")
+        assertTrue("snapshot pushes request background state construction",
+            bridge.contains("requestToolsState(\"push\", refreshTheme = true)"))
+        assertTrue("state snapshots are constructed by BgWorker",
+            bridge.contains("BgWorker.run(\"UiBridge.toolsState/"))
+    }
 }

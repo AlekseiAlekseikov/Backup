@@ -156,6 +156,10 @@ enum class Choice(
      * источника истины.
      */
     fun state(): JsonObject {
+        // `getprop dalvik.vm.usejit` is the runtime source of truth for the UI toggle.
+        // This snapshot is built by UiBridge on a background worker, so the read-only shell probe
+        // completes before `perfJitState` is serialized without blocking the main thread.
+        AppPerformance.jitRuntimeFact(appContext)
         val o = JsonObject().apply {
         // §Г iter48: неизвестность доходит до UI. Раньше конфликт/нечитаемое значение молча
         // превращались в `default`, и тумблер показывал выдуманное состояние владельца.
