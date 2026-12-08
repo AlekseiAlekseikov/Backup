@@ -84,6 +84,10 @@ class Iter67RemainingFixTest {
         assertTrue(Prefs2.isCriticalBackupKey("wake_word_enabled"))
         assertTrue(Prefs2.isCriticalBackupKey("theme_mode"))
         assertTrue(Prefs2.isCriticalBackupKey("nav_style_mode"))
+        assertTrue("the selected driving mode is a backed-up user preference",
+            Prefs2.isCriticalBackupKey("vehicle_mode"))
+        assertEquals("sport", Prefs2.decodeExternalBackupValue("vehicle_mode", "string", "sport"))
+        assertNull(Prefs2.decodeExternalBackupValue("vehicle_mode", "string", "drift"))
         assertFalse("arbitrary or secret-like keys are not backed up", Prefs2.isCriticalBackupKey("access_token"))
         assertFalse("JIT diagnostic state is not backed up", Prefs2.isCriticalBackupKey("jit_learning_next_round"))
         assertFalse("window ownership is vehicle runtime state", Prefs2.isCriticalBackupKey("vent_owners"))

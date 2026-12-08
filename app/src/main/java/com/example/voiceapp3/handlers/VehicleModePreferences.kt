@@ -9,8 +9,9 @@ import com.example.voiceapp3.tools.Toggles45
 
 /** Durable owner selections for the two VHAL modes reset by parking/wake. */
 internal object VehicleModePreferences {
-    const val DRIVE_KEY = "vehicle_drive_mode_selected"
+    const val DRIVE_KEY = "vehicle_mode"
     const val RECUP_KEY = "vehicle_recup_mode_selected"
+    private const val LEGACY_DRIVE_KEY = "vehicle_drive_mode_selected"
 
     data class RestoreReport(
         val retryDrive: String? = null,
@@ -22,8 +23,7 @@ internal object VehicleModePreferences {
     /** Serializes lifecycle restoration with a new selection so an old restore cannot win. */
     private val applyLock = Any()
 
-    fun savedDrive(context: Context): String? =
-        readMode(context, DRIVE_KEY, VehicleModeModel::normalizeDrive)
+    fun savedDrive(context: Context): String? = readDriveMode(context, migrateLegacy = false)
 
     fun savedRecup(context: Context): String? =
         readMode(context, RECUP_KEY, VehicleModeModel::normalizeRecup)
@@ -61,7 +61,10 @@ internal object VehicleModePreferences {
     /** Restore only selections that were actually saved; absence/conflict never becomes a default. */
     fun restoreSaved(context: Context, helper: VehiclePropertyHelper): RestoreReport =
         synchronized(applyLock) {
-            val plan = VehicleModeModel.restorePlan(savedDrive(context), savedRecup(context))
+            val plan = VehicleModeModel.restorePlan(
+                readDriveMode(context, migrateLegacy = true),
+                savedRecup(context)
+            )
             if (plan.isEmpty) {
                 AppLog.i(TAG, "restore action=none reason=no_confirmed_selection")
                 RestoreReport()
@@ -110,17 +113,34 @@ internal object VehicleModePreferences {
         )
     }
 
+    private fun readDriveMode(context: Context, migrateLegacy: Boolean): String? =
+        when (val current = readModeState(context, DRIVE_KEY)) {
+            is Toggles45.Resolved.Value -> VehicleModeModel.normalizeDrive(current.v)
+            Toggles45.Resolved.Deleted, Toggles45.Resolved.Conflict -> null
+            Toggles45.Resolved.Unknown -> {
+                val legacy = readMode(context, LEGACY_DRIVE_KEY, VehicleModeModel::normalizeDrive)
+                if (legacy != null && migrateLegacy) {
+                    val persisted = saveMode(context, DRIVE_KEY, legacy, "drive_migration")
+                    AppLog.i(TAG, "migrate drive from=$LEGACY_DRIVE_KEY to=$DRIVE_KEY value=$legacy " +
+                        "persisted=${if (persisted) "yes" else "no"}")
+                }
+                legacy
+            }
+        }
+
     private fun readMode(
         context: Context,
         key: String,
         normalize: (String?) -> String?,
-    ): String? = runCatching {
-        when (val read = Prefs2.readString(context, key)) {
-            is Toggles45.Resolved.Value -> normalize(read.v)
-            else -> null
-        }
-    }.onFailure { AppLog.w(TAG, "read key=$key failed: ${it.javaClass.simpleName}") }
-        .getOrNull()
+    ): String? = when (val read = readModeState(context, key)) {
+        is Toggles45.Resolved.Value -> normalize(read.v)
+        Toggles45.Resolved.Deleted, Toggles45.Resolved.Conflict, Toggles45.Resolved.Unknown -> null
+    }
+
+    private fun readModeState(context: Context, key: String): Toggles45.Resolved<String> =
+        runCatching { Prefs2.readString(context, key) }
+            .onFailure { AppLog.w(TAG, "read key=$key failed: ${it.javaClass.simpleName}") }
+            .getOrDefault(Toggles45.Resolved.Unknown)
 
     private fun saveMode(context: Context, key: String, value: String, label: String): Boolean {
         val saved = runCatching { Prefs2.putString(context, key, value) }.getOrDefault(false)
