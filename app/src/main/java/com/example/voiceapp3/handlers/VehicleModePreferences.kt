@@ -73,6 +73,82 @@ internal object VehicleModePreferences {
             }
         }
 
+    /**
+     * Re-check both saved modes after the car's wake/ignition initialization settles.
+     *
+     * The first VHAL write can be accepted at SCREEN_ON and then be overwritten by a vehicle
+     * controller later in its wake sequence. Each delayed checkpoint reads the latest saved owner
+     * choices, compares both live VHAL values, and reapplies only mismatches. A mode is confirmed
+     * only by a matching VHAL readback, never by the write call alone.
+     */
+    fun restoreModesAfterWake(
+        context: Context,
+        helper: VehiclePropertyHelper,
+        trigger: String,
+    ): RestoreReport = synchronized(applyLock) {
+        val plan = VehicleModeModel.restorePlan(
+            readDriveMode(context, migrateLegacy = true),
+            readRecupMode(context, migrateLegacy = true),
+        )
+        if (plan.isEmpty) {
+            AppLog.i(TAG, "wake_restore trigger=$trigger action=skip reason=no_confirmed_selection")
+            return@synchronized RestoreReport()
+        }
+
+        val retryDrive = plan.drive?.let { mode ->
+            VehicleModeModel.driveValue(mode)?.let { expected ->
+                restoreModeAfterWake(
+                    helper = helper,
+                    trigger = trigger,
+                    label = "drive",
+                    mode = mode,
+                    propertyId = Ex2Vehicle.DRIVE_MODE,
+                    expected = expected,
+                )
+            }
+        }
+        val retryRecup = plan.recup?.let { mode ->
+            VehicleModeModel.recupValue(mode)?.let { expected ->
+                restoreModeAfterWake(
+                    helper = helper,
+                    trigger = trigger,
+                    label = "recup",
+                    mode = mode,
+                    propertyId = Ex2Vehicle.RECUP_MODE,
+                    expected = expected,
+                )
+            }
+        }
+        RestoreReport(retryDrive = retryDrive, retryRecup = retryRecup)
+    }
+
+    /** Return the saved mode for another checkpoint unless a live read confirms the exact value. */
+    private fun restoreModeAfterWake(
+        helper: VehiclePropertyHelper,
+        trigger: String,
+        label: String,
+        mode: String,
+        propertyId: Int,
+        expected: Int,
+    ): String? {
+        val before = Ex2Vehicle.getInt(helper, propertyId, 0)
+        if (before == expected) {
+            AppLog.i(TAG, "wake_restore trigger=$trigger mode=$label:$mode actual=$before " +
+                "expected=$expected action=already_confirmed")
+            return null
+        }
+
+        val written = Ex2Vehicle.setInt(helper, propertyId, 0, expected)
+        val after = Ex2Vehicle.getInt(helper, propertyId, 0)
+        // A false set result can race a controller that applied the value independently; the live
+        // property is authoritative. Conversely, a successful set with stale readback is not done.
+        val confirmed = after == expected
+        AppLog.i(TAG, "wake_restore trigger=$trigger mode=$label:$mode before=$before expected=$expected " +
+            "write=${if (written) "ok" else "failed"} readback=$after " +
+            "result=${if (confirmed) "confirmed" else "retry"}")
+        return mode.takeIf { !confirmed }
+    }
+
     /** Retry failed writes only while the owner's stored selection still matches the failed value. */
     fun retryFailed(
         context: Context,
@@ -104,9 +180,18 @@ internal object VehicleModePreferences {
                 Ex2Vehicle.setInt(helper, Ex2Vehicle.RECUP_MODE, 0, value)
             }
         }
-        AppLog.i(TAG, "restore drive=${plan.drive ?: "none"}:${driveWritten ?: "skip"} " +
-            "recup=${plan.recup ?: "none"}:${recupWritten ?: "skip"} " +
-            "(owner preference only; retries only on VHAL write failure)")
+        val driveStatus = when (driveWritten) {
+            true -> "accepted"
+            false -> "failed"
+            null -> "skip"
+        }
+        val recupStatus = when (recupWritten) {
+            true -> "accepted"
+            false -> "failed"
+            null -> "skip"
+        }
+        AppLog.i(TAG, "restore_request drive=${plan.drive ?: "none"}:$driveStatus " +
+            "recup=${plan.recup ?: "none"}:$recupStatus live_state=unverified")
         return RestoreReport(
             retryDrive = plan.drive?.takeIf { driveWritten != true },
             retryRecup = plan.recup?.takeIf { recupWritten != true },
