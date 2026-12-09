@@ -2,13 +2,16 @@ package com.example.voiceapp3.car
 
 /**
  * Фактический снимок климата для QuickPanel. null означает, что VHAL не дал
- * достоверного readback; null намеренно не подменяется значением из prefs,
- * последней командой или значением «выключено».
+ * достоверного readback; null намеренно не подменяется prefs, последней командой
+ * или значением «выключено». Для лобового stale=true явно помечает последнее
+ * подтверждённое VHAL-значение, сохранённое при временной недоступности чтения.
  */
 data class HvacPanelState(
     val airflowDirection: Int? = null,
     val recirculationOn: Boolean? = null,
     val windshieldHeatOn: Boolean? = null,
+    /** true, если сохранён последний подтверждённый факт VHAL из-за недоступности текущего readback. */
+    val windshieldHeatIsStale: Boolean = false,
     val rearGlassHeatOn: Boolean? = null,
     val maxDefrostOn: Boolean? = null,
     val steeringWheelHeatLevel: Int? = null,
@@ -89,12 +92,13 @@ data class HvacPanelPropertyIds(
 }
 
 /**
- * Собирает фактический снимок из readback-свойств; неизвестное значение не заменяется
- * намерением команды или default. Для обогрева не используется 557884758 (его значение 2 не означает «вкл.»),
+ * Собирает фактический снимок из readback-свойств; неизвестное состояние не заменяется
+ * prefs, намерением команды или default. Для обогрева не используется 557884758 (его значение 2 не означает «вкл.»),
  * HVAC_DEFROSTER (он также меняется режимом максимального обдува) или
  * WINDSHIELD_HEAT (270535680) в EX2: Sapo SET-id отсутствует в захваченном
- * VHAL-дампе, а его GET-контракт не подтверждён; поэтому он намеренно исключён
- * из readback. При конфликте стекольных readback-флагов состояние остаётся неизвестным.
+ * VHAL-дампе, а его GET-контракт не подтверждён. Если фактический readback лобового
+ * временно недоступен/противоречив, сохраняется только последнее подтверждённое VHAL-значение
+ * и явно помечается stale; новое подтверждённое значение (включая false) сразу заменяет его.
  */
 class HvacPanelStateReader(
     private val properties: HvacPanelPropertySource,
@@ -111,6 +115,9 @@ class HvacPanelStateReader(
         ids = HvacPanelPropertyIds.forEx2(),
     )
 
+    private var lastConfirmedWindshieldHeat: Boolean? = null
+
+    @Synchronized
     fun read(): HvacPanelState {
         val glassFlag = readGlobalGlassHeatFlag()
         val windshieldDirect = ids.windshieldHeat?.let { propertyId ->
@@ -119,11 +126,14 @@ class HvacPanelStateReader(
                 propertyId to AREA_GLOBAL,
             )
         }
-        val windshieldHeat = when {
+        val freshWindshieldHeat = when {
             windshieldDirect != null && glassFlag != null && windshieldDirect != glassFlag -> null
             windshieldDirect != null -> windshieldDirect
             else -> glassFlag
         }
+        if (freshWindshieldHeat != null) lastConfirmedWindshieldHeat = freshWindshieldHeat
+        val windshieldHeatIsStale = freshWindshieldHeat == null && lastConfirmedWindshieldHeat != null
+        val windshieldHeat = freshWindshieldHeat ?: lastConfirmedWindshieldHeat
 
         return HvacPanelState(
             airflowDirection = firstInt(
@@ -139,6 +149,7 @@ class HvacPanelStateReader(
                 ids.vendorRecirculation to AREA_GLOBAL,
             ),
             windshieldHeatOn = windshieldHeat,
+            windshieldHeatIsStale = windshieldHeatIsStale,
             // REAR_DEFROST — отдельное окно/зона 2. AOSP ELECTRIC_DEFROSTER
             // на этом ГУ читался постоянно false, поэтому не используем его как fallback.
             rearGlassHeatOn = firstBoolean(ids.rearGlassHeat to Ex2Vehicle.WINDSHIELD_REAR),

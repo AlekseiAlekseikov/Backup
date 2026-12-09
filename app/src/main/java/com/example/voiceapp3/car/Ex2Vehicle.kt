@@ -77,7 +77,8 @@ object Ex2Vehicle {
     /**
      * EX Sapo Central (виджеты EX2): команда лобовой спирали.
      * setBooleanProperty(270535680, 117, on). ID отсутствует в VHAL-дампе; даже если HAL
-     * принимает SET, GET не подтверждён как факт. Для UI читать GLASS_HEAT_ENABLE / GLASS_HEAT_SCENE.
+     * принимает SET, GET не подтверждён как факт. Для UI использовать проверенный readback,
+     * а не этот неподтверждённый alias, prefs или последнее намерение.
      */
     const val WINDSHIELD_HEAT = 270535680          // 0x10200C00
     /**
