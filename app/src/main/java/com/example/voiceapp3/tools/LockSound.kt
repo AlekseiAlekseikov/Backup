@@ -1649,14 +1649,15 @@ object LockSound {
     private fun cleanupCorruptedJournal(ctx: Context): LockOp.CorruptJournalCleanupResult {
         val result = LockOp.cleanupCorruptedJournal(opFile(ctx))
         if (result.changed) {
-            AppLog.w(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANED removed=${result.removedLines} " +
+            val repair = result.repairKind?.let { "repair=$it " }.orEmpty()
+            AppLog.w(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANED removed=${result.removedLines} $repair" +
                 "corrupted lines archived=${result.marker?.archiveName ?: "none"} " +
                 "remaining=${result.remainingLines} (валидные операции и evidence сохранены)")
         }
         if (!result.success) {
             AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANUP action=stop reason=${result.failure} " +
                 "archive=${result.marker?.archiveName ?: "none"} (неизвестное состояние; bind запрещён)")
-        } else if (result.marker != null && !result.changed) {
+        } else if (result.marker != null) {
             if (result.marker.recoveryBindOpId.isEmpty()) {
                 AppLog.w(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANUP action=blocked reason=journal_corrupt " +
                     "removed=${result.marker.removedLines} unresolved=${result.marker.unresolvedIds.joinToString(",")}")

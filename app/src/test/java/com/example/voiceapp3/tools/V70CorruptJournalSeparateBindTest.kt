@@ -120,7 +120,7 @@ class V70CorruptJournalSeparateBindTest {
             assertTrue(LockOp.appendJournalLine(journalFile, LockOp.journalLine(changed, 3)))
             val rejected = LockOp.cleanupCorruptedJournal(journalFile)
             assertFalse(rejected.success)
-            assertEquals("pending_marker_identity_mismatch", rejected.failure)
+            assertEquals("pending_archive_identity_unproven", rejected.failure)
             assertEquals(changed, LockOp.parseJournal(journalFile.readText()).ops[old.id])
         } finally {
             dir.deleteRecursively()
@@ -165,7 +165,7 @@ class V70CorruptJournalSeparateBindTest {
         assertTrue(enableBody.contains("Settings.System.putString(ctx.contentResolver, SETTINGS_LOCK_CAR_AUDIO_PATH, customPath)"))
         assertTrue(enableBody.contains("Settings.System.putString(ctx.contentResolver, SETTINGS_LOCK_CAR_AUDIO_ENABLE, oemSysVal)"))
         assertTrue(enableBody.contains("applySystemLockSoundBind(ctx, File(sp))"))
-        assertTrue(source.contains("Звук закрытия играется самим фреймворком Geely"))
+        assertTrue(source.contains("Звук ЗАКРЫТИЯ играется самим фреймворком Geely"))
     }
 
     private fun tempDir(): File = File.createTempFile("v70-separate-bind", "").let { file ->

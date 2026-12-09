@@ -378,7 +378,9 @@ internal object LockOp {
         val remainingLines: Int,
         val marker: CorruptJournalMarker? = null,
         val failure: String? = null,
-        val changed: Boolean = false
+        val changed: Boolean = false,
+        /** Recovery-only migration applied to an already cleaned journal. */
+        val repairKind: String? = null
     ) {
         val success: Boolean get() = failure == null
     }
@@ -386,7 +388,10 @@ internal object LockOp {
     fun corruptJournalMarkerFile(journalFile: java.io.File): java.io.File =
         java.io.File(journalFile.absoluteFile.parentFile, "${journalFile.name}.corrupt.marker")
 
-    private fun readCorruptArchive(journalFile: java.io.File, marker: CorruptJournalMarker): Journal? {
+    private fun readCorruptArchiveBytes(
+        journalFile: java.io.File,
+        marker: CorruptJournalMarker
+    ): ByteArray? {
         if (!marker.archiveName.startsWith(journalFile.name + ".corrupt.") ||
             !marker.archiveName.endsWith(".bak")) return null
         val archive = java.io.File(journalFile.absoluteFile.parentFile, marker.archiveName)
@@ -395,8 +400,11 @@ internal object LockOp {
         val journal = parseJournal(String(bytes, Charsets.UTF_8))
         if (journal.broken != marker.removedLines ||
             journal.unresolved().map { it.id }.distinct().sorted() != marker.unresolvedIds.distinct().sorted()) return null
-        return journal
+        return bytes
     }
+
+    private fun readCorruptArchive(journalFile: java.io.File, marker: CorruptJournalMarker): Journal? =
+        readCorruptArchiveBytes(journalFile, marker)?.let { parseJournal(String(it, Charsets.UTF_8)) }
 
     /** Validate marker serialization and its byte-exact evidence archive. */
     fun readCorruptJournalMarker(journalFile: java.io.File): CorruptJournalMarker? {
@@ -420,6 +428,81 @@ internal object LockOp {
         val original = archive.ops[id] ?: return@all false
         val current = active.ops[id] ?: return@all false
         sameProtectedBindIdentity(original, current)
+    }
+
+    /**
+     * Rebuild the exact post-cleanup bytes recorded by the marker. This is intentionally the
+     * historical cleanup format (including its original final-newline choice), so it can recover
+     * journals produced before appendJournalLine started inserting a missing row separator.
+     */
+    private fun cleanedCorruptArchiveBytes(
+        archiveBytes: ByteArray,
+        marker: CorruptJournalMarker
+    ): ByteArray? {
+        val text = String(archiveBytes, Charsets.UTF_8)
+        val before = parseJournal(text)
+        if (before.broken != marker.removedLines ||
+            before.unresolved().map { it.id }.distinct().sorted() != marker.unresolvedIds.distinct().sorted()) {
+            return null
+        }
+        val trailingNewline = text.endsWith('\n')
+        val physical = text.split('\n').let { if (trailingNewline) it.dropLast(1) else it }
+        val kept = ArrayList<String>()
+        var removed = 0
+        for (line in physical) {
+            if (line.trim().isEmpty()) {
+                kept.add(line)
+            } else if (decode(line.trim().substringAfter('|', "")) == null) {
+                removed++
+            } else {
+                kept.add(line)
+            }
+        }
+        if (removed != marker.removedLines) return null
+        val cleanedText = if (kept.isEmpty()) "" else
+            kept.joinToString("\n") + if (trailingNewline) "\n" else ""
+        val cleaned = cleanedText.toByteArray(Charsets.UTF_8)
+        val after = parseJournal(cleanedText)
+        return cleaned.takeIf {
+            sha256(it) == marker.cleanedSha256 && after.broken == 0 && before.ops == after.ops
+        }
+    }
+
+    /**
+     * Detect the legacy append-without-separator failure only when the archive proves the exact
+     * cleaned prefix and every appended row is independently valid. Inserting this single LF is
+     * lossless: the archived operation identity/evidence is restored and the appended operation
+     * remains in the active journal as its own row.
+     */
+    private fun repairLegacyAppendBoundary(
+        archiveBytes: ByteArray,
+        archive: Journal,
+        marker: CorruptJournalMarker,
+        activeBytes: ByteArray
+    ): ByteArray? {
+        val cleanedPrefix = cleanedCorruptArchiveBytes(archiveBytes, marker) ?: return null
+        if (cleanedPrefix.isEmpty() || cleanedPrefix.last() == '\n'.code.toByte() ||
+            activeBytes.size <= cleanedPrefix.size ||
+            !activeBytes.copyOfRange(0, cleanedPrefix.size).contentEquals(cleanedPrefix)) return null
+
+        val suffix = activeBytes.copyOfRange(cleanedPrefix.size, activeBytes.size)
+        val suffixText = String(suffix, Charsets.UTF_8)
+        if (suffixText.isEmpty() || suffixText.contains('\r') ||
+            !suffixText.toByteArray(Charsets.UTF_8).contentEquals(suffix)) return null
+        val rows = suffixText.removeSuffix("\n").split('\n')
+        if (rows.isEmpty() || rows.any { it.isEmpty() || it != it.trim() }) return null
+        for (row in rows) {
+            val separator = row.indexOf('|')
+            if (separator <= 0 || row.substring(0, separator).toLongOrNull() == null ||
+                decode(row.substring(separator + 1)) == null) return null
+        }
+
+        val repaired = cleanedPrefix + byteArrayOf('\n'.code.toByte()) + suffix
+        val repairedJournal = parseJournal(String(repaired, Charsets.UTF_8))
+        if (repairedJournal.broken != 0 || !activeJournalPreservesArchive(archive, repairedJournal, marker)) {
+            return null
+        }
+        return repaired
     }
 
     private fun isSafeSeparateRecoveryOp(
@@ -510,10 +593,10 @@ internal object LockOp {
             removed, before.lines, prior, "partition_count_mismatch")
         val cleanedText = if (kept.isEmpty()) "" else kept.joinToString("\n") + if (trailingNewline) "\n" else ""
         val cleaned = cleanedText.toByteArray(Charsets.UTF_8)
-        val after = parseJournal(cleanedText)
+        var after = parseJournal(cleanedText)
         if (after.broken != 0 || before.ops != after.ops) return CorruptJournalCleanupResult(
             removed, after.lines, prior, "partition_mismatch")
-        val ids = before.unresolved().map { it.id }.distinct().sorted()
+        var ids = before.unresolved().map { it.id }.distinct().sorted()
         val oldHash = sha256(original)
         val newHash = sha256(cleaned)
 
@@ -528,42 +611,71 @@ internal object LockOp {
                         "pending_source_mismatch")
                 }
             } else {
-                val archive = readCorruptArchive(journalFile, prior)
+                val archiveBytes = readCorruptArchiveBytes(journalFile, prior)
                     ?: return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
                         "marker_archive_invalid")
+                val archive = parseJournal(String(archiveBytes, Charsets.UTF_8))
+                var repairKind: String? = null
+                fun priorResult(
+                    resultMarker: CorruptJournalMarker,
+                    failure: String? = null
+                ): CorruptJournalCleanupResult = CorruptJournalCleanupResult(
+                    removedLines = if (repairKind == null) prior.removedLines else 0,
+                    remainingLines = after.lines,
+                    marker = resultMarker,
+                    failure = failure,
+                    changed = repairKind != null,
+                    repairKind = repairKind
+                )
+
                 if (!activeJournalPreservesArchive(archive, after, prior)) {
-                    return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
-                        "pending_marker_identity_mismatch")
+                    val repaired = repairLegacyAppendBoundary(archiveBytes, archive, prior, original)
+                        ?: return priorResult(prior, "pending_archive_identity_unproven")
+                    val replaceFailure = writeAtomically(journalFile, repaired)
+                    if (replaceFailure != null) {
+                        val rollback = writeAtomically(journalFile, original)
+                        if (rollback != null) repairKind = "legacy_append_boundary_unverified"
+                        return priorResult(prior, "boundary_repair_$replaceFailure" +
+                            if (rollback == null) "_restored" else "_restore_$rollback")
+                    }
+                    repairKind = "legacy_append_boundary"
+                    val active = runCatching { journalFile.readBytes() }.getOrNull()
+                    val repairedJournal = active?.let { parseJournal(String(it, Charsets.UTF_8)) }
+                    if (active == null || !active.contentEquals(repaired) || repairedJournal == null ||
+                        repairedJournal.broken != 0 || !activeJournalPreservesArchive(archive, repairedJournal, prior)) {
+                        val rollback = writeAtomically(journalFile, original)
+                        repairKind = if (rollback == null) null else "legacy_append_boundary_unverified"
+                        return priorResult(prior, "boundary_repair_readback_mismatch" +
+                            if (rollback == null) "_restored" else "_restore_$rollback")
+                    }
+                    after = repairedJournal
+                    ids = after.unresolved().map { it.id }.distinct().sorted()
                 }
                 if (prior.recoveryBindOpId.isNotEmpty()) {
                     val recovery = after.ops[prior.recoveryBindOpId]
-                        ?: return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
-                            "marker_recovery_op_missing")
+                        ?: return priorResult(prior, "marker_recovery_op_missing")
                     if (!isSafeSeparateRecoveryOp(recovery, prior, requireMarkerReason = false)) {
-                        return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
-                            "marker_recovery_op_invalid")
+                        return priorResult(prior, "marker_recovery_op_invalid")
                     }
-                    return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior)
+                    return priorResult(prior)
                 }
-                if (ids == prior.unresolvedIds.sorted() && newHash == prior.cleanedSha256) {
-                    return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior)
+                if (repairKind == null && ids == prior.unresolvedIds.sorted() &&
+                    newHash == prior.cleanedSha256) {
+                    return priorResult(prior)
                 }
                 val candidate = after.ops.values.filter { op ->
                     isSafeSeparateRecoveryOp(op, prior, requireMarkerReason = true)
                 }
                 val expectedUnresolved = prior.unresolvedIds.toSet() + candidate.singleOrNull()?.id.orEmpty()
                 if (candidate.size != 1 || after.unresolved().map { it.id }.toSet() != expectedUnresolved) {
-                    return CorruptJournalCleanupResult(prior.removedLines, after.lines, prior,
-                        "pending_marker_journal_mismatch")
+                    return priorResult(prior, "pending_marker_journal_mismatch")
                 }
                 val linked = prior.copy(recoveryBindOpId = candidate.single().id)
                 val writeFailure = writeAtomically(markerFile, linked.encode().toByteArray(Charsets.UTF_8))
-                if (writeFailure != null) return CorruptJournalCleanupResult(
-                    prior.removedLines, after.lines, prior, "marker_link_$writeFailure")
+                if (writeFailure != null) return priorResult(prior, "marker_link_$writeFailure")
                 val readback = readCorruptJournalMarker(journalFile)
-                if (readback != linked) return CorruptJournalCleanupResult(
-                    prior.removedLines, after.lines, linked, "marker_link_readback_mismatch")
-                return CorruptJournalCleanupResult(prior.removedLines, after.lines, linked)
+                if (readback != linked) return priorResult(linked, "marker_link_readback_mismatch")
+                return priorResult(linked)
             }
         } else if (before.broken == 0) {
             return CorruptJournalCleanupResult(0, before.lines)
