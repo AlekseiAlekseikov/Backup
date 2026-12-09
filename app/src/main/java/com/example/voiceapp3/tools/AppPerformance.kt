@@ -1061,10 +1061,11 @@ object AppPerformance {
     private val videoBootAttempted = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
-     * Проба JIT на КАЖДОМ старте процесса — одна строка, только чтение.
+     * Проба runtime-свойства JIT на КАЖДОМ старте процесса — только чтение.
      *
-     * iter65: читается ТОЛЬКО `dalvik.vm.usejit` (механизм референса не знает persist-свойств JIT
-     * и `usejitprofiles`); строка `JIT_BOOT runtime=… pref=… write=none`. JIT на старте не
+     * iter65: `JIT_BOOT` читает ТОЛЬКО `dalvik.vm.usejit` (механизм референса не знает persist-свойств JIT
+     * и `usejitprofiles`). Отдельная строка `JIT_ARTIFACTS` сводит read-only карты процесса и oat/arm64;
+     * наличие AOT-файлов не объявляется доказательством работающего runtime JIT. На старте JIT не
      * применяется — только по явному клику тумблера.
      */
     fun jitBootProbe(context: Context) {
@@ -1083,6 +1084,9 @@ object AppPerformance {
         // референса, `w0/la.run`/`w0/e2.run` их не трогают). Остаточный снимок AVAS старых версий
         // только ФИКСИРУЕТСЯ строкой: не применяем, не удаляем, значений на устройстве не меняем.
         runCatching { reportLegacyAvasSnapshot(context.applicationContext) }
+        runCatching {
+            logJitArtifactDiagnostics(context.applicationContext, source = "boot", runtimeRaw = fact.raw)
+        }
     }
 
     /**
@@ -1260,6 +1264,44 @@ object AppPerformance {
         JitMech.cacheExecutable(JitMechAndroid.selfMaps())
     }.getOrNull()
 
+    /** Read-only snapshot; AOT files are deliberately reported separately from runtime JIT maps. */
+    private fun logJitArtifactDiagnostics(context: Context, source: String, runtimeRaw: String?) {
+        val maps = runCatching {
+            JitArtifactDiagnostics.inspectMaps(JitMechAndroid.selfMaps())
+        }.getOrElse { JitArtifactDiagnostics.inspectMaps(null) }
+        val oatDirectory = runCatching {
+            JitArtifactDiagnostics.oatArm64Directory(context.applicationInfo.sourceDir)
+        }.getOrNull()
+        val oat = runCatching { JitArtifactDiagnostics.inspectOatArm64(oatDirectory) }
+            .getOrElse { JitArtifactDiagnostics.inspectOatArm64(null) }
+        val rawRuntime = runtimeRaw?.trim()?.lowercase()
+        val runtime = when (rawRuntime) {
+            null -> "unknown"
+            "" -> "empty"
+            "true" -> "true"
+            "false" -> "false"
+            "unknown" -> "unknown"
+            else -> "unexpected"
+        }
+        fun count(value: Int?): String = value?.toString() ?: "unknown"
+        val bytes = oat.totalBytes?.toString() ?: "unknown"
+
+        AppLog.i(
+            TAG,
+            "JIT_ARTIFACTS source=$source runtime=$runtime maps=${maps.status} " +
+                "dalvik_cache_maps=${count(maps.dalvikCacheMappings)} " +
+                "oat_arm64_maps=${count(maps.oatArm64Mappings)} ashmem_maps=${count(maps.ashmemMappings)} " +
+                "jit_cache_maps=${count(maps.jitCacheMappings)} " +
+                "jit_cache_exec_maps=${count(maps.jitCacheExecutableMappings)} " +
+                "jit_cache_exec=${maps.jitCacheExecutable?.toString() ?: "unknown"} " +
+                "jit_cache_ashmem_maps=${count(maps.jitCacheAshmemMappings)} " +
+                "jit_cache_memfd_maps=${count(maps.jitCacheMemfdMappings)} " +
+                "oat_arm64_status=${oat.status} odex=${count(oat.odexFiles)} " +
+                "vdex=${count(oat.vdexFiles)} oat=${count(oat.oatFiles)} art=${count(oat.artFiles)} " +
+                "oat_bytes=$bytes note=aot_artifacts_do_not_prove_runtime_jit",
+        )
+    }
+
     /**
      * Асинхронное чтение факта с гарантированным обновлением UI.
      *
@@ -1421,6 +1463,9 @@ object AppPerformance {
         v.getprop?.let { on ->
             LAST_JIT_FACT = JitRef.PropFact(if (on) JitRef.Prop.TRUE else JitRef.Prop.FALSE, on.toString(), 0, "ok")
             lastJitFactAt = System.currentTimeMillis()
+        }
+        runCatching {
+            logJitArtifactDiagnostics(app, source = "verify", runtimeRaw = v.getprop?.toString())
         }
         if (v.skipped != null) return false
         val gen = jitGeneration.get()
