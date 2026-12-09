@@ -9,7 +9,9 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
@@ -74,6 +76,7 @@ class CarplaySurfaceHost(
             runOnHost {
                 service = IExFeatureManager.Stub.asInterface(binder)
                 hostError = null
+                Log.i(TAG, "CARPLAY_CONNECT state=connected reason=binder_connected")
                 coordinator.setServiceConnected(true)
                 publishStatusLocked()
             }
@@ -84,6 +87,7 @@ class CarplaySurfaceHost(
             // rebinds with BIND_AUTO_CREATE.
             runOnHost {
                 service = null
+                Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=binder_disconnected")
                 coordinator.setServiceConnected(false)
                 publishStatusLocked()
             }
@@ -92,6 +96,7 @@ class CarplaySurfaceHost(
         override fun onBindingDied(name: ComponentName?) {
             runOnHost {
                 service = null
+                Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=binding_died")
                 coordinator.setServiceConnected(false)
                 hostError = "BINDING_DIED"
                 bindingActive = false
@@ -105,6 +110,7 @@ class CarplaySurfaceHost(
             runOnHost {
                 service = null
                 hostError = "NULL_BINDING"
+                Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=null_binding")
                 publishStatusLocked()
             }
         }
@@ -132,6 +138,14 @@ class CarplaySurfaceHost(
     }
 
     init {
+        CarplayAttachPolicy.decisionLogger = { message -> Log.i(TAG, message) }
+        val heartbeatIntervalMs = CarplayContract.HEARTBEAT_MS
+        Log.i(
+            TAG,
+            "CARPLAY_HEARTBEAT state=${if (heartbeatIntervalMs > 0L) "enabled" else "disabled"} " +
+                "interval_ms=$heartbeatIntervalMs",
+        )
+        Log.i(TAG, "CARPLAY_MEDIA state=not_instrumented reason=no_carplay_specific_source")
         hostThread.start()
         hostHandler = Handler(hostThread.looper)
         coordinator = CarplayRenderCoordinator(
@@ -245,6 +259,7 @@ class CarplaySurfaceHost(
             coordinator.setDartActive(false)
             coordinator.setSurfaceReady(false)
             service = null
+            Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=dispose")
             coordinator.setServiceConnected(false)
             hostError = null
             if (bindingActive) {
@@ -274,6 +289,11 @@ class CarplaySurfaceHost(
             }
             surfaceTexture = st
             surface = Surface(st)
+            Log.i(
+                TAG,
+                "CARPLAY_SURFACE state=available timestamp_ms=${SystemClock.elapsedRealtime()} " +
+                    "buffer=${bufferWidth}x$bufferHeight",
+            )
             Pair(bufferWidth, bufferHeight)
         }
         if (ready.first > 0 && ready.second > 0) {
@@ -296,10 +316,14 @@ class CarplaySurfaceHost(
     fun releaseSurfaceSynchronously() {
         synchronized(lock) {
             if (disposed) return
+            val hadSurface = surface != null || surfaceTexture != null
             coordinator.setSurfaceReady(false) // RELEASE: detach раньше освобождения
             surface?.release()
             surface = null
             surfaceTexture = null
+            if (hadSurface) {
+                Log.i(TAG, "CARPLAY_SURFACE state=released timestamp_ms=${SystemClock.elapsedRealtime()}")
+            }
             publishStatusLocked()
         }
     }
@@ -334,6 +358,11 @@ class CarplaySurfaceHost(
             bufferWidth = width
             bufferHeight = height
         }
+        Log.i(
+            TAG,
+            "CARPLAY_SURFACE state=configured width=$width height=$height " +
+                "timestamp_ms=${SystemClock.elapsedRealtime()}",
+        )
         hostHandler.post { markSurfaceReady(width, height) }
     }
 
@@ -345,6 +374,11 @@ class CarplaySurfaceHost(
             // was in flight; that call owns the reconcile for its own geometry.
             if (surface == null || bufferWidth != width || bufferHeight != height) return
             coordinator.setBufferSize(width, height)
+            Log.i(
+                TAG,
+                "CARPLAY_SURFACE state=ready width=$width height=$height " +
+                    "timestamp_ms=${SystemClock.elapsedRealtime()}",
+            )
             coordinator.setSurfaceReady(true)
             publishStatusLocked()
         }
@@ -355,6 +389,7 @@ class CarplaySurfaceHost(
      * synchronously here) → `Surface.release()` (on the main looper, below).
      */
     private fun releaseTexture() {
+        Log.i(TAG, "CARPLAY_SURFACE state=release_requested timestamp_ms=${SystemClock.elapsedRealtime()}")
         coordinator.setSurfaceReady(false)
         mainHandler.post { releasePlatformTexture() }
     }
@@ -365,10 +400,14 @@ class CarplaySurfaceHost(
      */
     private fun releasePlatformTexture() {
         synchronized(lock) {
+            val hadSurface = surface != null
             surface?.release()
             surface = null
             bufferWidth = 0
             bufferHeight = 0
+            if (hadSurface) {
+                Log.i(TAG, "CARPLAY_SURFACE state=platform_released timestamp_ms=${SystemClock.elapsedRealtime()}")
+            }
             publishStatusLocked()
         }
     }
@@ -387,10 +426,14 @@ class CarplaySurfaceHost(
             context.bindService(exfeatureIntent(), serviceConnection, Context.BIND_AUTO_CREATE)
         }.getOrDefault(false)
         bindingActive = accepted
+        if (accepted) {
+            Log.i(TAG, "CARPLAY_CONNECT state=binding_requested")
+        }
         if (!accepted) {
             // bindService can leak its registration record when it fails.
             runCatching { context.unbindService(serviceConnection) }
             hostError = "BIND_FAILED"
+            Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=bind_failed")
         }
     }
 
@@ -398,6 +441,7 @@ class CarplaySurfaceHost(
         if (!bindingActive) return
         bindingActive = false
         service = null
+        Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=unbind")
         coordinator.setServiceConnected(false)
         runCatching { context.unbindService(serviceConnection) }
     }
@@ -445,6 +489,11 @@ class CarplaySurfaceHost(
         }
         lastReportedAttached = attached
         publishStatusLocked()
+        Log.i(
+            TAG,
+            "CARPLAY_ATTACH result=${if (attached) "attached" else "detached"} " +
+                "attach_count=${coordinator.attachCount} error=${hostError ?: coordinator.lastError ?: "none"}",
+        )
     }
 
     private fun scheduleRepairs() {
@@ -502,6 +551,7 @@ class CarplaySurfaceHost(
     private fun onRemoteFailure(t: Throwable) {
         hostError = "REMOTE_EXCEPTION"
         service = null
+        Log.w(TAG, "CARPLAY_CONNECT state=disconnected reason=remote_failure error=${t.javaClass.simpleName}")
         coordinator.setServiceConnected(false)
     }
 
@@ -525,5 +575,9 @@ class CarplaySurfaceHost(
                 .onFailure { onRemoteFailure(it) }
                 .isSuccess
         }
+    }
+
+    private companion object {
+        const val TAG = "CarplaySurfaceHost"
     }
 }
