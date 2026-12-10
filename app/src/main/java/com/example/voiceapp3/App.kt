@@ -53,6 +53,16 @@ class App : Application() {
         BgWorker.post("AppPerformance.jitBootProbe") {
             runCatching { com.example.voiceapp3.tools.AppPerformance.jitBootProbe(this) }
         }
+        // v71 task 3: independent process-level timer; the delayed samples are read-only and
+        // continue without opening the Tools panel. Application.onCreate runs for UI and service starts.
+        BgWorker.post("AppPerformance.startPeriodicJitRuntimeProbe") {
+            runCatching {
+                com.example.voiceapp3.tools.AppPerformance.startPeriodicJitRuntimeProbe(
+                    this,
+                    source = "application_onCreate",
+                )
+            }
+        }
         // iter33p §1 (решение владельца 09.11): авто-восстановления JIT при загрузке НЕТ.
         // `setprop dalvik.vm.usejit` не персистентен — после ребута тумблер просто off,
         // владелец включает его сам (как у референса: рестарт фреймворка только по клику).

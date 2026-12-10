@@ -1051,6 +1051,15 @@ object AppPerformance {
     private const val PROP_USEJIT = "dalvik.vm.usejit"
 
     /**
+     * Read-only runtime sample every minute. A 60 s fixed delay keeps the state fresh without
+     * repeatedly opening the ADB shell and scanning process maps/oat files; each next tick is
+     * scheduled only after the previous sample finishes, so probes cannot overlap.
+     */
+    internal const val JIT_RUNTIME_PROBE_INTERVAL_MS = 60_000L
+    private val jitRuntimePeriodicStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val jitRuntimePeriodicCycle = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /**
      * Тег текущей загрузки ГУ. Реализация одна на приложение (`HvacDigitalPlugin.currentBootTag`:
      * `/proc/sys/kernel/random/boot_id`, иначе `epoch…`), чтобы JIT и HVAC не расходились в
      * опознании загрузки — иначе «продолжение операции» и «остаток прошлой загрузки» путались бы.
@@ -1070,9 +1079,21 @@ object AppPerformance {
      */
     fun jitBootProbe(context: Context) {
         if (!jitProbeDone.compareAndSet(false, true)) return
+        val readStartedAt = android.os.SystemClock.elapsedRealtime()
         val fact = jitRuntimeFact(context)
+        val sampledAtMs = System.currentTimeMillis()
+        val sampledElapsedMs = android.os.SystemClock.elapsedRealtime()
+        logJitRuntimeFact(
+            source = "boot",
+            cycle = null,
+            fact = fact,
+            timestampMs = sampledAtMs,
+            elapsedMs = sampledElapsedMs,
+            readMs = sampledElapsedMs - readStartedAt,
+        )
         val pref = if (isAutoOptimizeEnabled(context)) "on" else "off"
-        AppLog.i(TAG, "JIT_BOOT runtime=${fact.raw.ifEmpty { "empty" }} rc=${fact.rc} pref=$pref " +
+        AppLog.i(TAG, "JIT_BOOT runtime=${fact.raw.ifEmpty { "empty" }} rc=${fact.rc} " +
+            "value=${jitRuntimeValue(fact.value)} reason=${fact.reason} timestamp_ms=$sampledAtMs pref=$pref " +
             "write=none (только чтение: JIT на старте не применяется)")
         // iter66: одно неудачное чтение (таймаут канала ADB при загрузке/после рестарта фреймворка)
         // больше не оставляет тумблер в «состояние неизвестно» до следующего открытия панели.
@@ -1086,6 +1107,77 @@ object AppPerformance {
         runCatching { reportLegacyAvasSnapshot(context.applicationContext) }
         runCatching {
             logJitArtifactDiagnostics(context.applicationContext, source = "boot", runtimeRaw = fact.raw)
+        }
+    }
+
+    /**
+     * Start process-level read-only polling independently from any panel lifecycle. The first
+     * sample is delayed by one interval (the one-shot boot probe already supplies an initial sample).
+     */
+    fun startPeriodicJitRuntimeProbe(context: Context, source: String = "application_onCreate") {
+        val app = context.applicationContext
+        if (!jitRuntimePeriodicStarted.compareAndSet(false, true)) {
+            AppLog.i(TAG, "JIT_RUNTIME_PERIODIC skipped reason=already_started source=$source")
+            return
+        }
+        AppLog.i(TAG, "JIT_RUNTIME_PERIODIC started source=$source " +
+            "first_delay_ms=$JIT_RUNTIME_PROBE_INTERVAL_MS interval_ms=$JIT_RUNTIME_PROBE_INTERVAL_MS " +
+            "mode=fixed_delay read_only=true (интервал 60 с ограничивает shell/maps/oat опрос)")
+        scheduleNextJitRuntimeProbe(app, source)
+    }
+
+    private fun scheduleNextJitRuntimeProbe(app: Context, startedFrom: String) {
+        if (!jitRuntimePeriodicStarted.get()) return
+        val scheduled = runCatching {
+            BgWorker.postDelayed("AppPerformance.jitRuntimePeriodic", JIT_RUNTIME_PROBE_INTERVAL_MS) {
+                if (!jitRuntimePeriodicStarted.get()) return@postDelayed
+                runPeriodicJitRuntimeProbe(app, startedFrom)
+            }
+        }.isSuccess
+        if (!scheduled) {
+            jitRuntimePeriodicStarted.set(false)
+            AppLog.w(TAG, "JIT_RUNTIME_PERIODIC stopped reason=schedule_failed source=$startedFrom")
+        }
+    }
+
+    private fun runPeriodicJitRuntimeProbe(app: Context, startedFrom: String) {
+        if (!jitRuntimePeriodicStarted.get()) return
+        val cycle = jitRuntimePeriodicCycle.incrementAndGet()
+        try {
+            if (JitMech.busy()) {
+                val nowMs = System.currentTimeMillis()
+                val elapsedMs = android.os.SystemClock.elapsedRealtime()
+                AppLog.i(TAG, "JIT_RUNTIME_FACT source=periodic cycle=$cycle started_from=$startedFrom " +
+                    "timestamp_ms=$nowMs elapsed_ms=$elapsedMs read_ms=0 rc=not_run raw=\"\" " +
+                    "value=unknown reason=click_in_flight write=none")
+                return
+            }
+            val readStartedAt = android.os.SystemClock.elapsedRealtime()
+            val fact = runCatching { jitRuntimeFact(app) }
+                .getOrElse { JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "exception") }
+            val sampledAtMs = System.currentTimeMillis()
+            val sampledElapsedMs = android.os.SystemClock.elapsedRealtime()
+            logJitRuntimeFact(
+                source = "periodic",
+                cycle = cycle,
+                fact = fact,
+                timestampMs = sampledAtMs,
+                elapsedMs = sampledElapsedMs,
+                readMs = sampledElapsedMs - readStartedAt,
+                startedFrom = startedFrom,
+            )
+            runCatching {
+                logJitArtifactDiagnostics(app, source = "periodic", runtimeRaw = fact.raw, cycle = cycle)
+            }.onFailure { t ->
+                AppLog.w(TAG, "JIT_ARTIFACTS source=periodic cycle=$cycle reason=diagnostic_exception " +
+                    "error=${t.javaClass.simpleName}")
+            }
+        } catch (t: Throwable) {
+            AppLog.w(TAG, "JIT_RUNTIME_PERIODIC cycle=$cycle reason=probe_exception " +
+                "error=${t.javaClass.simpleName}:${t.message ?: "no_msg"}")
+        } finally {
+            // Fixed delay (not fixed rate): a slow shell or filesystem scan never overlaps its next tick.
+            scheduleNextJitRuntimeProbe(app, startedFrom)
         }
     }
 
@@ -1232,6 +1324,7 @@ object AppPerformance {
             JitRef.parseProp(rc, out)
         }.getOrDefault(JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "exception"))
         LAST_JIT_FACT = fact
+        lastJitFactAt = System.currentTimeMillis()
         return fact
     }
 
@@ -1264,8 +1357,44 @@ object AppPerformance {
         JitMech.cacheExecutable(JitMechAndroid.selfMaps())
     }.getOrNull()
 
+    private fun jitRuntimeValue(value: JitRef.Prop): String = when (value) {
+        JitRef.Prop.TRUE -> "true"
+        JitRef.Prop.FALSE -> "false"
+        JitRef.Prop.UNKNOWN -> "unknown"
+    }
+
+    /** One factual read line: raw getprop output, transport rc, parsed value/reason and both clocks. */
+    private fun logJitRuntimeFact(
+        source: String,
+        cycle: Long?,
+        fact: JitRef.PropFact,
+        timestampMs: Long,
+        elapsedMs: Long,
+        readMs: Long,
+        startedFrom: String? = null,
+    ) {
+        val cycleField = cycle?.let { " cycle=$it" }.orEmpty()
+        val startedFromField = startedFrom?.let { " started_from=$it" }.orEmpty()
+        val raw = fact.raw
+            .replace("\\", "\\\\")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\"", "\\\"")
+        AppLog.i(
+            TAG,
+            "JIT_RUNTIME_FACT source=$source$cycleField$startedFromField timestamp_ms=$timestampMs " +
+                "elapsed_ms=$elapsedMs read_ms=$readMs rc=${fact.rc} raw=\"$raw\" " +
+                "value=${jitRuntimeValue(fact.value)} reason=${fact.reason} write=none",
+        )
+    }
+
     /** Read-only snapshot; AOT files are deliberately reported separately from runtime JIT maps. */
-    private fun logJitArtifactDiagnostics(context: Context, source: String, runtimeRaw: String?) {
+    private fun logJitArtifactDiagnostics(
+        context: Context,
+        source: String,
+        runtimeRaw: String?,
+        cycle: Long? = null,
+    ) {
         val maps = runCatching {
             JitArtifactDiagnostics.inspectMaps(JitMechAndroid.selfMaps())
         }.getOrElse { JitArtifactDiagnostics.inspectMaps(null) }
@@ -1285,12 +1414,16 @@ object AppPerformance {
         }
         fun count(value: Int?): String = value?.toString() ?: "unknown"
         val bytes = oat.totalBytes?.toString() ?: "unknown"
+        val cycleField = cycle?.let { " cycle=$it" }.orEmpty()
+        val oatPath = oatDirectory?.absolutePath ?: "unknown"
 
         AppLog.i(
             TAG,
-            "JIT_ARTIFACTS source=$source runtime=$runtime maps=${maps.status} " +
-                "dalvik_cache_maps=${count(maps.dalvikCacheMappings)} " +
-                "oat_arm64_maps=${count(maps.oatArm64Mappings)} ashmem_maps=${count(maps.ashmemMappings)} " +
+            "JIT_ARTIFACTS source=$source$cycleField timestamp_ms=${System.currentTimeMillis()} runtime=$runtime " +
+                "maps_path=/proc/self/maps maps=${maps.status} " +
+                "dalvik_cache_path=/data/dalvik-cache/ dalvik_cache_maps=${count(maps.dalvikCacheMappings)} " +
+                "oat_arm64_path=$oatPath oat_arm64_maps=${count(maps.oatArm64Mappings)} " +
+                "ashmem_path=/dev/ashmem ashmem_maps=${count(maps.ashmemMappings)} " +
                 "jit_cache_maps=${count(maps.jitCacheMappings)} " +
                 "jit_cache_exec_maps=${count(maps.jitCacheExecutableMappings)} " +
                 "jit_cache_exec=${maps.jitCacheExecutable?.toString() ?: "unknown"} " +
