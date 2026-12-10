@@ -1648,22 +1648,34 @@ object LockSound {
     /** Archive the raw file before removing malformed physical journal rows. */
     private fun cleanupCorruptedJournal(ctx: Context): LockOp.CorruptJournalCleanupResult {
         val result = LockOp.cleanupCorruptedJournal(opFile(ctx))
-        if (result.changed) {
+        result.diagnostics.forEachIndexed { index, diagnostic ->
+            val message = "LOCKSOUND_JOURNAL_DIAG index=${index + 1}/${result.diagnostics.size} " +
+                "failure=${result.failure ?: "none"} repair_path=${result.repairPath} $diagnostic"
+            if (!result.success) AppLog.e(ctx, TAG, message) else AppLog.w(ctx, TAG, message)
+        }
+        if (result.changed && result.success) {
             val repair = result.repairKind?.let { "repair=$it " }.orEmpty()
             AppLog.w(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANED removed=${result.removedLines} $repair" +
-                "corrupted lines archived=${result.marker?.archiveName ?: "none"} " +
+                "repair_path=${result.repairPath} corrupted lines archived=${result.marker?.archiveName ?: "none"} " +
                 "remaining=${result.remainingLines} (валидные операции и evidence сохранены)")
+        } else if (result.changed) {
+            AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL_REPAIR mutation=unverified " +
+                "kind=${result.repairKind ?: "unknown"} repair_path=${result.repairPath} " +
+                "failure=${result.failure ?: "unknown"}")
         }
         if (!result.success) {
             AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANUP action=stop reason=${result.failure} " +
-                "archive=${result.marker?.archiveName ?: "none"} (неизвестное состояние; bind запрещён)")
+                "repair_path=${result.repairPath} archive=${result.marker?.archiveName ?: "none"} " +
+                "(неизвестное состояние; bind запрещён)")
         } else if (result.marker != null) {
             if (result.marker.recoveryBindOpId.isEmpty()) {
                 AppLog.w(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANUP action=blocked reason=journal_corrupt " +
-                    "removed=${result.marker.removedLines} unresolved=${result.marker.unresolvedIds.joinToString(",")}")
+                    "removed=${result.marker.removedLines} unresolved=${result.marker.unresolvedIds.joinToString(",")} " +
+                    "repair_path=${result.repairPath}")
             } else {
                 AppLog.i(ctx, TAG, "LOCKSOUND_JOURNAL_CLEANUP action=recovery_linked " +
-                    "op=${result.marker.recoveryBindOpId} archive=${result.marker.archiveName}")
+                    "op=${result.marker.recoveryBindOpId} archive=${result.marker.archiveName} " +
+                    "repair_path=${result.repairPath}")
             }
         }
         return result
