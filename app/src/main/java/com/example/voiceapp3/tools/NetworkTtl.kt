@@ -214,11 +214,12 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
         val status: ToolsStep.Status,
         val detail: String,
         val chain4: String,
-        val chain6: String
+        val chain6: String,
+        val facts: Map<String, String> = emptyMap()
     )
 
-    private fun parseVerifyResult(expected: Boolean, out: String): VerifyResult {
-        val p = TtlVerify.parse(expected, out)
+    private fun parseVerifyResult(expected: Boolean, out: String, registryChain: String? = null): VerifyResult {
+        val p = TtlVerify.parse(expected, out, registryChain)
         val status = when (p.verdict) {
             TtlVerify.Verdict.OK -> ToolsStep.Status.OK
             TtlVerify.Verdict.PARTIAL -> ToolsStep.Status.PARTIAL
@@ -229,7 +230,8 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
             status = status,
             detail = p.detail,
             chain4 = p.facts["chain_v4"] ?: "?",
-            chain6 = p.facts["chain_v6"] ?: "?"
+            chain6 = p.facts["chain_v6"] ?: "?",
+            facts = p.facts
         )
     }
 
@@ -546,7 +548,7 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
             // проход к последнему желанию (ограниченно, через существующий механизм сети/загрузки).
             scheduleDesiredConvergence("desire_lag")
         }
-        val verify = parseVerifyResult(want, output)
+        val verify = parseVerifyResult(want, output, reg.chain)
         val status = verify.status
         val reason = verify.detail
         // iter48 §Б: OFF с `result=PARTIAL reason=foreign_rules_remain` — СВОИ правила сняты
@@ -559,10 +561,27 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
         // этого «чужой/нечитаемый» файл давал вечный отказ без объяснения.
         val genFile = appCtxRef?.let { slotGenerationPath(it) } ?: GEN_SLOT_FILE_FALLBACK
         val genSeen = TtlGenDiag.marker(output, genFile)
-        AppLog.i(TAG, "TTL_APPLY_RESULT source=$source want=$want " +
-            "chain4=${verify.chain4} chain6=${verify.chain6} rc=$exitCode ok=$ok " +
-            "own_off_reached=$ownOffReached ms=${ttlLastRunAtMs - t0} reason=«${reason ?: ""}» " +
-            "gen_file=«$genFile» gen_seen=«${genSeen.ifEmpty { "none" }}»")
+        val facts = verify.facts
+        val ownChain = facts["own_chain"] ?: reg.chain ?: "unknown"
+        val tokenId = facts["own_token"] ?: "unknown"
+        AppLog.i(TAG, "TTL_APPLY_RESULT op=$opId source=$source want=$want " +
+            "own_chain=$ownChain token_id=$tokenId gen=${desire.generation} " +
+            "apply_gen=${facts["apply_gen"] ?: "unknown"} " +
+            "chain4=${verify.chain4} chain6=${verify.chain6} " +
+            "owner4=${facts["owner_v4"] ?: "?"} owner_basis4=${facts["owner_basis_v4"] ?: "?"} " +
+            "owner_reason4=${facts["owner_reason_v4"] ?: "?"} " +
+            "rules4=${facts["rule_count_v4"] ?: "?"} rule_sig4=${facts["rule_sig_v4"] ?: "?"} " +
+            "jumps4=${facts["jump_count_v4"] ?: "?"} jump_sig4=${facts["jump_sig_v4"] ?: "?"} " +
+            "readback4=${facts["snapshot_read_v4"] ?: "?"} refs_out4=${facts["refs_out4"] ?: "?"} " +
+            "refs_any4=${facts["refs_any4"] ?: "?"} verify4=${facts["verify_v4"] ?: "?"} " +
+            "owner6=${facts["owner_v6"] ?: "?"} owner_basis6=${facts["owner_basis_v6"] ?: "?"} " +
+            "owner_reason6=${facts["owner_reason_v6"] ?: "?"} " +
+            "rules6=${facts["rule_count_v6"] ?: "?"} rule_sig6=${facts["rule_sig_v6"] ?: "?"} " +
+            "jumps6=${facts["jump_count_v6"] ?: "?"} jump_sig6=${facts["jump_sig_v6"] ?: "?"} " +
+            "readback6=${facts["snapshot_read_v6"] ?: "?"} refs_out6=${facts["refs_out6"] ?: "?"} " +
+            "refs_any6=${facts["refs_any6"] ?: "?"} verify6=${facts["verify_v6"] ?: "?"} " +
+            "rc=$exitCode ok=$ok own_off_reached=$ownOffReached ms=${ttlLastRunAtMs - t0} " +
+            "reason=«${reason ?: ""}» gen_file=«$genFile» gen_seen=«${genSeen.ifEmpty { "none" }}»")
         return TtlRunner.Outcome(
             ok,
             reason ?: if (ok) "foreign_rules_remain" else status.wire,
@@ -849,7 +868,10 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
         // §4.2: boot идёт ТЕМ ЖЕ путём, что клик/сеть (проход раннера + проверка правил).
         val res = runner.onBackgroundTrigger("boot")
         val after = ttlRuleCounts()
-        AppLog.i(TAG, TtlRules.bootLine(after.first, after.second) + " reason=boot_pass " +
+        // Presence/counts are only candidates for a readback pass. Never turn a foreign legacy
+        // chain or a colliding rule into `rules_restored=yes` without the verifier's proof.
+        val verifiedOn = res?.let { it.want && it.confirmed } == true
+        AppLog.i(TAG, TtlRules.bootLine(after.first, after.second, verifiedOn) + " reason=boot_pass " +
             "active=$active result=${res?.request} confirmed=${res?.confirmed}")
         if (res == null) {
             // Намерение прочитать нельзя — ничего не заявляем и ничего не снимаем вслепую.
@@ -858,20 +880,38 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
     }
 
     /**
-     * iter33 B4: read-only счётчики правил TTL/HL. Одна ADB-команда, ничего не пишет.
-     * Возвращает (v4_rule_count, v6_rule_count); при недоступности канала — (-1, -1).
+     * Read-only кандидаты правил/jump только в цепи из текущего registry (это не proof ownership).
+     * При неизвестном registry или недоступном канале возвращает (-1, -1); при пустом registry — (0, 0).
      */
     fun ttlRuleCounts(): Pair<Int, Int> = runCatching {
-        // iter48 §Б: «своё» = правила ВНУТРИ нашей цепочки + переходы на неё. Считать только
-        // `ttl-set` в POSTROUTING нельзя: после перехода на отдельную цепочку собственное
-        // правило там не видно, и boot решал бы «правил нет», хотя цепочка стоит.
-        // Чужие правила сюда НЕ входят (их не удаляем и за свои не считаем).
-        val ch = TtlScript.OUR_CHAIN
-        val cmd = "n4=$(iptables -t mangle -S $ch 2>/dev/null | grep -c ttl-set); " +
-            "j4=$(iptables -t mangle -S POSTROUTING 2>/dev/null | grep -c -- \"-j $ch\"); " +
-            "n6=$(ip6tables -t mangle -S $ch 2>/dev/null | grep -c hl-set); " +
-            "j6=$(ip6tables -t mangle -S POSTROUTING 2>/dev/null | grep -c -- \"-j $ch\"); " +
-            "echo $((n4+j4)); echo $((n6+j6))"
+        // Readback follows the registry-derived installation chain, not the legacy VAPP_TTL
+        // constant. If registry identity is unreadable, do not turn the failed lookup into zero.
+        // A missing token means there is no current installation chain; never count legacy
+        // VAPP_TTL as ours or let it provoke repeated cleanup attempts. Unknown is not empty.
+        val reg = TtlOwnership.load(appCtxRef)
+        if (reg.state == TtlOwnership.RegistryState.UNKNOWN) return@runCatching Pair(-1, -1)
+        val own = reg.chain ?: return@runCatching Pair(0, 0)
+        val cmd = """
+            read_family() {
+              rf_tool=${'$'}1; rf_own=${'$'}2; rf_option=${'$'}3
+              if ! rf_out=${'$'}("${'$'}rf_tool" -w 5 -t mangle -S 2>/dev/null); then echo -1; return; fi
+              printf '%s\n' "${'$'}rf_out" | awk -v own="${'$'}rf_own" -v opt="${'$'}rf_option" '
+                /^-A / {
+                  chain=${'$'}2
+                  if (chain==own)
+                    for(i=3;i<=NF;i++) if(${'$'}i==opt) {rules++;break}
+                  if (chain=="POSTROUTING")
+                    for(i=3;i<NF;i++) if(${'$'}i=="-j" && ${'$'}(i+1)==own) {jumps++;break}
+                }
+                END {print rules+jumps+0}'
+            }
+            read_family iptables '$own' --ttl-set
+            if command -v ip6tables >/dev/null 2>&1; then
+              read_family ip6tables '$own' --hl-set
+            else
+              echo 0
+            fi
+        """.trimIndent()
         val (_, out) = AdbClient.execute(cmd, 5000, expectRoot = false)
         val nums = out.lineSequence().mapNotNull { it.trim().toIntOrNull() }.toList()
         Pair(nums.getOrElse(0) { -1 }, nums.getOrElse(1) { -1 })

@@ -63,7 +63,7 @@ internal object TtlVerify {
      * `result=PARTIAL reason=foreign_rules_remain` — свои правила сняты, но на машине остались
      * ЧУЖИЕ `ttl-set`/`hl-set`: это `PARTIAL` (чужое не удаляем, «к стоку вернулось» не заявляем).
      */
-    fun parse(expected: Boolean, out: String): Parsed {
+    fun parse(expected: Boolean, out: String, registryChain: String? = null): Parsed {
         val v4 = num(out, "TTL_V4")
         val v6 = num(out, "TTL_V6")
         val ownJ4 = num(out, "OWN_J4") ?: num(out, "J4")
@@ -71,8 +71,15 @@ internal object TtlVerify {
         // iter49 §5.2: «прочитано/не прочитано» печатается отдельно от «сколько правил».
         val read4 = flag(out, "READ_V4")
         val read6 = flag(out, "READ_V6")
+        val snapshotRead4 = flag(out, "snapshot_read_v4")
+        val snapshotRead6 = flag(out, "snapshot_read_v6")
         val chain4 = flag(out, "CHAIN4")
         val chain6 = flag(out, "CHAIN6")
+        // Production uses a token-derived chain name (`VAPP_TTL_<token>`); the constant is
+        // only a compatibility default for old/unit outputs. Diagnostics must name the chain
+        // actually read back by the script, not the historical default.
+        val ownChain = flag(out, "own_chain") ?: registryChain ?: TtlScript.OUR_CHAIN
+        val ownToken = flag(out, "own_token") ?: "unknown"
         val foreign4 = num(out, "FOREIGN_V4")
         val foreign6 = num(out, "FOREIGN_V6")
         // iter52 §6.1: ссылки на нашу цепочку из других мест (включая `-g`) — часть владения.
@@ -118,7 +125,8 @@ internal object TtlVerify {
         val ownLine = line(out, "TTL_OWN ")
         val ownPartial = "removed=partial" in ownLine
         // iter49 §5.2: пустой ответ `2>/dev/null` больше не выдаётся за «правил нет».
-        val readFailed = read4 == "failed" || read6 == "failed"
+        val readFailed = read4 == "failed" || read6 == "failed" ||
+            snapshotRead4 == "failed" || snapshotRead6 == "failed"
         val offUnknownReadFail = offLine.contains("result=UNKNOWN") || "reason=read_failed" in out
         val collision = chain4 == "collision" || chain6 == "collision" ||
             v4Verify == "COLLISION" || v6Verify == "COLLISION" || "CHAIN_COLLISION" in ttlCheckLine
@@ -146,6 +154,21 @@ internal object TtlVerify {
         val v6Supported = flag(out, "v6_supported")
         val v6Unsupported = v6Supported == "0" || v6Verify == "none" ||
             (v6Verify == "SKIPPED" && v6Supported != "1")
+        val snapshotRule4 = num(out, "rule_count_v4")
+        val snapshotRule6 = num(out, "rule_count_v6")
+        val snapshotJump4 = num(out, "jump_count_v4")
+        val snapshotJump6 = num(out, "jump_count_v6")
+        // If the final structured snapshot is present, it must agree with the requested state.
+        // Older pure-parser fixtures omit it; production TtlScript always emits it.
+        val snapshotMismatch = (expected && (
+            (snapshotRead4 == "ok" && (snapshotRule4 != "1" || snapshotJump4 != "1")) ||
+                (v6Supported == "1" && snapshotRead6 == "ok" &&
+                    (snapshotRule6 != "1" || snapshotJump6 != "1"))
+            )) || (!expected && (
+            (snapshotRead4 == "ok" && (snapshotRule4 != "0" || snapshotJump4 != "0")) ||
+                (v6Supported == "1" && snapshotRead6 == "ok" &&
+                    (snapshotRule6 != "0" || snapshotJump6 != "0"))
+            ))
         // Нет ни строки VERIFY_V6, ни явного `v6_supported=0` — состояние IPv6 НЕИЗВЕСТНО.
         val v6NotParsed = !v6Unsupported && v6Verify == null
         // §4.3(1): ЧАСТИЧНЫЙ случай — ровно «v4 применён и проверен, а v6 присутствует, но не
@@ -171,18 +194,23 @@ internal object TtlVerify {
                 "правила прочитать не удалось (READ_V4=${read4 ?: "?"} READ_V6=${read6 ?: "?"}) — " +
                     "состояние НЕИЗВЕСТНО, а не «правил нет». Повторите и посмотрите TTL_FOREIGN."
             collision ->
-                "цепочка ${TtlScript.OUR_CHAIN} занята не нами (CHAIN4=${chain4 ?: "?"} " +
+                "цепочка $ownChain занята не нами (CHAIN4=${chain4 ?: "?"} " +
                     "CHAIN6=${chain6 ?: "?"}): содержимое не совпадает с нашим правилом. Чужое не " +
                     "трогаем (ни -F, ни -X): TTL не применён."
             rolledBack ->
                 "включение откатано целиком: половинчатое состояние (только v4 или только v6) не " +
                     "оставлено. Смотрите TTL_ADD/TTL_ROLLBACK — iptables не принял правило."
+            snapshotMismatch ->
+                "финальный readback не совпал с желанием: chain=$ownChain " +
+                    "rules4=${snapshotRule4 ?: "?"} jumps4=${snapshotJump4 ?: "?"} " +
+                    "rules6=${snapshotRule6 ?: "?"} jumps6=${snapshotJump6 ?: "?"}; " +
+                    "успешное применение не подтверждается."
             v6OnlyIssue -> v6Reason
             refUnknown ->
-                "ссылки на ${TtlScript.OUR_CHAIN} прочитать не удалось (refs_out4=${refsOut4 ?: "?"} " +
+                "ссылки на $ownChain прочитать не удалось (refs_out4=${refsOut4 ?: "?"} " +
                     "refs_out6=${refsOut6 ?: "?"}): владение цепочкой НЕ доказано — состояние неизвестно"
             refProblem ->
-                "на ${TtlScript.OUR_CHAIN} ссылаются НЕ только наш переход -o <uplink>: " +
+                "на $ownChain ссылаются НЕ только наш переход -o <uplink>: " +
                     "refs_out4=$refsOut4 refs_out6=$refsOut6 (в том числе через -g). Правило " +
                     "действует шире, чем мы ставили; чужое не удаляем, но и полного успеха нет."
             v6UnknownPartial || (v6NotParsed && expected) ->
@@ -213,9 +241,8 @@ internal object TtlVerify {
                 "своё правило снять не удалось (TTL_DEL rc≠0): повторное включение остановлено, " +
                     "чтобы рядом не появилось второе правило. TTL не подтверждён — посмотрите TTL_DEL/TTL_OWN."
             v4Count < 1 || v4Verify != "OK" ->
-                "rule_not_installed: своего правила TTL в mangle/${
-                    TtlScript.OUR_CHAIN
-                } нет (TTL_V4=$v4 VERIFY_V4=$v4Verify)"
+                "rule_not_installed: своего правила TTL в mangle/$ownChain нет " +
+                    "(TTL_V4=$v4 VERIFY_V4=$v4Verify)"
             !uplinkOnly ->
                 "правило без скоупа -o <uplink> — запрещено (CarPlay): $scopeLine"
             else -> null
@@ -268,8 +295,29 @@ internal object TtlVerify {
                 "verdict" to ttlVerdict.ifEmpty { "?" },
                 "chain_v4" to (chain4 ?: "?"),
                 "chain_v6" to (chain6 ?: "?"),
+                "own_chain" to ownChain,
+                "own_token" to ownToken,
+                "apply_gen" to (flag(out, "apply_gen") ?: "unknown"),
+                "owner_v4" to (flag(out, "owner_v4") ?: "?"),
+                "owner_v6" to (flag(out, "owner_v6") ?: "?"),
+                "owner_basis_v4" to (flag(out, "owner_basis_v4") ?: "?"),
+                "owner_basis_v6" to (flag(out, "owner_basis_v6") ?: "?"),
+                "owner_reason_v4" to (flag(out, "owner_reason_v4") ?: "?"),
+                "owner_reason_v6" to (flag(out, "owner_reason_v6") ?: "?"),
+                "rule_count_v4" to (num(out, "rule_count_v4") ?: "?"),
+                "rule_count_v6" to (num(out, "rule_count_v6") ?: "?"),
+                "rule_sig_v4" to (flag(out, "rule_sig_v4") ?: "?"),
+                "rule_sig_v6" to (flag(out, "rule_sig_v6") ?: "?"),
+                "jump_count_v4" to (num(out, "jump_count_v4") ?: "?"),
+                "jump_count_v6" to (num(out, "jump_count_v6") ?: "?"),
+                "jump_sig_v4" to (flag(out, "jump_sig_v4") ?: "?"),
+                "jump_sig_v6" to (flag(out, "jump_sig_v6") ?: "?"),
+                "snapshot_read_v4" to (snapshotRead4 ?: "?"),
+                "snapshot_read_v6" to (snapshotRead6 ?: "?"),
                 "refs_out4" to (refsOut4 ?: "?"),
                 "refs_out6" to (refsOut6 ?: "?"),
+                "refs_any4" to (refsAny4 ?: "?"),
+                "refs_any6" to (refsAny6 ?: "?"),
                 "read_v4" to (read4 ?: "?"),
                 "read_v6" to (read6 ?: "?"),
                 "ttl_off" to offLine.ifEmpty { "-" },

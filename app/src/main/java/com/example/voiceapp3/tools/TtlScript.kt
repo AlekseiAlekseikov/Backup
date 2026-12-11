@@ -176,6 +176,7 @@ OUR=@OUR_CHAIN@
 LEGACY=@LEGACY_CHAIN@
 # Метка владения: поколение операции приходит из production (стабильно в пределах применения).
 OWN_GEN=@OWN_GEN@
+APPLY_GEN=@APPLY_GEN@
 RULE4='@RULE_V4@'
 RULE6='@RULE_V6@'
 echo '=== TTL_SCRIPT start enable='${D}ENABLE' chain='${D}OUR' ==='
@@ -243,7 +244,7 @@ _gen_ok || exit 90
 # стоял только перед `-N`, а `-A`/`-F`/`-X` пробы уходили при любом поколении: поздний скрипт
 # создавал и удалял пробную цепь после смены поколения. Guard — перед КАЖДОЙ из четырёх.
 _gen_ok || exit 90
-if iptables -t mangle -N VAPP_TTLPROBE 2>/dev/null; then
+if iptables -w 5 -t mangle -N VAPP_TTLPROBE 2>/dev/null; then
   _gen_ok || exit 90
   if iptables -w 5 -t mangle -A VAPP_TTLPROBE -m comment --comment "${D}OWN_TAG" -j RETURN 2>/dev/null; then
     COMMENT_OK=1
@@ -285,13 +286,14 @@ if [ "${D}COMMENT_OK" = "0" ] && [ -n "${D}OUR" ] && [ "${D}OUR" != "${D}LEGACY"
   if [ "${D}NAMED_OWN_V4" = "1" ] || [ "${D}NAMED_OWN_V6" = "1" ]; then NAMED_OWN=1; fi
 fi
 echo "TTL_IDENTITY comment_supported=${D}COMMENT_OK registry_unknown=${D}REGISTRY_UNKNOWN " \
-  "named_ownership=${D}NAMED_OWN named_v4=${D}NAMED_OWN_V4 named_v6=${D}NAMED_OWN_V6 chain=${D}OUR"
+  "named_ownership=${D}NAMED_OWN named_v4=${D}NAMED_OWN_V4 named_v6=${D}NAMED_OWN_V6 " \
+  "chain=${D}OUR token_id=${D}OWN_GEN apply_gen=${D}APPLY_GEN"
 
 # ---------- владение: точные сравнения, а не подстроки ----------
 # Спецификации переходов POSTROUTING, у которых target — ТОЧНО наше имя.
 # Сравнивается токен после "-j": "-j VAPP_TTL_OTHER" НЕ совпадает.
 jump_specs() {
-  ${D}1 -t mangle -S POSTROUTING 2>/dev/null | awk -v our="${D}OUR" '
+  ${D}1 -w 5 -t mangle -S POSTROUTING 2>/dev/null | awk -v our="${D}OUR" '
     /^-A POSTROUTING / {
       spec = substr(${D}0, 16)
       n = split(spec, a, " ")
@@ -299,7 +301,7 @@ jump_specs() {
     }'
 }
 jump_count() {
-  if ! ${D}1 -t mangle -S POSTROUTING >/dev/null 2>&1; then echo -1; return; fi
+  if ! ${D}1 -w 5 -t mangle -S POSTROUTING >/dev/null 2>&1; then echo -1; return; fi
   jump_specs ${D}1 | wc -l | tr -d ' '
 }
 
@@ -311,7 +313,7 @@ jump_count() {
 # `__READ_FAILED__` — прочитать таблицу не удалось (это НЕ «ссылок нет»).
 ref_specs() {
   r_tool=${D}1
-  if ! r_out=${D}(${D}r_tool -t mangle -S 2>/dev/null); then echo "__READ_FAILED__"; return 0; fi
+  if ! r_out=${D}(${D}r_tool -w 5 -t mangle -S 2>/dev/null); then echo "__READ_FAILED__"; return 0; fi
   printf '%s\n' "${D}r_out" | awk -v our="${D}OUR" '
     /^-A / {
       chain = ${D}2
@@ -337,6 +339,69 @@ ref_other_count() {
     ${D}0 == "" { next }
     { if (${D}1 == "POSTROUTING" && ${D}3 == want_spec) next; c++ }
     END { print c + 0 }'
+}
+
+# Подпись для диагностики. Сами спецификации правил никогда не выводятся в logcat.
+# SHA-256 используется, если доступен; на минимальных образах fallback — POSIX cksum.
+rule_signature() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum 2>/dev/null | awk 'NR==1 { print $1; exit }'
+  elif command -v cksum >/dev/null 2>&1; then
+    cksum 2>/dev/null | awk 'NR==1 { print $1 "_" $2; exit }'
+  else
+    echo unavailable
+  fi
+}
+
+# Итоговый readback одного семейства: число и хеш точных сериализованных правил,
+# число/хеш jump-спецификаций и ссылки из всей mangle-таблицы. Содержимое не раскрывается.
+readback_fields() {
+  rb_tool=${D}1; rb_family=${D}2
+  if ! rb_out=${D}(${D}rb_tool -w 5 -t mangle -S 2>/dev/null); then
+    echo "snapshot_read_${D}rb_family=failed rule_count_${D}rb_family=-1 rule_sig_${D}rb_family=unknown " \
+      "jump_count_${D}rb_family=-1 jump_sig_${D}rb_family=unknown refs_out_${D}rb_family=-1 refs_any_${D}rb_family=-1"
+    return
+  fi
+  rb_rules=${D}(printf '%s\n' "${D}rb_out" | awk -v chain="${D}OUR" \
+    '$1=="-A" && $2==chain {print}')
+  rb_rule_count=${D}(printf '%s\n' "${D}rb_rules" | awk 'NF {n++} END {print n+0}')
+  rb_rule_sig=${D}(printf '%s' "${D}rb_rules" | rule_signature)
+  rb_jumps=${D}(printf '%s\n' "${D}rb_out" | awk -v our="${D}OUR" '
+    /^-A POSTROUTING / {
+      spec=substr(${D}0,16); n=split(spec,a," ")
+      for(i=1;i<n;i++) if(a[i]=="-j" && a[i+1]==our) {print spec; next}
+    }')
+  rb_jump_count=${D}(printf '%s\n' "${D}rb_jumps" | awk 'NF {n++} END {print n+0}')
+  rb_jump_sig=${D}(printf '%s' "${D}rb_jumps" | rule_signature)
+  rb_refs=${D}(printf '%s\n' "${D}rb_out" | awk -v our="${D}OUR" -v want_spec="${D}EXPECTED_JUMP" '
+    /^-A / {
+      chain=${D}2; spec=substr(${D}0,index(${D}0,${D}3)); n=split(spec,a," "); target=""
+      for(i=1;i<n;i++) if((a[i]=="-j" || a[i]=="-g") && a[i+1]==our) {target=a[i];break}
+      if(target!="") {
+        any++
+        if(!(chain=="POSTROUTING" && target=="-j" && spec==want_spec)) other++
+      }
+    }
+    END {print other+0, any+0}')
+  set -- ${D}rb_refs
+  echo "snapshot_read_${D}rb_family=ok rule_count_${D}rb_family=${D}rb_rule_count rule_sig_${D}rb_family=${D}rb_rule_sig " \
+    "jump_count_${D}rb_family=${D}rb_jump_count jump_sig_${D}rb_family=${D}rb_jump_sig " \
+    "refs_out_${D}rb_family=${D}1 refs_any_${D}rb_family=${D}2"
+}
+
+
+ownership_trace_fields() {
+  ot_family=${D}1; ot_state=${D}2
+  case "${D}ot_state" in
+    ours)       ot_owner=owned; ot_basis=registry_marker_exact_rule; ot_reason=verified_exact_marker_rule ;;
+    ours_named) ot_owner=owned; ot_basis=device_creation_marker_exact_rule; ot_reason=verified_named_fallback ;;
+    absent)     ot_owner=absent; ot_basis=none; ot_reason=chain_absent ;;
+    empty)      ot_owner=keep; ot_basis=none; ot_reason=empty_chain_origin_unproven ;;
+    unproven)   ot_owner=keep; ot_basis=none; ot_reason=ownership_unproven ;;
+    collision)  ot_owner=keep; ot_basis=none; ot_reason=rule_count_or_exact_signature_mismatch ;;
+    *)          ot_owner=unknown; ot_basis=none; ot_reason=read_failed ;;
+  esac
+  echo "owner_${D}ot_family=${D}ot_owner owner_basis_${D}ot_family=${D}ot_basis owner_reason_${D}ot_family=${D}ot_reason"
 }
 
 # iter50 §5.1: `-D` требует ОТДЕЛЬНЫЕ argv. Цикл по строкам с IFS=<newline> давал
@@ -376,6 +441,32 @@ del_jump() {
   ${D}d_tool -w 5 -t mangle -D POSTROUTING "${D}@"
 }
 
+# Удаляет ровно один наш comment marker из сериализованной строки iptables -S.
+# iptables-save/-S канонизирует comment как --comment "<value>" даже если при -A
+# аргумент был передан без кавычек. Раньше ниже снимался только некавыченный вид, поэтому
+# собственное правило с правильным token/TTL на живом устройстве выглядело как collision.
+# Разрешены только точные значения marker (без префиксных/суффиксных совпадений); после
+# удаления оставшееся тело всё равно обязано ТОЧНО совпасть с RULE4/RULE6.
+strip_owned_marker() {
+  _som_body=${D}1
+  _som_count=${D}(printf '%s\n' "${D}_som_body" | awk -v tag="${D}OWN_TAG" '
+    {
+      for (i=1; i<=NF-3; i++)
+        if (${D}i=="-m" && ${D}(i+1)=="comment" && ${D}(i+2)=="--comment") {
+          v=${D}(i+3)
+          if (v==tag || v=="\"" tag "\"" || v=="\047" tag "\047") n++
+        }
+    }
+    END { print n+0 }')
+  [ "${D}_som_count" = "1" ] || return 1
+  _som_norm=${D}(printf '%s\n' "${D}_som_body" | sed \
+    -e "s/-m comment --comment \"${D}OWN_TAG\" //" \
+    -e "s/-m comment --comment '${D}OWN_TAG' //" \
+    -e "s/-m comment --comment ${D}OWN_TAG //")
+  case "${D}_som_norm" in *"${D}OWN_TAG"*) return 1 ;; esac
+  printf '%s\n' "${D}_som_norm"
+}
+
 # Состояние нашей цепочки: absent | empty | ours | collision | unknown.
 # unknown — прочитать нельзя (нет бинарника/прав/lock): это НЕ «правил нет».
 chain_state() {
@@ -383,8 +474,8 @@ chain_state() {
   # iter59 §6: «своя по имени» проверяется ТОЛЬКО для того семейства, чью таблицу читаем.
   nown=${D}NAMED_OWN_V4
   case "${D}tool" in ip6tables) nown=${D}NAMED_OWN_V6 ;; esac
-  if ! out=${D}(${D}tool -t mangle -S "${D}OUR" 2>/dev/null); then
-    if ${D}tool -t mangle -S >/dev/null 2>&1; then echo absent; else echo unknown; fi
+  if ! out=${D}(${D}tool -w 5 -t mangle -S "${D}OUR" 2>/dev/null); then
+    if ${D}tool -w 5 -t mangle -S >/dev/null 2>&1; then echo absent; else echo unknown; fi
     return
   fi
   n=${D}(printf '%s\n' "${D}out" | grep -c '^-A ')
@@ -407,12 +498,14 @@ chain_state() {
           echo unproven; return
         fi ;;
     esac
-    body=${D}(printf '%s\n' "${D}body" | sed "s/-m comment --comment ${D}OWN_TAG //")
+    # Верифицируем marker как отдельное значение и нормализуем оба допустимых вида
+    # сериализации (`tag` и `"tag"`). Остаток обязан быть точным ожидаемым телом.
+    owned_body=${D}(strip_owned_marker "${D}body") || { echo collision; return; }
     # Владение — по МАРКЕРУ в самом правиле (см. OWN_TAG): имя цепи и содержимое могли
     # совпасть у чужой цепи, поэтому «наши» мы называем только помеченное. Ссылки (в том числе
     # `-g` и из других цепей) проверяются ОТДЕЛЬНО и ДО удаления (ref_other_count/TTL_REF_KEEP):
     # цепочка может быть нашей, но нужной чужой цепи — тогда её нельзя ни чистить, ни удалять.
-    if [ "${D}body" = "${D}want" ]; then echo ours; return; fi
+    if [ "${D}owned_body" = "${D}want" ]; then echo ours; return; fi
   fi
   echo collision
 }
@@ -421,8 +514,8 @@ chain_state() {
 # При отказе чтения — -1 (неизвестно), а не 0.
 count_ttl_rules() {
   tool=${D}1; pat=${D}2
-  if ! ${D}tool -t mangle -S POSTROUTING >/dev/null 2>&1; then echo -1; return; fi
-  ${D}tool -t mangle -S POSTROUTING 2>/dev/null | grep -c "${D}pat"
+  if ! ${D}tool -w 5 -t mangle -S POSTROUTING >/dev/null 2>&1; then echo -1; return; fi
+  ${D}tool -w 5 -t mangle -S POSTROUTING 2>/dev/null | grep -c "${D}pat"
 }
 
 # ---------- отчёт о чужом (read-only) ----------
@@ -444,9 +537,9 @@ legacy_chain_report() {
   _gen_ok || exit 90
   for lt in iptables ip6tables; do
     [ "${D}lt" = "ip6tables" ] && [ "${D}V6_SUPPORTED" != "1" ] && continue
-    lout=${D}(${D}lt -t mangle -S "${D}LEGACY" 2>/dev/null) || continue
+    lout=${D}(${D}lt -w 5 -t mangle -S "${D}LEGACY" 2>/dev/null) || continue
     ln=${D}(printf '%s\n' "${D}lout" | grep -c '^-A ')
-    lj=${D}(${D}lt -t mangle -S POSTROUTING 2>/dev/null | awk -v lg="${D}LEGACY" \
+    lj=${D}(${D}lt -w 5 -t mangle -S POSTROUTING 2>/dev/null | awk -v lg="${D}LEGACY" \
       '/^-A POSTROUTING / { for(i=1;i<=NF;i++) if(${D}i=="-j"||${D}i=="-g"){ if(${D}(i+1)==lg){c++; break} } } END{print c+0}')
     if [ "${D}ln" != "0" ] || [ "${D}lj" != "0" ]; then
       LEGACY_PRESENT=yes
@@ -458,26 +551,28 @@ legacy_chain_report() {
   return 0
 }
 
-report_foreign() {
-  if iptables -t mangle -S POSTROUTING >/dev/null 2>&1; then
-    iptables -t mangle -S POSTROUTING 2>/dev/null | grep 'ttl-set' | sed 's/^/TTL_FOREIGN v4 spec="/;s/${D}/"/'
-    if [ "${D}(chain_state iptables "${D}RULE4")" != "ours" ]; then
-      iptables -t mangle -S POSTROUTING 2>/dev/null | grep 'ttl-set' | grep -q . && \
-        echo "TTL_LEGACY v4 action=keep reason=ownership_unproven note=\"правило с ttl-set вне нашей доказанной цепочки ${D}OUR не снимается\""
-    fi
-  else
-    echo "TTL_FOREIGN v4 read=failed reason=iptables_S_failed"
+report_foreign_family() {
+  f_tool=${D}1; f_family=${D}2; f_pat=${D}3; f_rule=${D}4
+  if ! f_out=${D}(${D}f_tool -w 5 -t mangle -S POSTROUTING 2>/dev/null); then
+    echo "TTL_FOREIGN family=${D}f_family read=failed reason=iptables_S_failed"
+    return 0
   fi
+  f_rules=${D}(printf '%s\n' "${D}f_out" | grep "${D}f_pat")
+  f_count=${D}(printf '%s\n' "${D}f_rules" | grep -c . | tr -d ' ')
+  f_sig=${D}(printf '%s' "${D}f_rules" | rule_signature)
+  echo "TTL_FOREIGN family=${D}f_family read=ok rules=${D}f_count sig=${D}f_sig action=keep"
+  if [ "${D}f_count" != "0" ] && [ "${D}(chain_state "${D}f_tool" "${D}f_rule")" != "ours" ]; then
+    echo "TTL_LEGACY family=${D}f_family action=keep reason=ownership_unproven " \
+      "rules=${D}f_count sig=${D}f_sig chain=${D}OUR"
+  fi
+}
+
+report_foreign() {
+  report_foreign_family iptables v4 ttl-set "${D}RULE4"
   if [ "${D}V6_SUPPORTED" = "1" ]; then
-    if ip6tables -t mangle -S POSTROUTING >/dev/null 2>&1; then
-      ip6tables -t mangle -S POSTROUTING 2>/dev/null | grep 'hl-set' | sed 's/^/TTL_FOREIGN v6 spec="/;s/${D}/"/'
-      if [ "${D}(chain_state ip6tables "${D}RULE6")" != "ours" ]; then
-        ip6tables -t mangle -S POSTROUTING 2>/dev/null | grep 'hl-set' | grep -q . && \
-          echo "TTL_LEGACY v6 action=keep reason=ownership_unproven"
-      fi
-    else
-      echo "TTL_FOREIGN v6 read=failed reason=ip6tables_S_failed"
-    fi
+    report_foreign_family ip6tables v6 hl-set "${D}RULE6"
+  else
+    echo "TTL_FOREIGN family=v6 read=unsupported rules=0 sig=none action=keep"
   fi
   true
 }
@@ -711,6 +806,9 @@ elif [ "${D}ENABLE" = "1" ]; then
            [ "${D}mk_gen" = "${D}OWN_GEN" ] && \
            grep -q '^v4=created' "${D}OWNMARK" 2>/dev/null; then
           echo "TTL_OWNMARK write=ok path=${D}OWNMARK chain=${D}OUR gen=${D}OWN_GEN family=v4 readback=ok"
+          # Маркер доказан этим же запуском: следующий readback должен использовать основание
+          # `ours_named`, иначе свежесозданная немаркированная v4-цепь выглядела бы чужой.
+          if [ "${D}COMMENT_OK" = "0" ]; then NAMED_OWN_V4=1; NAMED_OWN=1; fi
         else
           echo "TTL_OWNMARK write=failed path=${D}OWNMARK rc=${D}rc_mark " \
             "readback_chain=${D}{mk_chain:-none} readback_gen=${D}{mk_gen:-none}"
@@ -798,6 +896,9 @@ elif [ "${D}ENABLE" = "1" ]; then
             printf 'v6=created\n' >> "${D}OWNMARK" 2>/dev/null
           if grep -q '^v6=created' "${D}OWNMARK" 2>/dev/null; then
             echo "TTL_OWNMARK write=ok path=${D}OWNMARK chain=${D}OUR family=v6 readback=ok"
+            # Симметрично v4: подтверждённая строка `v6=created` является локальным доказательством
+            # владения только для семейства v6; v4 не используется как свидетельство вместо неё.
+            if [ "${D}COMMENT_OK" = "0" ]; then NAMED_OWN_V6=1; NAMED_OWN=1; fi
           else
             # iter59 §6: симметрично v4 — неподтверждённый маркер останавливает проход, а
             # созданная этим проходом v6-цепь снимается (иначе она неуправляема), rc снятия
@@ -877,11 +978,11 @@ elif [ "${D}ENABLE" = "1" ]; then
         # является: другой процесс мог успеть вернуть правило.
         # iter55 §6.2: ФАКТИЧЕСКОЕ чтение, а не константа `absent`. Прежний код объявлял v4
         # отсутствующей без чтения: отказ `-X` при уже снятом переходе давал ложный ROLLED_BACK=yes.
-        iptables -t mangle -S >/dev/null 2>&1; RB_V4_RC=${D}?
+        iptables -w 5 -t mangle -S >/dev/null 2>&1; RB_V4_RC=${D}?
         RB_V4=${D}(chain_state iptables "${D}RULE4"); RB_J4=${D}(jump_count iptables)
         RB_V6=absent; RB_J6=0; RB_V6_RC=0
         [ "${D}V6_SUPPORTED" = "1" ] && {
-          ip6tables -t mangle -S >/dev/null 2>&1; RB_V6_RC=${D}?
+          ip6tables -w 5 -t mangle -S >/dev/null 2>&1; RB_V6_RC=${D}?
           RB_V6=${D}(chain_state ip6tables "${D}RULE6"); RB_J6=${D}(jump_count ip6tables); }
         echo "TTL_ROLLBACK_VERIFY v4_chain=${D}RB_V4 v4_jumps=${D}RB_J4 v4_read_rc=${D}RB_V4_RC " \
           "v6_chain=${D}RB_V6 v6_jumps=${D}RB_J6 v6_read_rc=${D}{RB_V6_RC:-n}"
@@ -955,14 +1056,25 @@ FOREIGN_V6=${D}ALL_V6
 # iter54 §6.1: «нашим» считается ТОЛЬКО помеченное состояние `ours` (метка = наш токен
 # установки). Немаркированная цепь даже с совпадающим телом — не наша: не трогаем.
 OWN_OK_V4=no
-[ "${D}CS2_V4" = "ours" ] && OWN_OK_V4=yes
+case "${D}CS2_V4" in ours|ours_named) OWN_OK_V4=yes ;; esac
 OWN_OK_V6=no
-[ "${D}CS2_V6" = "ours" ] && OWN_OK_V6=yes
+case "${D}CS2_V6" in ours|ours_named) OWN_OK_V6=yes ;; esac
 
 OWN_V4=0; [ "${D}OWN_OK_V4" = "yes" ] && OWN_V4=1; [ "${D}CS2_V4" = "unknown" ] && OWN_V4=-1
 OWN_V6=0; [ "${D}OWN_OK_V6" = "yes" ] && OWN_V6=1; [ "${D}CS2_V6" = "unknown" ] && OWN_V6=-1
 RULE_TTL=-1; [ "${D}OWN_V4" = "1" ] && RULE_TTL=65
 RULE_HL=-1; [ "${D}OWN_V6" = "1" ] && RULE_HL=65
+
+# Безопасная сигнатура фактического post-apply readback. В логи уходят только количества,
+# ownership decision, причины и хеши — сырые адреса/интерфейсы/правила не печатаются.
+READBACK_FIELDS_V4=${D}(readback_fields iptables v4)
+READBACK_FIELDS_V6="snapshot_read_v6=unsupported rule_count_v6=0 rule_sig_v6=none jump_count_v6=0 jump_sig_v6=none refs_out_v6=0 refs_any_v6=0"
+if [ "${D}V6_SUPPORTED" = "1" ]; then READBACK_FIELDS_V6=${D}(readback_fields ip6tables v6); fi
+OWNER_TRACE_V4=${D}(ownership_trace_fields v4 "${D}CS2_V4")
+OWNER_TRACE_V6=${D}(ownership_trace_fields v6 "${D}CS2_V6")
+echo "TTL_RULE_READBACK phase=final chain=${D}OUR token_id=${D}OWN_GEN apply_gen=${D}APPLY_GEN " \
+  "state_v4=${D}CS2_V4 state_v6=${D}CS2_V6 ${D}OWNER_TRACE_V4 ${D}OWNER_TRACE_V6 " \
+  "${D}READBACK_FIELDS_V4 ${D}READBACK_FIELDS_V6"
 
 # Точная проверка ON: одна наша цепочка, одно правило, один переход, его спецификация РАВНА
 # "-o <uplink> -j <OUR>". Никаких «счётчик ≥ 1» и «первый похожий переход».
@@ -1049,7 +1161,7 @@ else
 fi
 
 echo "TTL_CHECK: rule_v4=${D}{RULE_TTL:-none} rule_v6=${D}{RULE_HL:-none} real=UNKNOWN expected=65 src=${D}{SRC_IP:-unknown} dst=1.1.1.1 iface=${D}{UPLINK:-none} method=rules_not_wire reason=wire_not_measured jumps_v4=${D}J4 jumps_v6=${D}J6 chain_v4=${D}CS2_V4 chain_v6=${D}CS2_V6 ARROW ${D}VERDICT"
-echo "TTL_RESULT rule_v4=${D}{RULE_TTL:-none} rule_v6=${D}{RULE_HL:-none} verify_v4=${D}VERIFY_V4 verify_v6=${D}VERIFY_V6 wire_v4=not_measured enable=${D}ENABLE scoped=${D}SCOPED uplink=${D}{UPLINK:-none} variant=${D}VARIANT own_chain=${D}OUR foreign_v4=${D}FOREIGN_V4 foreign_v6=${D}FOREIGN_V6 chain_v4=${D}CS2_V4 chain_v6=${D}CS2_V6 read_v4=${D}READ_V4 read_v6=${D}{READ_V6} refs_out4=${D}REFS_OUT4 refs_any4=${D}REFS_ANY4 refs_out6=${D}REFS_OUT6 refs_any6=${D}REFS_ANY6"
+echo "TTL_RESULT rule_v4=${D}{RULE_TTL:-none} rule_v6=${D}{RULE_HL:-none} verify_v4=${D}VERIFY_V4 verify_v6=${D}VERIFY_V6 wire_v4=not_measured enable=${D}ENABLE scoped=${D}SCOPED uplink=${D}{UPLINK:-none} variant=${D}VARIANT own_chain=${D}OUR own_token=${D}OWN_GEN apply_gen=${D}APPLY_GEN foreign_v4=${D}FOREIGN_V4 foreign_v6=${D}FOREIGN_V6 chain_v4=${D}CS2_V4 chain_v6=${D}CS2_V6 read_v4=${D}READ_V4 read_v6=${D}{READ_V6} refs_out4=${D}REFS_OUT4 refs_any4=${D}REFS_ANY4 refs_out6=${D}REFS_OUT6 refs_any6=${D}REFS_ANY6"
 echo '=== TTL_SCRIPT end ==='
 """.trimIndent()
             .replace("ARROW", "\u2192")
@@ -1058,6 +1170,7 @@ echo '=== TTL_SCRIPT end ==='
             .replace("@LEGACY_CHAIN@", safeLegacy)
             .replace("@REGISTRY_UNKNOWN@", if (registryUnknown) "1" else "0")
             .replace("@OWN_GEN@", safeGen)
+            .replace("@APPLY_GEN@", safeGuard.ifEmpty { "none" })
             .replace("@RULE_V4@", RULE_V4)
             .replace("@RULE_V6@", RULE_V6)
     }

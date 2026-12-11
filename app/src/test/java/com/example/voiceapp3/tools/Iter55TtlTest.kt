@@ -62,6 +62,8 @@ class Iter55TtlTest {
             has(on, "TTL_OWNMARK write=ok"))
         // Правило СОЗДАНО (иначе «рабочий TTL» превращается в вечный отказ) и помечено в отчёте.
         assertTrue("правило создано: $on", has(on, "TTL_ADD family=v4 chain=VAPP_TTL_abcd1234"))
+        assertTrue("маркер создания доказывает readback без comment: $on",
+            has(on, "VERIFY_V4=OK") && has(on, "VERIFY_V6=OK") && has(on, "SCOPED_OK"))
         assertTrue("цепь и переход реально есть: ${st.rules("iptables")}",
             st.rules("iptables").any { it.startsWith("VAPP_TTL_abcd1234 ") } &&
                 st.rules("iptables").any { it.contains("-j VAPP_TTL_abcd1234") })

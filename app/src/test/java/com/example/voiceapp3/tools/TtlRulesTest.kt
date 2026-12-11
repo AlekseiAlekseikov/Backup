@@ -80,5 +80,11 @@ class TtlRulesTest {
         val boot = TtlRules.bootLine(1, 1)
         assertTrue(boot, boot == "TTL_BOOT rules_restored=yes v4=1 v6=1 scoped=true")
         assertTrue(TtlRules.bootLine(0, 0).contains("rules_restored=no"))
+        assertEquals("a colliding rule count cannot prove restoration",
+            "TTL_BOOT rules_restored=no v4=1 v6=1 scoped=true",
+            TtlRules.bootLine(1, 1, verifiedOn = false))
+        assertEquals("readback proof can stand even when a fast count is stale",
+            "TTL_BOOT rules_restored=yes v4=0 v6=0 scoped=true",
+            TtlRules.bootLine(0, 0, verifiedOn = true))
     }
 }

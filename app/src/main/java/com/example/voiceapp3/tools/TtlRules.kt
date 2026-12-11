@@ -87,7 +87,11 @@ internal object TtlRules {
     /** Строка снятия правил (выключение). */
     fun offLine(v4: Int, v6: Int): String = "TTL_OFF v4=$v4 v6=$v6 result=${if (v4 == 0 && v6 == 0) "OK" else "FAILED"}"
 
-    /** При включённом тумблере восстанавливаем правила при загрузке (строка в лог). */
-    fun bootLine(v4: Int, v6: Int): String =
-        "TTL_BOOT rules_restored=${if (v4 > 0 && v6 > 0) "yes" else "no"} v4=$v4 v6=$v6 scoped=true"
+    /**
+     * Диагностика boot-прохода. Production передаёт [verifiedOn], полученный от фактического
+     * ownership/readback-парсера; счётчики-кандидаты не являются доказательством применения.
+     * Значение по умолчанию оставлено для старых чистых callers/tests.
+     */
+    fun bootLine(v4: Int, v6: Int, verifiedOn: Boolean = v4 > 0 && v6 > 0): String =
+        "TTL_BOOT rules_restored=${if (verifiedOn) "yes" else "no"} v4=$v4 v6=$v6 scoped=true"
 }
