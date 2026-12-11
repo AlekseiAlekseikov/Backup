@@ -184,8 +184,22 @@ class Iter59TtlTest {
         assertEquals("не отправлено — повтор делает вызывающий проход",
             TtlAttempt.Decision.STOP,
             TtlAttempt.decide(ScriptDelivery.DeliveryOutcome.NotSent("upload_incomplete"), noUplink, 1, 2))
-        assertEquals("лимит попыток соблюдается", TtlAttempt.Decision.STOP,
+        assertEquals("разрешён второй повтор", TtlAttempt.Decision.RETRY,
             TtlAttempt.decide(ScriptDelivery.DeliveryOutcome.Finished("op", 0), noUplink, 2, 2))
+        assertEquals("после двух повторов лимит соблюдается", TtlAttempt.Decision.STOP,
+            TtlAttempt.decide(ScriptDelivery.DeliveryOutcome.Finished("op", 0), noUplink, 3, 2))
+        assertEquals("успешный исход не зависит от номера попытки", TtlAttempt.Decision.DONE,
+            TtlAttempt.decide(ScriptDelivery.DeliveryOutcome.Finished("op", 0), applied, 3, 2))
+    }
+
+    @Test
+    fun retryBackoffIsExponentialAndCapped() {
+        assertEquals("первый повтор сохраняет исходную паузу 3 с", 3_000L,
+            TtlAttempt.retryDelayMs(1, 3_000L, 6_000L))
+        assertEquals("второй повтор ждёт 6 с", 6_000L,
+            TtlAttempt.retryDelayMs(2, 3_000L, 6_000L))
+        assertEquals("задержка ограничена сверху", 6_000L,
+            TtlAttempt.retryDelayMs(10, 3_000L, 6_000L))
     }
 
     @Test
@@ -193,6 +207,12 @@ class Iter59TtlTest {
         val src = File("app/src/main/java/com/example/voiceapp3/tools/NetworkTtl.kt").readText()
         assertTrue("решение о повторе — по типизированному исходу",
             src.contains("TtlAttempt.decide(current, output, attempt, TTL_UPLINK_RETRIES)"))
+        assertTrue("повтор использует вычисляемый экспоненциальный backoff",
+            src.contains("TtlAttempt.retryDelayMs(") && src.contains("Thread.sleep(pauseMs)"))
+        assertTrue("первая пауза сохраняет 3 с",
+            src.contains("TTL_UPLINK_RETRY_BASE_MS = 3_000L"))
+        assertTrue("максимальная пауза ограничена 6 с",
+            src.contains("TTL_UPLINK_RETRY_MAX_MS = 6_000L"))
         assertFalse("повтор больше не идёт через Pair (executeScript)",
             Regex("AdbClient\\.executeScript\\(\\s*\"ttl_script\"").containsMatchIn(src))
         // iter60 §4: identity записывается вместе с поколением намерения владельца.

@@ -37,14 +37,40 @@ internal object TtlAttempt {
      * Повтор оправдан только когда доказано, что скрипт завершился (`Finished`) и сам сообщил
      * `no_uplink` (то есть гарантированно ничего не изменил). Любой другой случай останавливает
      * попытки: «не отправлено» повторит вызывающий проход, «неизвестно» требует readback.
+     *
+     * [retryAttempt] — номер следующего повтора, начиная с 1; [maxRetries] не включает исходный
+     * запуск. Поэтому при двух разрешённых повторах вызовы 1 и 2 дают RETRY, а 3 — STOP.
      */
-    fun decide(outcome: ScriptDelivery.DeliveryOutcome, out: String, attempt: Int, max: Int): Decision {
-        if (attempt >= max) return Decision.STOP
-        return when (outcome) {
-            is ScriptDelivery.DeliveryOutcome.Finished ->
-                if (isNoUplink(out)) Decision.RETRY else Decision.DONE
+    fun decide(
+        outcome: ScriptDelivery.DeliveryOutcome,
+        out: String,
+        retryAttempt: Int,
+        maxRetries: Int,
+    ): Decision = when (outcome) {
+        is ScriptDelivery.DeliveryOutcome.Finished -> when {
+            !isNoUplink(out) -> Decision.DONE
+            retryAttempt in 1..maxRetries -> Decision.RETRY
             else -> Decision.STOP
         }
+        else -> Decision.STOP
+    }
+
+    /**
+     * Bounded exponential backoff; retry #1 waits [baseDelayMs], then each retry doubles it.
+     * The cap also prevents overflow and unbounded sleep if the retry budget grows later.
+     */
+    fun retryDelayMs(retryAttempt: Int, baseDelayMs: Long, maxDelayMs: Long): Long {
+        require(retryAttempt >= 1) { "retryAttempt is 1-based" }
+        require(baseDelayMs > 0L && maxDelayMs >= baseDelayMs) { "invalid retry delay bounds" }
+        var delay = baseDelayMs
+        repeat(retryAttempt - 1) {
+            if (delay >= maxDelayMs || delay > maxDelayMs / 2L) {
+                delay = maxDelayMs
+            } else {
+                delay *= 2L
+            }
+        }
+        return delay
     }
 
     /** Скрипт TTL печатает `TTL_TRY variant=none scope="" reason=no_uplink`. */

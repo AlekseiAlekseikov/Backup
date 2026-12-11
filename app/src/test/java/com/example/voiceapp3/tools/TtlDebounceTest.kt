@@ -49,9 +49,15 @@ class TtlDebounceTest {
     fun uplinkRetryOnNoUplink() {
         val s = netTtl()
         assertTrue("нужно 2 повтора детекта", s.contains("TTL_UPLINK_RETRIES = 2"))
-        assertTrue("пауза 3 с", s.contains("TTL_UPLINK_RETRY_PAUSE_MS = 3_000L"))
-        assertTrue("повтор только для ON",
-            s.contains("if (enabled) {") && s.contains("while (attempt <= TTL_UPLINK_RETRIES && isNoUplink(output))"))
+        assertTrue("база backoff — 3 с", s.contains("TTL_UPLINK_RETRY_BASE_MS = 3_000L"))
+        assertTrue("backoff ограничен 6 с", s.contains("TTL_UPLINK_RETRY_MAX_MS = 6_000L"))
+        val retryBlock = s.substringAfter("var lastFinishedPath = prep.evidencePath")
+            .substringBefore("markAttempt(lastFinishedPath, want, desire.generation, TtlState.Phase.TERMINAL")
+        assertTrue("повтор только для ON", retryBlock.contains("if (want) {"))
+        assertTrue("повтор зависит от типизированного исхода",
+            retryBlock.contains("TtlAttempt.decide(current, output, attempt, TTL_UPLINK_RETRIES)"))
+        assertTrue("задержка вычисляется по экспоненциальному backoff",
+            retryBlock.contains("TtlAttempt.retryDelayMs(") && retryBlock.contains("Thread.sleep(pauseMs)"))
         // Детект причины: обе формы строки из лога 09.11.
         assertTrue(NetworkTtl.isNoUplink("TTL_TRY variant=none scope=\"\" v4=0 v6=0 reason=no_uplink"))
         assertTrue(NetworkTtl.isNoUplink("uplink=none v4=0 v6=0"))

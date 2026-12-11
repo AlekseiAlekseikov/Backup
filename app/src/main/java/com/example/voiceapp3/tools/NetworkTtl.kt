@@ -225,9 +225,10 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
 
     @Volatile private var ttlLastRunAtMs: Long = 0L
 
-    /** iter33o §2.2 — повторы детекта uplink (только для ON), пауза 3 с. */
+    /** iter33o §2.2 — повторы детекта uplink (только для ON), с экспоненциальной паузой. */
     internal const val TTL_UPLINK_RETRIES = 2
-    internal const val TTL_UPLINK_RETRY_PAUSE_MS = 3_000L
+    internal const val TTL_UPLINK_RETRY_BASE_MS = 3_000L
+    internal const val TTL_UPLINK_RETRY_MAX_MS = 6_000L
 
     /** Причина отказа TTL именно «нет uplink» — единственный случай, когда повторяем детект. */
     internal fun isNoUplink(output: String): Boolean =
@@ -479,10 +480,13 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
             while (TtlAttempt.decide(current, output, attempt, TTL_UPLINK_RETRIES) ==
                 TtlAttempt.Decision.RETRY
             ) {
+                val pauseMs = TtlAttempt.retryDelayMs(
+                    attempt, TTL_UPLINK_RETRY_BASE_MS, TTL_UPLINK_RETRY_MAX_MS
+                )
                 AppLog.i(TAG, "TTL_UPLINK_RETRY attempt=$attempt/$TTL_UPLINK_RETRIES " +
-                    "reason=no_uplink pause_ms=$TTL_UPLINK_RETRY_PAUSE_MS source=$source " +
+                    "reason=no_uplink pause_ms=$pauseMs source=$source " +
                     "(скрипт доказанно завершён без применения: правила не менялись)")
-                runCatching { Thread.sleep(TTL_UPLINK_RETRY_PAUSE_MS) }
+                runCatching { Thread.sleep(pauseMs) }
                 // iter61 §4.4: у КАЖДОЙ повторной попытки своя identity и СВОИ фазы.
                 val nextPrep = ScriptDelivery.prepare("ttl_script", script)
                 if (!recordAttempt(nextPrep.evidencePath, want, desire.generation)) {
