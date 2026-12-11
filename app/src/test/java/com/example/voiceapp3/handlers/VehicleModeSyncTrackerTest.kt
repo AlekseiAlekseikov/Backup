@@ -1,0 +1,267 @@
+package com.example.voiceapp3.handlers
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class VehicleModeSyncTrackerTest {
+    private val driveProperty = 0x214020D5
+    private val recupProperty = 0x2140A6F3
+    private val grace = VehicleModeSyncTracker.DEFAULT_APP_WRITE_GRACE_NANOS
+
+    @Test
+    fun validExternalDriveAndRecupChangesWinBothParkedAndMoving() {
+        val contexts = listOf("stationary", "moving")
+        for (motionContext in contexts) {
+            val drive = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+            val driveResult = drive.observe(
+                propertyId = driveProperty,
+                rawValue = 570_491_137,
+                decodedMode = "eco",
+                storedMode = "comfort",
+                eventTimestampNanos = 100L,
+                observedAtNanos = 110L,
+            )
+            assertEquals("motion is diagnostic context only: $motionContext",
+                VehicleModeSyncTracker.Action.APPLY_VHAL, driveResult.action)
+            assertEquals("external_vhal", driveResult.origin)
+
+            val recup = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+            val recupResult = recup.observe(
+                propertyId = recupProperty,
+                rawValue = 537_003_267,
+                decodedMode = "strong",
+                storedMode = "medium",
+                eventTimestampNanos = 120L,
+                observedAtNanos = 130L,
+            )
+            assertEquals("motion is diagnostic context only: $motionContext",
+                VehicleModeSyncTracker.Action.APPLY_VHAL, recupResult.action)
+        }
+    }
+
+    @Test
+    fun onChangeCallbackAndPollingFallbackBothAdoptFreshFacts() {
+        val callbackTracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        val callback = callbackTracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_139,
+            decodedMode = "sport",
+            storedMode = "comfort",
+            eventTimestampNanos = 1_000L,
+            observedAtNanos = 1_010L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, callback.action)
+
+        // No event timestamp represents a poll: this catches a missed callback edge.
+        val pollTracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        val poll = pollTracker.observe(
+            propertyId = recupProperty,
+            rawValue = 537_003_265,
+            decodedMode = "weak",
+            storedMode = "medium",
+            eventTimestampNanos = null,
+            observedAtNanos = 2_000L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, poll.action)
+        assertEquals("fresh_vhal_value", poll.reason)
+    }
+
+    @Test
+    fun callbackReadbackUsesItsOwnSampleTimeAndKeepsEventOrderingEvidence() {
+        val staleCallbackTracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        staleCallbackTracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_138,
+            decodedMode = "comfort",
+            storedMode = "comfort",
+            eventTimestampNanos = 100L,
+            observedAtNanos = 110L,
+        )
+        val currentReadback = staleCallbackTracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_139,
+            decodedMode = "sport",
+            storedMode = "comfort",
+            eventTimestampNanos = 90L,
+            observedAtNanos = 200L,
+            candidateTimestampNanos = 190L,
+        )
+        assertEquals("a fresh readback must not inherit an older callback sample time",
+            VehicleModeSyncTracker.Action.APPLY_VHAL, currentReadback.action)
+
+        val appRaceTracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        appRaceTracker.recordAppIntent(driveProperty, 570_491_137, "eco", issuedAtNanos = 120L)
+        val newerExternalEvent = appRaceTracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_139,
+            decodedMode = "sport",
+            storedMode = "eco",
+            eventTimestampNanos = 150L,
+            observedAtNanos = 200L,
+            candidateTimestampNanos = 190L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, newerExternalEvent.action)
+        assertEquals("newer_vhal_event_beats_app_intent", newerExternalEvent.reason)
+    }
+
+    @Test
+    fun unavailableOrUnknownVhalValueRetainsPreviouslySavedMode() {
+        var stored = "sport"
+        val tracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+
+        val unavailable = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = null,
+            decodedMode = null,
+            storedMode = stored,
+            eventTimestampNanos = null,
+            observedAtNanos = 1_000L,
+        )
+        stored = persistIfAuthoritative(stored, "eco", unavailable)
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_INVALID, unavailable.action)
+        assertEquals("sport", stored)
+
+        val unknown = tracker.observe(
+            propertyId = recupProperty,
+            rawValue = 537_999_999,
+            decodedMode = null,
+            storedMode = "medium",
+            eventTimestampNanos = 1_100L,
+            observedAtNanos = 1_110L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_INVALID, unknown.action)
+        assertEquals("sport", stored)
+    }
+
+    @Test
+    fun oldReadbackCannotUndoAnAppWriteButANewerSystemEdgeWins() {
+        val tracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        tracker.recordAppIntent(driveProperty, 570_491_137, "eco", issuedAtNanos = 100L)
+        val writePending = tracker.completeAppWrite(
+            propertyId = driveProperty,
+            expectedRawValue = 570_491_137,
+            writeAccepted = true,
+            readbackRawValue = null,
+            observedAtNanos = 110L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_APP_WRITE_PENDING, writePending.action)
+
+        val oldPoll = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_138,
+            decodedMode = "comfort",
+            storedMode = "eco",
+            eventTimestampNanos = null,
+            observedAtNanos = 200L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_APP_WRITE_PENDING, oldPoll.action)
+
+        val newerExternalEdge = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_139,
+            decodedMode = "sport",
+            storedMode = "eco",
+            eventTimestampNanos = 250L,
+            observedAtNanos = 260L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, newerExternalEdge.action)
+        assertEquals("newer_vhal_event_beats_app_intent", newerExternalEdge.reason)
+        assertEquals("external_vhal", newerExternalEdge.origin)
+    }
+
+    @Test
+    fun matchingAppReadbackClearsIntentWithoutCreatingAReverseWriteLoop() {
+        val tracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        tracker.recordAppIntent(recupProperty, 537_003_267, "strong", issuedAtNanos = 100L)
+        val confirmation = tracker.completeAppWrite(
+            propertyId = recupProperty,
+            expectedRawValue = 537_003_267,
+            writeAccepted = true,
+            readbackRawValue = 537_003_267,
+            observedAtNanos = 110L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.APP_WRITE_CONFIRMED, confirmation.action)
+
+        val callbackEcho = tracker.observe(
+            propertyId = recupProperty,
+            rawValue = 537_003_267,
+            decodedMode = "strong",
+            storedMode = "strong",
+            eventTimestampNanos = 120L,
+            observedAtNanos = 130L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_UNCHANGED, callbackEcho.action)
+
+        val repeatedPoll = tracker.observe(
+            propertyId = recupProperty,
+            rawValue = 537_003_267,
+            decodedMode = "strong",
+            storedMode = "strong",
+            eventTimestampNanos = null,
+            observedAtNanos = 2_000L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_UNCHANGED, repeatedPoll.action)
+        assertFalse(repeatedPoll.action == VehicleModeSyncTracker.Action.APPLY_VHAL)
+    }
+
+    @Test
+    fun staleCallbackIsIgnoredAndAnUnsettledIntentExpiresToFreshVhalTruth() {
+        val tracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        val baseline = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_138,
+            decodedMode = "comfort",
+            storedMode = "comfort",
+            eventTimestampNanos = 90L,
+            observedAtNanos = 95L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_UNCHANGED, baseline.action)
+        tracker.recordAppIntent(driveProperty, 570_491_137, "eco", issuedAtNanos = 100L)
+
+        val stale = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_138,
+            decodedMode = "comfort",
+            storedMode = "eco",
+            eventTimestampNanos = 90L,
+            observedAtNanos = 200L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_STALE_CALLBACK, stale.action)
+
+        val afterGrace = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_138,
+            decodedMode = "comfort",
+            storedMode = "eco",
+            eventTimestampNanos = null,
+            observedAtNanos = 100L + grace,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, afterGrace.action)
+        assertEquals("external_vhal", afterGrace.origin)
+    }
+
+    @Test
+    fun freshVhalAfterProcessRestartBeatsPersistedButStaleAppSelection() {
+        // Process-local pending intent is intentionally absent after restart. Persisted prefs do not
+        // by themselves authorize a write back into the car; a valid live readback wins.
+        val restartedTracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        val result = restartedTracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_138,
+            decodedMode = "comfort",
+            storedMode = "eco",
+            eventTimestampNanos = null,
+            observedAtNanos = 10_000L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, result.action)
+        assertEquals("fresh_vhal_value", result.reason)
+    }
+
+    private fun persistIfAuthoritative(
+        stored: String,
+        candidate: String,
+        decision: VehicleModeSyncTracker.Decision,
+    ): String = if (decision.action == VehicleModeSyncTracker.Action.APPLY_VHAL) candidate else stored
+}

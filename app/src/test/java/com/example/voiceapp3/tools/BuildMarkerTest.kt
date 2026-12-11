@@ -6,21 +6,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * iter33p-fix2 — приёмка сборки: `BUILD: versionCode=61 versionName=1.0.61 commit=<X> ci_run=…`.
+ * Verifies the v1.0.73 build marker and the source of its commit identifier.
  *
- * Версия НЕ повышается: владелец подтвердил, что 1.0.61 не устанавливалась (REVIEW iter33p-fix1, «Дальше»).
- *
- * Тест проверяет то, что печатается в лог при старте: версию проекта и источник SHA.
- * В CI `GITHUB_SHA`/`GITHUB_RUN_ID` подставляются Actions, локально — маркер
- * `app/buildinfo.properties` либо честное `local`. `git rev-parse` не используется.
+ * In CI `GITHUB_SHA`/`GITHUB_RUN_ID` are provided by Actions; locally the checked-in
+ * `app/buildinfo.properties` marker or the honest `local` fallback is used. `git rev-parse` is not used.
  */
 class BuildMarkerTest {
 
     @Test
-    fun versionIs61() {
-        // iter66: версию 65 → 66 поднимает агент (доставка цепочки JIT, доказательства, факт после загрузки).
-        assertEquals("versionCode", 66, BuildConfig.VERSION_CODE)
-        assertEquals("versionName", "1.0.66", BuildConfig.VERSION_NAME)
+    fun versionIs73() {
+        assertEquals("versionCode", 73, BuildConfig.VERSION_CODE)
+        assertEquals("versionName", "1.0.73", BuildConfig.VERSION_NAME)
     }
 
     @Test

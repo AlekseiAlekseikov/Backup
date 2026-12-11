@@ -42,6 +42,9 @@ import com.example.voiceapp3.car.VehiclePropertyDumper
 import com.example.voiceapp3.car.VehiclePropertyHelper
 import com.example.voiceapp3.handlers.AcControlHandler
 import com.example.voiceapp3.handlers.VehicleModePreferences
+import com.example.voiceapp3.handlers.VehicleModeVhalEvent
+import com.example.voiceapp3.handlers.VehicleModeVhalObserver
+import com.example.voiceapp3.handlers.VehicleModeVhalUnavailable
 import com.example.voiceapp3.media.MediaSessionCoordinator
 import com.example.voiceapp3.tools.AppLog
 import com.example.voiceapp3.tools.AppPerformance
@@ -301,8 +304,6 @@ class VoiceAssistantService : Service() {
 
         audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         vehiclePropertyHelper = VehiclePropertyHelper(applicationContext)
-        requestVehicleModeRestore("service_start")
-        scheduleSettledVehicleModesRestore("service_start")
         startVehicleModeLiveSync()
 
         initMediaPlayer()
@@ -612,195 +613,104 @@ class VoiceAssistantService : Service() {
      */
     private var screenWakeReceiver: BroadcastReceiver? = null
 
-    /** Cancels short write-failure retries when a newer wake/sleep cycle supersedes them. */
-    private val vehicleModeRestoreRetryGeneration = java.util.concurrent.atomic.AtomicInteger(0)
-    /** Cancels delayed work only when the service is destroyed, never on a screen-cycle change. */
-    private val vehicleModeRestoreLifecycleGeneration = java.util.concurrent.atomic.AtomicInteger(0)
-    /** Independent periodic VHAL→prefs watcher; lifecycle screen-cycle changes do not cancel it. */
+    /** Independent callback + polling watcher for current system mode values. */
     private val vehicleModeLiveSyncGeneration = java.util.concurrent.atomic.AtomicInteger(0)
-    private val vehicleModeLiveSyncIntervalMs = 15_000L
-    /** Vehicle startup may overwrite an accepted VHAL write after SCREEN_ON; verify through settling. */
-    private val vehicleModeWakeRestoreDelaysMs = longArrayOf(2_000L, 8_000L, 25_000L, 60_000L)
-    /** Allow delayed VHAL readback to settle after a final mismatch is reapplied. */
-    private val vehicleModeFinalReadbackDelaysMs = longArrayOf(1_500L, 3_000L)
+    private val vehicleModeLiveSyncIntervalMs = 2_000L
+    @Volatile private var vehicleModeVhalObserver: VehicleModeVhalObserver? = null
 
-    /** Каденция синхронизации яркости (аналог watchdog-цикла APK, ~2.5 c). */
+    /** Existing cadence for brightness and settings watchdogs (unrelated to mode sync). */
     private val BRIGHTNESS_SYNC_MS = 60_000L
     private val SETTINGS_WATCHDOG_MS = 60_000L
 
-    private fun requestVehicleModeRestore(trigger: String) {
-        val generation = vehicleModeRestoreRetryGeneration.incrementAndGet()
-        val lifecycleGeneration = vehicleModeRestoreLifecycleGeneration.get()
-        if (!::vehiclePropertyHelper.isInitialized) {
-            AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger skipped=helper_not_initialized")
-            return
-        }
-        val app = applicationContext
-        val helper = vehiclePropertyHelper
-        BgWorker.post("VehicleMode.restore.$trigger") {
-            if (vehicleModeRestoreLifecycleGeneration.get() != lifecycleGeneration) {
-                AppLog.i(TAG, "vehicle_mode_restore trigger=$trigger skipped=service_lifecycle_changed")
-                return@post
-            }
-            val pending = runCatching { VehicleModePreferences.restoreSaved(app, helper, trigger) }
-                .getOrElse {
-                    AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger failed=${it.javaClass.simpleName}")
-                    return@post
-                }
-            scheduleVehicleModeRestoreRetry(app, helper, pending, trigger, attempt = 1, generation = generation)
-        }
-    }
-
     /**
-     * A successful setInt only means the VHAL accepted the write; a vehicle controller can reset
-     * either mode later in its wake/ignition sequence. Re-check both live values at bounded
-     * checkpoints and reapply mismatches from the latest saved owner preferences.
+     * ON_CHANGE is preferred when the HAL supports it; a lightweight 2-second VHAL poll remains
+     * active to cover unsupported/lost callback edges. Neither path is gated by vehicle motion.
      */
-    private fun scheduleSettledVehicleModesRestore(trigger: String) {
-        if (!::vehiclePropertyHelper.isInitialized) {
-            AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger skipped=helper_not_initialized")
-            return
-        }
-        if (trigger == "service_start") {
-            val power = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
-            if (power?.isInteractive != true) {
-                AppLog.i(TAG, "vehicle_mode_restore trigger=$trigger skipped=screen_not_interactive")
-                return
-            }
-        }
-
-        val lifecycleGeneration = vehicleModeRestoreLifecycleGeneration.get()
-        val app = applicationContext
-        val helper = vehiclePropertyHelper
-        val lastCheckpoint = vehicleModeWakeRestoreDelaysMs.lastIndex
-        vehicleModeWakeRestoreDelaysMs.forEachIndexed { checkpointIndex, delayMs ->
-            val scheduled = runCatching {
-                BgWorker.postDelayed("VehicleMode.wake.$trigger.${delayMs}ms", delayMs) {
-                    if (vehicleModeRestoreLifecycleGeneration.get() != lifecycleGeneration) {
-                        AppLog.i(TAG, "vehicle_mode_restore trigger=$trigger checkpoint_ms=$delayMs " +
-                            "skipped=service_lifecycle_changed")
-                        return@postDelayed
-                    }
-                    val report = runCatching {
-                        VehicleModePreferences.restoreModesAfterWake(app, helper, "$trigger+${delayMs}ms")
-                    }.getOrElse {
-                        AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger checkpoint_ms=$delayMs " +
-                            "failed=${it.javaClass.simpleName}")
-                        if (checkpointIndex == lastCheckpoint) {
-                            scheduleFinalVehicleModeReadback(
-                                app, helper, trigger, lifecycleGeneration, attemptIndex = 0,
-                            )
-                        }
-                        return@postDelayed
-                    }
-                    if (report.retryNeeded) {
-                        val pending = pendingVehicleModeLabels(report)
-                        val retryState = if (checkpointIndex < lastCheckpoint) {
-                            "next_checkpoint"
-                        } else {
-                            "final_readback_scheduled"
-                        }
-                        AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger checkpoint_ms=$delayMs " +
-                            "pending=$pending retry=$retryState")
-                        if (checkpointIndex == lastCheckpoint) {
-                            scheduleFinalVehicleModeReadback(
-                                app, helper, trigger, lifecycleGeneration, attemptIndex = 0,
-                            )
-                        }
-                    }
-                }
-            }.isSuccess
-            if (!scheduled) {
-                AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger checkpoint_ms=$delayMs schedule_failed")
-            }
-        }
-    }
-
-    private fun pendingVehicleModeLabels(report: VehicleModePreferences.RestoreReport): String =
-        listOfNotNull(
-            report.retryDrive?.let { "drive:$it" },
-            report.retryRecup?.let { "recup:$it" },
-        ).joinToString(",")
-
-    /** One or two delayed final readbacks catch VHAL writes that become visible asynchronously. */
-    private fun scheduleFinalVehicleModeReadback(
-        app: Context,
-        helper: VehiclePropertyHelper,
-        trigger: String,
-        lifecycleGeneration: Int,
-        attemptIndex: Int,
-    ) {
-        if (attemptIndex !in vehicleModeFinalReadbackDelaysMs.indices) return
-        val delayMs = vehicleModeFinalReadbackDelaysMs[attemptIndex]
-        val scheduled = runCatching {
-            BgWorker.postDelayed(
-                "VehicleMode.finalReadback.$trigger.${attemptIndex + 1}.${delayMs}ms",
-                delayMs,
-            ) {
-                if (vehicleModeRestoreLifecycleGeneration.get() != lifecycleGeneration) {
-                    AppLog.i(TAG, "vehicle_mode_restore trigger=$trigger final_readback=${attemptIndex + 1} " +
-                        "skipped=service_lifecycle_changed")
-                    return@postDelayed
-                }
-                val report = runCatching {
-                    VehicleModePreferences.restoreModesAfterWake(
-                        app, helper, "$trigger+final${attemptIndex + 1}+${delayMs}ms",
-                    )
-                }.getOrElse {
-                    AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger final_readback=${attemptIndex + 1} " +
-                        "failed=${it.javaClass.simpleName}")
-                    val nextAttempt = attemptIndex + 1
-                    if (nextAttempt < vehicleModeFinalReadbackDelaysMs.size) {
-                        scheduleFinalVehicleModeReadback(app, helper, trigger, lifecycleGeneration, nextAttempt)
-                    }
-                    return@postDelayed
-                }
-                if (report.retryNeeded) {
-                    val nextAttempt = attemptIndex + 1
-                    val retryState = if (nextAttempt < vehicleModeFinalReadbackDelaysMs.size) {
-                        "next_final_readback"
-                    } else {
-                        "exhausted"
-                    }
-                    AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger final_readback=${attemptIndex + 1} " +
-                        "pending=${pendingVehicleModeLabels(report)} retry=$retryState")
-                    if (nextAttempt < vehicleModeFinalReadbackDelaysMs.size) {
-                        scheduleFinalVehicleModeReadback(app, helper, trigger, lifecycleGeneration, nextAttempt)
-                    }
-                }
-            }
-        }.isSuccess
-        if (!scheduled) {
-            AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger final_readback=${attemptIndex + 1} " +
-                "schedule_failed")
-        }
-    }
-
-    /** Poll while the service is alive so system-menu mode changes are captured during a drive. */
     private fun startVehicleModeLiveSync() {
         val generation = vehicleModeLiveSyncGeneration.incrementAndGet()
-        AppLog.i(TAG, "vehicle_mode_sync action=start interval_ms=$vehicleModeLiveSyncIntervalMs")
-        scheduleVehicleModeLiveSync(generation)
+        if (!::vehiclePropertyHelper.isInitialized) {
+            AppLog.w(TAG, "vehicle_mode_sync result=skip reason=helper_not_initialized")
+            return
+        }
+        val app = applicationContext
+        val helper = vehiclePropertyHelper
+        AppLog.i(TAG, "vehicle_mode_sync action=start callback=on_change poll_interval_ms=" +
+            vehicleModeLiveSyncIntervalMs)
+        BgWorker.post("VehicleMode.watcher.start") {
+            if (vehicleModeLiveSyncGeneration.get() != generation) return@post
+            val observer = VehicleModeVhalObserver(
+                helper = helper,
+                onValue = { event: VehicleModeVhalEvent ->
+                    BgWorker.post("VehicleMode.callback.${event.propertyId}") {
+                        if (vehicleModeLiveSyncGeneration.get() == generation) {
+                            runCatching {
+                                VehicleModePreferences.syncModeEventFromVhal(
+                                    app, helper, event, trigger = "on_change",
+                                )
+                            }.onFailure {
+                                AppLog.w(TAG, "vehicle_mode_sync source=vhal_callback " +
+                                    "property_id=0x${event.propertyId.toString(16).uppercase()} " +
+                                    "result=skip reason=${it.javaClass.simpleName}")
+                            }
+                        }
+                    }
+                },
+                onUnavailable = { event: VehicleModeVhalUnavailable ->
+                    BgWorker.post("VehicleMode.callback.unavailable.${event.propertyId}") {
+                        if (vehicleModeLiveSyncGeneration.get() == generation) {
+                            runCatching {
+                                VehicleModePreferences.noteUnavailableVhalEvent(
+                                    helper, event, trigger = "on_change",
+                                )
+                            }.onFailure {
+                                AppLog.w(TAG, "vehicle_mode_sync source=vhal_callback " +
+                                    "property_id=${event.propertyId} result=skip " +
+                                    "reason=${it.javaClass.simpleName}")
+                            }
+                        }
+                    }
+                },
+            )
+            val registered = observer.start()
+            if (vehicleModeLiveSyncGeneration.get() == generation) {
+                vehicleModeVhalObserver = observer
+                AppLog.i(TAG, "vehicle_mode_sync callbacks_registered=" +
+                    registered.joinToString(",") { "0x${it.toString(16).uppercase()}" } +
+                    " polling_fallback_ms=$vehicleModeLiveSyncIntervalMs")
+                runCatching {
+                    VehicleModePreferences.syncLiveModesFromVhal(app, helper, "service_start")
+                }.onFailure {
+                    AppLog.w(TAG, "vehicle_mode_sync trigger=service_start " +
+                        "result=skip reason=${it.javaClass.simpleName}")
+                }
+                scheduleVehicleModeLiveSync(generation)
+            } else {
+                observer.stop()
+            }
+        }
     }
 
     private fun scheduleVehicleModeLiveSync(generation: Int) {
         if (vehicleModeLiveSyncGeneration.get() != generation) return
         val scheduled = runCatching {
             BgWorker.postDelayed("VehicleMode.liveSync", vehicleModeLiveSyncIntervalMs) {
-                if (vehicleModeLiveSyncGeneration.get() != generation) return@postDelayed
-                if (::vehiclePropertyHelper.isInitialized) {
-                    runCatching {
-                        VehicleModePreferences.syncLiveModesFromVhal(
-                            applicationContext, vehiclePropertyHelper, "periodic",
-                        )
-                    }.onFailure {
-                        AppLog.w(TAG, "vehicle_mode_sync trigger=periodic failed=${it.javaClass.simpleName}")
-                    }
-                } else {
-                    AppLog.w(TAG, "vehicle_mode_sync trigger=periodic skipped=helper_not_initialized")
-                }
                 if (vehicleModeLiveSyncGeneration.get() == generation) {
-                    scheduleVehicleModeLiveSync(generation)
+                    if (::vehiclePropertyHelper.isInitialized) {
+                        runCatching {
+                            VehicleModePreferences.syncLiveModesFromVhal(
+                                applicationContext, vehiclePropertyHelper, "periodic",
+                            )
+                        }.onFailure {
+                            AppLog.w(TAG, "vehicle_mode_sync trigger=periodic " +
+                                "result=skip reason=${it.javaClass.simpleName}")
+                        }
+                    } else {
+                        AppLog.w(TAG, "vehicle_mode_sync trigger=periodic " +
+                            "result=skip reason=helper_not_initialized")
+                    }
+                    if (vehicleModeLiveSyncGeneration.get() == generation) {
+                        scheduleVehicleModeLiveSync(generation)
+                    }
                 }
             }
         }.isSuccess
@@ -809,37 +719,24 @@ class VoiceAssistantService : Service() {
         }
     }
 
-    private fun scheduleVehicleModeRestoreRetry(
-        app: Context,
-        helper: VehiclePropertyHelper,
-        pending: VehicleModePreferences.RestoreReport,
-        trigger: String,
-        attempt: Int,
-        generation: Int,
-    ) {
-        if (!pending.retryNeeded) return
-        if (vehicleModeRestoreRetryGeneration.get() != generation) {
-            AppLog.i(TAG, "vehicle_mode_restore trigger=$trigger retry=$attempt skipped=restore_cycle_changed")
+    /** Immediate read on SCREEN_ON/USER_PRESENT; polling continues independently. */
+    private fun syncVehicleModesNow(trigger: String) {
+        if (!::vehiclePropertyHelper.isInitialized) {
+            AppLog.w(TAG, "vehicle_mode_sync trigger=$trigger result=skip reason=helper_not_initialized")
             return
         }
-        if (attempt > 2) {
-            AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger pending_drive=${pending.retryDrive} " +
-                "pending_recup=${pending.retryRecup} retries=2 exhausted")
-            return
-        }
-        BgWorker.postDelayed("VehicleMode.restoreRetry.$trigger.$attempt", 600L * attempt) {
-            if (vehicleModeRestoreRetryGeneration.get() != generation) {
-                AppLog.i(TAG, "vehicle_mode_restore trigger=$trigger retry=$attempt skipped=restore_cycle_changed")
-                return@postDelayed
+        val generation = vehicleModeLiveSyncGeneration.get()
+        val app = applicationContext
+        val helper = vehiclePropertyHelper
+        BgWorker.post("VehicleMode.sync.$trigger") {
+            if (vehicleModeLiveSyncGeneration.get() == generation) {
+                runCatching {
+                    VehicleModePreferences.syncLiveModesFromVhal(app, helper, trigger)
+                }.onFailure {
+                    AppLog.w(TAG, "vehicle_mode_sync trigger=$trigger " +
+                        "result=skip reason=${it.javaClass.simpleName}")
+                }
             }
-            val next = runCatching {
-                VehicleModePreferences.retryFailed(app, helper, pending.retryDrive, pending.retryRecup)
-            }.getOrElse {
-                AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger retry=$attempt " +
-                    "failed=${it.javaClass.simpleName}")
-                return@postDelayed
-            }
-            scheduleVehicleModeRestoreRetry(app, helper, next, trigger, attempt + 1, generation)
         }
     }
 
@@ -850,15 +747,9 @@ class VoiceAssistantService : Service() {
                 when (intent.action) {
                     Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
                         launchIfWakeEnabled()
-                        if (intent.action == Intent.ACTION_SCREEN_ON) {
-                            requestVehicleModeRestore("screen_on")
-                            scheduleSettledVehicleModesRestore("screen_on")
-                        } else {
-                            // USER_PRESENT may arrive after the VHAL is fully awake; cancel earlier
-                            // short retries and restart both mode checkpoints from this later edge.
-                            vehicleModeRestoreRetryGeneration.incrementAndGet()
-                            scheduleSettledVehicleModesRestore("user_present")
-                        }
+                        syncVehicleModesNow(
+                            if (intent.action == Intent.ACTION_SCREEN_ON) "screen_on" else "user_present",
+                        )
                         /* Stage CXT-2: восстановление яркости после
                            пробуждения — порт w0.m.w: применяется корзина
                            текущего режима (день/ночь). До включённого
@@ -875,8 +766,6 @@ class VoiceAssistantService : Service() {
                         }
                     }
                     Intent.ACTION_SCREEN_OFF -> {
-                        // Cancel short write retries, but do not cancel independent VHAL readback checks.
-                        vehicleModeRestoreRetryGeneration.incrementAndGet()
                         /* Порт w0.m.z: перед уходом экрана в сон снимаем
                            текущий уровень в корзину режима. */
                         runCatching { ScreenBrightness.captureLevel(this@VoiceAssistantService) }
@@ -1955,9 +1844,9 @@ class VoiceAssistantService : Service() {
      * вход не отпускает — за это отвечает MicPump.stop().
      */
     private fun cleanup() {
-        vehicleModeRestoreRetryGeneration.incrementAndGet()
-        vehicleModeRestoreLifecycleGeneration.incrementAndGet()
         vehicleModeLiveSyncGeneration.incrementAndGet()
+        runCatching { vehicleModeVhalObserver?.stop() }
+        vehicleModeVhalObserver = null
         runCatching { projectionGate?.stop() }
         projectionGate = null
 

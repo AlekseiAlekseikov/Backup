@@ -192,8 +192,8 @@ class V71LegacyLockJournalRepairTest {
         assertTrue(opSource.contains("archiveIdentityMismatches"))
         assertTrue(opSource.contains("insert_lf_after_verified_archive_prefix"))
         val gradle = File("app/build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 72"))
-        assertTrue(gradle.contains("versionName = \"1.0.72\""))
+        assertTrue(gradle.contains("versionCode = 73"))
+        assertTrue(gradle.contains("versionName = \"1.0.73\""))
     }
 
     private fun tempDir(): File = File.createTempFile("v71-legacy-lock-journal", "").let { file ->

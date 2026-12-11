@@ -2,7 +2,7 @@ package com.example.voiceapp3.handlers
 
 import java.util.Locale
 
-/** Pure normalization/mapping for the two EX2 selections that the head unit resets after parking. */
+/** Pure normalization/mapping for EX2 drive and recuperation modes. */
 internal object VehicleModeModel {
     const val DRIVE_ECO = "eco"
     const val DRIVE_COMFORT = "comfort"
@@ -19,7 +19,7 @@ internal object VehicleModeModel {
         val isEmpty: Boolean get() = drive == null && recup == null
     }
 
-    /** Motion evidence used to distinguish a parked VHAL reset from a live driver selection. */
+    /** Motion is diagnostic context for mode sync; it never gates VHAL→prefs reconciliation. */
     enum class MotionState { MOVING, STATIONARY, UNKNOWN }
 
     /**

@@ -50,8 +50,12 @@ class RecupModeHandler(
             Log.w(TAG, "recup $mode value=$value не записалось")
             return false
         }
-        val read = Ex2Vehicle.getInt(vehiclePropertyHelper, Ex2Vehicle.RECUP_MODE, 0)
-        Log.i(TAG, "recup $mode value=$value read=$read")
+        val read = vehiclePropertyHelper.getIntPropertyOrNull(Ex2Vehicle.RECUP_MODE, 0)
+        VehicleModePreferences.syncAppModeReadback(
+            context, Ex2Vehicle.RECUP_MODE, read, trigger = "recup_mode_handler",
+        )
+        Log.i(TAG, "recup $mode property_id=0x2140A6F3 raw=$value " +
+            "readback=${read ?: "unavailable"}")
         return true
     }
 

@@ -34,8 +34,9 @@ import kotlin.math.roundToInt
  * `--sel`/`--onsel` по теме (в NavTheme их нет, значения взяты из CSS шелла).
  *
  * Каждое нажатие отправляет действие через JS-мост. Режим движения и
- * рекуперация показывают сохранённый выбор; HVAC-плитки отображают только
- * readback VHAL/props. При временной недоступности readback лобового показывается
+ * рекуперация показывают сохранённые подтверждённые значения и обновляются из prefs,
+ * пока панель видима; HVAC-плитки отображают только readback VHAL/props. При временной
+ * недоступности readback лобового показывается
  * последнее подтверждённое VHAL-значение с пометкой stale; prefs, намерение и default
  * не подменяют факт. Панель перечитывает состояние, пока вкладка видима.
  *
@@ -73,9 +74,9 @@ class QuickPanel(
     private var selFg: Int = SEL_SEPIA.second
     @Volatile private var visible = false
 
-    // Preferences используются только для режима движения/рекуперации.
-    private var modeSel = "Комфорт"
-    private var recupSel = "Средняя"
+    // null означает, что ещё нет подтверждённого сохранённого режима; UI не придумывает default.
+    private var modeSel: String? = null
+    private var recupSel: String? = null
     // Нативная панель не хранит намерение HVAC; null = факта нет, stale = последнее подтверждённое.
     private var hvacState = HvacPanelState()
 
@@ -166,9 +167,15 @@ class QuickPanel(
         out.schedule({ refreshHvacSnapshot() }, HVAC_ACTION_READBACK_DELAY_MS, TimeUnit.MILLISECONDS)
     }
 
-    /** Читаем факты вне UI-потока, затем меняем подсветку только по новому readback. */
+    /** Читаем prefs/VHAL вне UI-потока, затем обновляем видимую панель только по фактам. */
     private fun refreshHvacSnapshot() {
         if (!visible) return
+        val modes = runCatching {
+            VehicleModeModel.driveLabel(VehicleModePreferences.savedDrive(activity)) to
+                VehicleModeModel.recupLabel(VehicleModePreferences.savedRecup(activity))
+        }.onFailure {
+            Log.w(TAG, "mode prefs read failed; retaining last displayed confirmed selection", it)
+        }.getOrNull()
         val snapshot = try {
             readHvacState()
         } catch (t: Throwable) {
@@ -177,6 +184,14 @@ class QuickPanel(
         }
         activity.runOnUiThread {
             if (!visible) return@runOnUiThread
+            modes?.let { (drive, recup) ->
+                if (drive != modeSel || recup != recupSel) {
+                    modeSel = drive
+                    recupSel = recup
+                    buildModes()
+                    buildRecup()
+                }
+            }
             val next = snapshot ?: HvacPanelState(
                 windshieldHeatOn = hvacState.windshieldHeatOn,
                 windshieldHeatIsStale = hvacState.windshieldHeatOn != null,
@@ -189,8 +204,8 @@ class QuickPanel(
     }
 
     private fun resetState() {
-        modeSel = VehicleModeModel.driveLabel(VehicleModePreferences.savedDrive(activity)) ?: "Комфорт"
-        recupSel = VehicleModeModel.recupLabel(VehicleModePreferences.savedRecup(activity)) ?: "Средняя"
+        modeSel = VehicleModeModel.driveLabel(VehicleModePreferences.savedDrive(activity))
+        recupSel = VehicleModeModel.recupLabel(VehicleModePreferences.savedRecup(activity))
     }
 
     private fun rebuild() {

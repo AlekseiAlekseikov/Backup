@@ -24,10 +24,10 @@ class Iter67RemainingFixTest {
     }
 
     @Test
-    fun releaseVersionIs67() {
+    fun releaseVersionIs73() {
         val gradle = source("app/build.gradle.kts")
-        assertTrue(gradle.contains("versionCode = 67"))
-        assertTrue(gradle.contains("versionName = \"1.0.67\""))
+        assertTrue(gradle.contains("versionCode = 73"))
+        assertTrue(gradle.contains("versionName = \"1.0.73\""))
     }
 
     @Test
