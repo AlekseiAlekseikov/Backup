@@ -98,6 +98,22 @@ class VehiclePropertyHelper(context: Context) {
         }
     }
 
+    /** Nullable FLOAT read for signals where zero is valid and a failed read is not zero. */
+    fun getFloatPropertyOrNull(propertyId: Int, areaId: Int): Float? {
+        val key = "float:$propertyId:$areaId"
+        val pm = propertyManager
+        if (pm == null) {
+            logNullableReadFailure(key, "getFloat $propertyId area=$areaId", null)
+            return null
+        }
+        return try {
+            pm.getFloatProperty(propertyId, areaId).also { loggedNullableReadFailures.remove(key) }
+        } catch (t: Throwable) {
+            logNullableReadFailure(key, "getFloat $propertyId area=$areaId", t)
+            null
+        }
+    }
+
     private fun logNullableReadFailure(key: String, operation: String, error: Throwable?) {
         if (!loggedNullableReadFailures.add(key)) return
         val message = "$operation unavailable for readback"

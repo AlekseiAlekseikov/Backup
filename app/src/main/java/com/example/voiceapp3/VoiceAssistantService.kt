@@ -303,6 +303,7 @@ class VoiceAssistantService : Service() {
         vehiclePropertyHelper = VehiclePropertyHelper(applicationContext)
         requestVehicleModeRestore("service_start")
         scheduleSettledVehicleModesRestore("service_start")
+        startVehicleModeLiveSync()
 
         initMediaPlayer()
         initAudioFocusRequest()
@@ -611,10 +612,13 @@ class VoiceAssistantService : Service() {
      */
     private var screenWakeReceiver: BroadcastReceiver? = null
 
-    /** Invalidates delayed drive/recup restore checkpoints on a newer wake/sleep cycle. */
-    private val vehicleModeWakeRestoreGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     /** Cancels short write-failure retries when a newer wake/sleep cycle supersedes them. */
     private val vehicleModeRestoreRetryGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+    /** Cancels delayed work only when the service is destroyed, never on a screen-cycle change. */
+    private val vehicleModeRestoreLifecycleGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+    /** Independent periodic VHAL→prefs watcher; lifecycle screen-cycle changes do not cancel it. */
+    private val vehicleModeLiveSyncGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+    private val vehicleModeLiveSyncIntervalMs = 15_000L
     /** Vehicle startup may overwrite an accepted VHAL write after SCREEN_ON; verify through settling. */
     private val vehicleModeWakeRestoreDelaysMs = longArrayOf(2_000L, 8_000L, 25_000L, 60_000L)
     /** Allow delayed VHAL readback to settle after a final mismatch is reapplied. */
@@ -626,6 +630,7 @@ class VoiceAssistantService : Service() {
 
     private fun requestVehicleModeRestore(trigger: String) {
         val generation = vehicleModeRestoreRetryGeneration.incrementAndGet()
+        val lifecycleGeneration = vehicleModeRestoreLifecycleGeneration.get()
         if (!::vehiclePropertyHelper.isInitialized) {
             AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger skipped=helper_not_initialized")
             return
@@ -633,11 +638,11 @@ class VoiceAssistantService : Service() {
         val app = applicationContext
         val helper = vehiclePropertyHelper
         BgWorker.post("VehicleMode.restore.$trigger") {
-            if (vehicleModeRestoreRetryGeneration.get() != generation) {
-                AppLog.i(TAG, "vehicle_mode_restore trigger=$trigger skipped=restore_cycle_changed")
+            if (vehicleModeRestoreLifecycleGeneration.get() != lifecycleGeneration) {
+                AppLog.i(TAG, "vehicle_mode_restore trigger=$trigger skipped=service_lifecycle_changed")
                 return@post
             }
-            val pending = runCatching { VehicleModePreferences.restoreSaved(app, helper) }
+            val pending = runCatching { VehicleModePreferences.restoreSaved(app, helper, trigger) }
                 .getOrElse {
                     AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger failed=${it.javaClass.simpleName}")
                     return@post
@@ -664,16 +669,16 @@ class VoiceAssistantService : Service() {
             }
         }
 
-        val generation = vehicleModeWakeRestoreGeneration.incrementAndGet()
+        val lifecycleGeneration = vehicleModeRestoreLifecycleGeneration.get()
         val app = applicationContext
         val helper = vehiclePropertyHelper
         val lastCheckpoint = vehicleModeWakeRestoreDelaysMs.lastIndex
         vehicleModeWakeRestoreDelaysMs.forEachIndexed { checkpointIndex, delayMs ->
             val scheduled = runCatching {
                 BgWorker.postDelayed("VehicleMode.wake.$trigger.${delayMs}ms", delayMs) {
-                    if (vehicleModeWakeRestoreGeneration.get() != generation) {
+                    if (vehicleModeRestoreLifecycleGeneration.get() != lifecycleGeneration) {
                         AppLog.i(TAG, "vehicle_mode_restore trigger=$trigger checkpoint_ms=$delayMs " +
-                            "skipped=screen_cycle_changed")
+                            "skipped=service_lifecycle_changed")
                         return@postDelayed
                     }
                     val report = runCatching {
@@ -682,7 +687,9 @@ class VoiceAssistantService : Service() {
                         AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger checkpoint_ms=$delayMs " +
                             "failed=${it.javaClass.simpleName}")
                         if (checkpointIndex == lastCheckpoint) {
-                            scheduleFinalVehicleModeReadback(app, helper, trigger, generation, attemptIndex = 0)
+                            scheduleFinalVehicleModeReadback(
+                                app, helper, trigger, lifecycleGeneration, attemptIndex = 0,
+                            )
                         }
                         return@postDelayed
                     }
@@ -696,7 +703,9 @@ class VoiceAssistantService : Service() {
                         AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger checkpoint_ms=$delayMs " +
                             "pending=$pending retry=$retryState")
                         if (checkpointIndex == lastCheckpoint) {
-                            scheduleFinalVehicleModeReadback(app, helper, trigger, generation, attemptIndex = 0)
+                            scheduleFinalVehicleModeReadback(
+                                app, helper, trigger, lifecycleGeneration, attemptIndex = 0,
+                            )
                         }
                     }
                 }
@@ -718,7 +727,7 @@ class VoiceAssistantService : Service() {
         app: Context,
         helper: VehiclePropertyHelper,
         trigger: String,
-        generation: Int,
+        lifecycleGeneration: Int,
         attemptIndex: Int,
     ) {
         if (attemptIndex !in vehicleModeFinalReadbackDelaysMs.indices) return
@@ -728,9 +737,9 @@ class VoiceAssistantService : Service() {
                 "VehicleMode.finalReadback.$trigger.${attemptIndex + 1}.${delayMs}ms",
                 delayMs,
             ) {
-                if (vehicleModeWakeRestoreGeneration.get() != generation) {
+                if (vehicleModeRestoreLifecycleGeneration.get() != lifecycleGeneration) {
                     AppLog.i(TAG, "vehicle_mode_restore trigger=$trigger final_readback=${attemptIndex + 1} " +
-                        "skipped=screen_cycle_changed")
+                        "skipped=service_lifecycle_changed")
                     return@postDelayed
                 }
                 val report = runCatching {
@@ -742,7 +751,7 @@ class VoiceAssistantService : Service() {
                         "failed=${it.javaClass.simpleName}")
                     val nextAttempt = attemptIndex + 1
                     if (nextAttempt < vehicleModeFinalReadbackDelaysMs.size) {
-                        scheduleFinalVehicleModeReadback(app, helper, trigger, generation, nextAttempt)
+                        scheduleFinalVehicleModeReadback(app, helper, trigger, lifecycleGeneration, nextAttempt)
                     }
                     return@postDelayed
                 }
@@ -756,7 +765,7 @@ class VoiceAssistantService : Service() {
                     AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger final_readback=${attemptIndex + 1} " +
                         "pending=${pendingVehicleModeLabels(report)} retry=$retryState")
                     if (nextAttempt < vehicleModeFinalReadbackDelaysMs.size) {
-                        scheduleFinalVehicleModeReadback(app, helper, trigger, generation, nextAttempt)
+                        scheduleFinalVehicleModeReadback(app, helper, trigger, lifecycleGeneration, nextAttempt)
                     }
                 }
             }
@@ -764,6 +773,39 @@ class VoiceAssistantService : Service() {
         if (!scheduled) {
             AppLog.w(TAG, "vehicle_mode_restore trigger=$trigger final_readback=${attemptIndex + 1} " +
                 "schedule_failed")
+        }
+    }
+
+    /** Poll while the service is alive so system-menu mode changes are captured during a drive. */
+    private fun startVehicleModeLiveSync() {
+        val generation = vehicleModeLiveSyncGeneration.incrementAndGet()
+        AppLog.i(TAG, "vehicle_mode_sync action=start interval_ms=$vehicleModeLiveSyncIntervalMs")
+        scheduleVehicleModeLiveSync(generation)
+    }
+
+    private fun scheduleVehicleModeLiveSync(generation: Int) {
+        if (vehicleModeLiveSyncGeneration.get() != generation) return
+        val scheduled = runCatching {
+            BgWorker.postDelayed("VehicleMode.liveSync", vehicleModeLiveSyncIntervalMs) {
+                if (vehicleModeLiveSyncGeneration.get() != generation) return@postDelayed
+                if (::vehiclePropertyHelper.isInitialized) {
+                    runCatching {
+                        VehicleModePreferences.syncLiveModesFromVhal(
+                            applicationContext, vehiclePropertyHelper, "periodic",
+                        )
+                    }.onFailure {
+                        AppLog.w(TAG, "vehicle_mode_sync trigger=periodic failed=${it.javaClass.simpleName}")
+                    }
+                } else {
+                    AppLog.w(TAG, "vehicle_mode_sync trigger=periodic skipped=helper_not_initialized")
+                }
+                if (vehicleModeLiveSyncGeneration.get() == generation) {
+                    scheduleVehicleModeLiveSync(generation)
+                }
+            }
+        }.isSuccess
+        if (!scheduled) {
+            AppLog.w(TAG, "vehicle_mode_sync schedule_failed interval_ms=$vehicleModeLiveSyncIntervalMs")
         }
     }
 
@@ -833,8 +875,7 @@ class VoiceAssistantService : Service() {
                         }
                     }
                     Intent.ACTION_SCREEN_OFF -> {
-                        // Invalidate delayed VHAL restore checkpoints if sleep starts before they run.
-                        vehicleModeWakeRestoreGeneration.incrementAndGet()
+                        // Cancel short write retries, but do not cancel independent VHAL readback checks.
                         vehicleModeRestoreRetryGeneration.incrementAndGet()
                         /* Порт w0.m.z: перед уходом экрана в сон снимаем
                            текущий уровень в корзину режима. */
@@ -1914,8 +1955,9 @@ class VoiceAssistantService : Service() {
      * вход не отпускает — за это отвечает MicPump.stop().
      */
     private fun cleanup() {
-        vehicleModeWakeRestoreGeneration.incrementAndGet()
         vehicleModeRestoreRetryGeneration.incrementAndGet()
+        vehicleModeRestoreLifecycleGeneration.incrementAndGet()
+        vehicleModeLiveSyncGeneration.incrementAndGet()
         runCatching { projectionGate?.stop() }
         projectionGate = null
 

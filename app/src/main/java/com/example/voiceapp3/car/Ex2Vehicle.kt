@@ -35,6 +35,10 @@ object Ex2Vehicle {
     const val SEAT_PASSENGER = 4
 
     const val DRIVE_MODE = 557850837          // 0x214020D5, живой переключатель EX2
+    const val PERF_VEHICLE_SPEED = 0x11600207 // standard speed signal; > 0 means moving
+    const val CURRENT_GEAR = 0x11400401       // 4 = Park, 8 = Drive on EX2
+    const val GEAR_PARK = 0x4
+    const val GEAR_DRIVE = 0x8
     const val WINDOW_POS = 591405227          // 0x234020AB
     const val WINDOW_MOVE = 322964417         // AOSP WINDOW_MOVE
     const val WINDOW_LOCK = 320867268

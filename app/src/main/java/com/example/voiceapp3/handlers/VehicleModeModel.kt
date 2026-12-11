@@ -12,8 +12,40 @@ internal object VehicleModeModel {
     const val RECUP_MEDIUM = "medium"
     const val RECUP_STRONG = "strong"
 
+    private const val GEAR_PARK = 4
+    private const val GEAR_DRIVE = 8
+
     data class RestorePlan(val drive: String?, val recup: String?) {
         val isEmpty: Boolean get() = drive == null && recup == null
+    }
+
+    /** Motion evidence used to distinguish a parked VHAL reset from a live driver selection. */
+    enum class MotionState { MOVING, STATIONARY, UNKNOWN }
+
+    /**
+     * PERF_VEHICLE_SPEED is the primary signal; CURRENT_GEAR is a fallback because EX2 reports
+     * 4 in Park and 8 in Drive. Invalid/unreadable speed never implies movement.
+     */
+    fun motionState(speed: Float?, currentGear: Int?): MotionState = when {
+        speed != null && speed.isFinite() && speed > 0f -> MotionState.MOVING
+        currentGear == GEAR_DRIVE -> MotionState.MOVING
+        speed != null && speed.isFinite() && speed == 0f -> MotionState.STATIONARY
+        currentGear == GEAR_PARK -> MotionState.STATIONARY
+        else -> MotionState.UNKNOWN
+    }
+
+    fun driveModeForValue(value: Int?): String? = when (value) {
+        570_491_137 -> DRIVE_ECO
+        570_491_138 -> DRIVE_COMFORT
+        570_491_139 -> DRIVE_SPORT
+        else -> null
+    }
+
+    fun recupModeForValue(value: Int?): String? = when (value) {
+        537_003_265 -> RECUP_WEAK
+        537_003_266 -> RECUP_MEDIUM
+        537_003_267 -> RECUP_STRONG
+        else -> null
     }
 
     fun normalizeDrive(raw: String?): String? = when (canonical(raw)) {

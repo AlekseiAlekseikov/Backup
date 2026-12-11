@@ -21,6 +21,28 @@ internal object VehicleModePreferences {
         val retryNeeded: Boolean get() = retryDrive != null || retryRecup != null
     }
 
+    private data class LiveModes(
+        val driveValue: Int?,
+        val driveMode: String?,
+        val recupValue: Int?,
+        val recupMode: String?,
+        val speed: Float?,
+        val gear: Int?,
+        val motion: VehicleModeModel.MotionState,
+    ) {
+        val liveState: String
+            get() = when {
+                driveValue != null && recupValue != null -> "confirmed"
+                driveValue != null || recupValue != null -> "partial"
+                else -> "unavailable"
+            }
+
+        val summary: String
+            get() = "$liveState(drive=${driveMode ?: driveValue?.let { "unknown($it)" } ?: "unavailable"}," +
+                "recup=${recupMode ?: recupValue?.let { "unknown($it)" } ?: "unavailable"}," +
+                "motion=${motion.name.lowercase()})"
+    }
+
     /** Serializes lifecycle restoration with a new selection so an old restore cannot win. */
     private val applyLock = Any()
 
@@ -58,68 +80,172 @@ internal object VehicleModePreferences {
         }
     }
 
-    /** Restore only selections that were actually saved; absence/conflict never becomes a default. */
-    fun restoreSaved(context: Context, helper: VehiclePropertyHelper): RestoreReport =
-        synchronized(applyLock) {
-            val plan = VehicleModeModel.restorePlan(
-                readDriveMode(context, migrateLegacy = true),
-                readRecupMode(context, migrateLegacy = true)
-            )
-            if (plan.isEmpty) {
-                AppLog.i(TAG, "restore action=none reason=no_confirmed_selection")
-                RestoreReport()
-            } else {
-                apply(plan, helper)
-            }
-        }
+    /** Restore saved selections while parked; when driving, the live VHAL becomes authoritative. */
+    fun restoreSaved(
+        context: Context,
+        helper: VehiclePropertyHelper,
+        trigger: String = "restore_saved",
+    ): RestoreReport = synchronized(applyLock) {
+        reconcileModes(context, helper, trigger, verifyAtWake = false)
+    }
 
     /**
-     * Re-check both saved modes after the car's wake/ignition initialization settles.
-     *
-     * The first VHAL write can be accepted at SCREEN_ON and then be overwritten by a vehicle
-     * controller later in its wake sequence. Each delayed checkpoint reads the latest saved owner
-     * choices, compares both live VHAL values, and reapplies only mismatches. A mode is confirmed
-     * only by a matching VHAL readback, never by the write call alone.
+     * Re-check both modes after the car's wake initialization settles. A moving vehicle is never
+     * overwritten from stale prefs: its confirmed VHAL values are synced back instead.
      */
     fun restoreModesAfterWake(
         context: Context,
         helper: VehiclePropertyHelper,
         trigger: String,
     ): RestoreReport = synchronized(applyLock) {
+        reconcileModes(context, helper, trigger, verifyAtWake = true)
+    }
+
+    /** Periodic reverse sync; only a moving/Drive vehicle may replace an existing saved choice. */
+    fun syncLiveModesFromVhal(
+        context: Context,
+        helper: VehiclePropertyHelper,
+        trigger: String,
+    ): Boolean = synchronized(applyLock) {
+        val live = readLiveModes(helper)
+        if (live.motion != VehicleModeModel.MotionState.MOVING) {
+            AppLog.i(TAG, "vhal_sync trigger=$trigger action=skip motion=${live.motion.name.lowercase()} " +
+                "live_state=${live.summary}")
+            return@synchronized false
+        }
+        syncModesFromVhal(context, live, trigger)
+    }
+
+    /**
+     * A wake checkpoint reads both directions before acting. Parked/zero-speed VHAL resets restore
+     * saved prefs; once the vehicle is in Drive or has non-zero speed, current system choices win.
+     */
+    private fun reconcileModes(
+        context: Context,
+        helper: VehiclePropertyHelper,
+        trigger: String,
+        verifyAtWake: Boolean,
+    ): RestoreReport {
+        val live = readLiveModes(helper)
+        when (live.motion) {
+            VehicleModeModel.MotionState.MOVING -> {
+                syncModesFromVhal(context, live, trigger)
+                AppLog.i(TAG, "mode_reconcile trigger=$trigger action=vhal_to_prefs " +
+                    "motion=moving live_state=${live.summary}")
+                return RestoreReport()
+            }
+            VehicleModeModel.MotionState.UNKNOWN -> {
+                AppLog.w(TAG, "mode_reconcile trigger=$trigger action=skip reason=motion_unknown " +
+                    "live_state=${live.summary}")
+                return RestoreReport()
+            }
+            VehicleModeModel.MotionState.STATIONARY -> {
+                // A parked VHAL value may be a controller reset; preserve confirmed prefs below.
+            }
+        }
+
         val plan = VehicleModeModel.restorePlan(
             readDriveMode(context, migrateLegacy = true),
             readRecupMode(context, migrateLegacy = true),
         )
         if (plan.isEmpty) {
-            AppLog.i(TAG, "wake_restore trigger=$trigger action=skip reason=no_confirmed_selection")
-            return@synchronized RestoreReport()
+            AppLog.i(TAG, "mode_reconcile trigger=$trigger action=none reason=no_confirmed_selection " +
+                "motion=stationary live_state=${live.summary}")
+            return RestoreReport()
         }
+        return if (verifyAtWake) {
+            applyAfterWake(plan, helper, trigger)
+        } else {
+            apply(plan, helper, trigger)
+        }
+    }
 
+    /** Save only valid VHAL modes; unchanged prefs do not get a new revision or backup write. */
+    private fun syncModesFromVhal(
+        context: Context,
+        live: LiveModes,
+        trigger: String,
+    ): Boolean {
+        val driveStored = savedDrive(context)
+        val recupStored = savedRecup(context)
+        val driveSaved = syncModeFromVhal(
+            context, DRIVE_KEY, "drive", driveStored, live.driveMode, trigger,
+        )
+        val recupSaved = syncModeFromVhal(
+            context, RECUP_KEY, "recup", recupStored, live.recupMode, trigger,
+        )
+        val updated = listOfNotNull(
+            "drive".takeIf { driveSaved },
+            "recup".takeIf { recupSaved },
+        ).ifEmpty { listOf("none") }.joinToString(",")
+        AppLog.i(TAG, "vhal_sync trigger=$trigger motion=${live.motion.name.lowercase()} " +
+            "drive=${live.driveMode ?: "unrecognized"} recup=${live.recupMode ?: "unrecognized"} " +
+            "prefs_updated=$updated live_state=${live.summary}")
+        return driveSaved || recupSaved
+    }
+
+    private fun syncModeFromVhal(
+        context: Context,
+        key: String,
+        label: String,
+        stored: String?,
+        liveMode: String?,
+        trigger: String,
+    ): Boolean {
+        if (liveMode == null || stored == liveMode) return false
+        val persisted = saveMode(context, key, liveMode, "vhal_$label")
+        AppLog.i(TAG, "vhal_to_prefs trigger=$trigger mode=$label old=${stored ?: "none"} " +
+            "new=$liveMode persisted=${if (persisted) "yes" else "no"}")
+        return persisted
+    }
+
+    private fun readLiveModes(helper: VehiclePropertyHelper): LiveModes {
+        val driveValue = helper.getIntPropertyOrNull(Ex2Vehicle.DRIVE_MODE, 0)
+        val recupValue = helper.getIntPropertyOrNull(Ex2Vehicle.RECUP_MODE, 0)
+        val speed = helper.getFloatPropertyOrNull(Ex2Vehicle.PERF_VEHICLE_SPEED, 0)
+        val gear = readCurrentGear(helper)
+        val live = LiveModes(
+            driveValue = driveValue,
+            driveMode = VehicleModeModel.driveModeForValue(driveValue),
+            recupValue = recupValue,
+            recupMode = VehicleModeModel.recupModeForValue(recupValue),
+            speed = speed,
+            gear = gear,
+            motion = VehicleModeModel.motionState(speed, gear),
+        )
+        AppLog.i(TAG, "vhal_read DRIVE_MODE=0x214020D5 raw=${driveValue ?: "unavailable"} " +
+            "mode=${live.driveMode ?: "unrecognized"} RECUP_MODE=0x2140A6F3 " +
+            "raw=${recupValue ?: "unavailable"} mode=${live.recupMode ?: "unrecognized"} " +
+            "PERF_VEHICLE_SPEED=${speed ?: "unavailable"} CURRENT_GEAR=${gear ?: "unavailable"} " +
+            "motion=${live.motion.name.lowercase()} live_state=${live.summary}")
+        return live
+    }
+
+    private fun readCurrentGear(helper: VehiclePropertyHelper): Int? {
+        val global = helper.getIntPropertyOrNull(Ex2Vehicle.CURRENT_GEAR, -1)
+        val areaZero = helper.getIntPropertyOrNull(Ex2Vehicle.CURRENT_GEAR, 0)
+        return listOfNotNull(global, areaZero).firstOrNull { it == Ex2Vehicle.GEAR_PARK || it == Ex2Vehicle.GEAR_DRIVE }
+            ?: listOfNotNull(global, areaZero).firstOrNull { it != 0 }
+    }
+
+    private fun applyAfterWake(
+        plan: VehicleModeModel.RestorePlan,
+        helper: VehiclePropertyHelper,
+        trigger: String,
+    ): RestoreReport {
         val retryDrive = plan.drive?.let { mode ->
             VehicleModeModel.driveValue(mode)?.let { expected ->
-                restoreModeAfterWake(
-                    helper = helper,
-                    trigger = trigger,
-                    label = "drive",
-                    mode = mode,
-                    propertyId = Ex2Vehicle.DRIVE_MODE,
-                    expected = expected,
-                )
+                restoreModeAfterWake(helper, trigger, "drive", mode, Ex2Vehicle.DRIVE_MODE, expected)
             }
         }
         val retryRecup = plan.recup?.let { mode ->
             VehicleModeModel.recupValue(mode)?.let { expected ->
-                restoreModeAfterWake(
-                    helper = helper,
-                    trigger = trigger,
-                    label = "recup",
-                    mode = mode,
-                    propertyId = Ex2Vehicle.RECUP_MODE,
-                    expected = expected,
-                )
+                restoreModeAfterWake(helper, trigger, "recup", mode, Ex2Vehicle.RECUP_MODE, expected)
             }
         }
-        RestoreReport(retryDrive = retryDrive, retryRecup = retryRecup)
+        val live = readLiveModes(helper)
+        AppLog.i(TAG, "wake_restore trigger=$trigger readback live_state=${live.summary}")
+        return RestoreReport(retryDrive = retryDrive, retryRecup = retryRecup)
     }
 
     /** Return the saved mode for another checkpoint unless a live read confirms the exact value. */
@@ -131,7 +257,7 @@ internal object VehicleModePreferences {
         propertyId: Int,
         expected: Int,
     ): String? {
-        val before = Ex2Vehicle.getInt(helper, propertyId, 0)
+        val before = helper.getIntPropertyOrNull(propertyId, 0)
         if (before == expected) {
             AppLog.i(TAG, "wake_restore trigger=$trigger mode=$label:$mode actual=$before " +
                 "expected=$expected action=already_confirmed")
@@ -139,12 +265,13 @@ internal object VehicleModePreferences {
         }
 
         val written = Ex2Vehicle.setInt(helper, propertyId, 0, expected)
-        val after = Ex2Vehicle.getInt(helper, propertyId, 0)
+        val after = helper.getIntPropertyOrNull(propertyId, 0)
         // A false set result can race a controller that applied the value independently; the live
         // property is authoritative. Conversely, a successful set with stale readback is not done.
         val confirmed = after == expected
-        AppLog.i(TAG, "wake_restore trigger=$trigger mode=$label:$mode before=$before expected=$expected " +
-            "write=${if (written) "ok" else "failed"} readback=$after " +
+        AppLog.i(TAG, "wake_restore trigger=$trigger mode=$label:$mode " +
+            "before=${before ?: "unavailable"} expected=$expected " +
+            "write=${if (written) "ok" else "failed"} readback=${after ?: "unavailable"} " +
             "result=${if (confirmed) "confirmed" else "retry"}")
         return mode.takeIf { !confirmed }
     }
@@ -156,6 +283,16 @@ internal object VehicleModePreferences {
         drive: String?,
         recup: String?,
     ): RestoreReport = synchronized(applyLock) {
+        val live = readLiveModes(helper)
+        if (live.motion == VehicleModeModel.MotionState.MOVING) {
+            syncModesFromVhal(context, live, "restore_retry")
+            AppLog.i(TAG, "restore retry=skip reason=vehicle_moving live_state=${live.summary}")
+            return@synchronized RestoreReport()
+        }
+        if (live.motion == VehicleModeModel.MotionState.UNKNOWN) {
+            AppLog.i(TAG, "restore retry=skip reason=motion_unknown live_state=${live.summary}")
+            return@synchronized RestoreReport()
+        }
         val current = VehicleModeModel.restorePlan(savedDrive(context), savedRecup(context))
         val plan = VehicleModeModel.restorePlan(
             drive = drive?.takeIf { it == current.drive },
@@ -165,11 +302,15 @@ internal object VehicleModePreferences {
             AppLog.i(TAG, "restore retry=skip reason=selection_changed_or_no_pending_mode")
             RestoreReport()
         } else {
-            apply(plan, helper)
+            apply(plan, helper, "restore_retry")
         }
     }
 
-    private fun apply(plan: VehicleModeModel.RestorePlan, helper: VehiclePropertyHelper): RestoreReport {
+    private fun apply(
+        plan: VehicleModeModel.RestorePlan,
+        helper: VehiclePropertyHelper,
+        trigger: String,
+    ): RestoreReport {
         val driveWritten = plan.drive?.let { mode ->
             VehicleModeModel.driveValue(mode)?.let { value ->
                 Ex2Vehicle.setInt(helper, Ex2Vehicle.DRIVE_MODE, 0, value)
@@ -180,22 +321,29 @@ internal object VehicleModePreferences {
                 Ex2Vehicle.setInt(helper, Ex2Vehicle.RECUP_MODE, 0, value)
             }
         }
-        val driveStatus = when (driveWritten) {
-            true -> "accepted"
-            false -> "failed"
-            null -> "skip"
-        }
-        val recupStatus = when (recupWritten) {
-            true -> "accepted"
-            false -> "failed"
-            null -> "skip"
-        }
-        AppLog.i(TAG, "restore_request drive=${plan.drive ?: "none"}:$driveStatus " +
-            "recup=${plan.recup ?: "none"}:$recupStatus live_state=unverified")
+        val live = readLiveModes(helper)
+        val driveConfirmed = plan.drive?.let { mode ->
+            live.driveValue == VehicleModeModel.driveValue(mode)
+        } ?: false
+        val recupConfirmed = plan.recup?.let { mode ->
+            live.recupValue == VehicleModeModel.recupValue(mode)
+        } ?: false
+        val driveStatus = restoreStatus(driveWritten, driveConfirmed)
+        val recupStatus = restoreStatus(recupWritten, recupConfirmed)
+        AppLog.i(TAG, "restore_request trigger=$trigger drive=${plan.drive ?: "none"}:$driveStatus " +
+            "recup=${plan.recup ?: "none"}:$recupStatus live_state=${live.summary}")
         return RestoreReport(
-            retryDrive = plan.drive?.takeIf { driveWritten != true },
-            retryRecup = plan.recup?.takeIf { recupWritten != true },
+            retryDrive = plan.drive?.takeIf { !driveConfirmed },
+            retryRecup = plan.recup?.takeIf { !recupConfirmed },
         )
+    }
+
+    private fun restoreStatus(written: Boolean?, confirmed: Boolean): String = when {
+        written == null -> "skip"
+        confirmed && written == true -> "write_ok+confirmed"
+        confirmed -> "readback_confirmed"
+        written == true -> "accepted_unconfirmed"
+        else -> "write_failed_unconfirmed"
     }
 
     private fun readDriveMode(context: Context, migrateLegacy: Boolean): String? =

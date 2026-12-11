@@ -1,5 +1,6 @@
 package com.example.voiceapp3.handlers
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -67,7 +68,7 @@ class VehicleModePersistenceContractTest {
     }
 
     @Test
-    fun savedDriveAndRecupAreRestoredAtServiceStartAndAfterScreenWake() {
+    fun savedModesAreReconciledAtServiceStartAndScreenWake() {
         val service = source("src/main/java/com/example/voiceapp3/VoiceAssistantService.kt")
         assertTrue(service.contains("requestVehicleModeRestore(\"service_start\")"))
         assertTrue(service.contains("requestVehicleModeRestore(\"screen_on\")"))
@@ -77,59 +78,100 @@ class VehicleModePersistenceContractTest {
         val restoreStart = prefs.indexOf("fun restoreSaved(")
         val restoreEnd = prefs.indexOf("fun retryFailed(", restoreStart)
         val restore = prefs.substring(restoreStart, restoreEnd)
+        assertTrue(restore.contains("reconcileModes(context, helper, trigger, verifyAtWake = false)"))
         assertTrue(restore.contains("readDriveMode(context, migrateLegacy = true)"))
         assertTrue(restore.contains("readRecupMode(context, migrateLegacy = true)"))
     }
 
     @Test
-    fun bothModesAreRecheckedAgainstLiveVhalAfterWakeSettles() {
+    fun vhalModesSyncBackOnlyWithMotionEvidenceAndUnchangedPrefsAreNotRewritten() {
         val prefs = source("src/main/java/com/example/voiceapp3/handlers/VehicleModePreferences.kt")
-        val restoreStart = prefs.indexOf("fun restoreModesAfterWake(")
-        val helperStart = prefs.indexOf("private fun restoreModeAfterWake(", restoreStart)
-        val restoreEnd = prefs.indexOf("/** Retry failed writes", helperStart)
-        assertTrue("both-mode wake restore and readback helper exist",
-            restoreStart >= 0 && helperStart > restoreStart && restoreEnd > helperStart)
-        val wakeRestore = prefs.substring(restoreStart, helperStart)
-        assertTrue("wake checkpoint loads latest saved drive mode",
-            wakeRestore.contains("readDriveMode(context, migrateLegacy = true)"))
-        assertTrue("wake checkpoint loads latest saved recup mode",
-            wakeRestore.contains("readRecupMode(context, migrateLegacy = true)"))
-        assertTrue("wake checkpoint routes both properties through readback verification",
-            wakeRestore.contains("restoreModeAfterWake(") &&
-                wakeRestore.contains("propertyId = Ex2Vehicle.DRIVE_MODE") &&
-                wakeRestore.contains("propertyId = Ex2Vehicle.RECUP_MODE"))
-        assertTrue("unconfirmed modes remain individually retryable",
-            wakeRestore.contains("RestoreReport(retryDrive = retryDrive, retryRecup = retryRecup)"))
+        val readerStart = prefs.indexOf("private fun readLiveModes(")
+        val readerEnd = prefs.indexOf("private fun readCurrentGear(", readerStart)
+        assertTrue("live VHAL reader exists", readerStart >= 0 && readerEnd > readerStart)
+        val reader = prefs.substring(readerStart, readerEnd)
+        assertTrue(reader.contains("Ex2Vehicle.DRIVE_MODE"))
+        assertTrue(reader.contains("Ex2Vehicle.RECUP_MODE"))
+        assertTrue(reader.contains("Ex2Vehicle.PERF_VEHICLE_SPEED"))
+        assertTrue(reader.contains("VehicleModeModel.driveModeForValue(driveValue)"))
+        assertTrue(reader.contains("VehicleModeModel.recupModeForValue(recupValue)"))
+        assertTrue(reader.contains("live_state=" + '$' + "{live.summary}"))
 
-        val readback = prefs.substring(helperStart, restoreEnd)
-        assertTrue("checkpoint reads the actual VHAL property before writing",
-            readback.contains("Ex2Vehicle.getInt(helper, propertyId, 0)"))
-        assertTrue("matching state avoids an unnecessary write",
-            readback.contains("if (before == expected)"))
-        assertTrue("only a mismatch triggers a write and a fresh readback",
-            readback.contains("Ex2Vehicle.setInt(helper, propertyId, 0, expected)") &&
-                readback.contains("val after = Ex2Vehicle.getInt(helper, propertyId, 0)"))
-        assertTrue("actual matching readback, not setInt success, confirms restoration",
-            readback.contains("val confirmed = after == expected") &&
-                readback.contains("return mode.takeIf { !confirmed }"))
-        assertTrue("immediate restore log distinguishes accepted writes from confirmed state",
-            prefs.contains("live_state=unverified"))
+        val reconcileStart = prefs.indexOf("private fun reconcileModes(")
+        val reconcileEnd = prefs.indexOf("private fun syncModesFromVhal(", reconcileStart)
+        val reconcile = prefs.substring(reconcileStart, reconcileEnd)
+        assertTrue(reconcile.contains("MotionState.MOVING"))
+        assertTrue(reconcile.contains("syncModesFromVhal(context, live, trigger)"))
+        assertTrue(reconcile.contains("MotionState.STATIONARY"))
+        assertTrue(reconcile.contains("parked VHAL value may be a controller reset"))
+        assertTrue(reconcile.contains("MotionState.UNKNOWN"))
+        assertTrue(reconcile.contains("readDriveMode(context, migrateLegacy = true)"))
+        assertTrue(reconcile.contains("readRecupMode(context, migrateLegacy = true)"))
 
+        val syncStart = prefs.indexOf("private fun syncModeFromVhal(")
+        val syncEnd = prefs.indexOf("private fun readLiveModes(", syncStart)
+        val sync = prefs.substring(syncStart, syncEnd)
+        assertTrue("identical stored selections do not create a needless preference revision",
+            sync.contains("stored == liveMode"))
+        assertTrue("reverse sync persists the new VHAL mode without deleting legacy keys",
+            sync.contains("saveMode(context, key, liveMode, \"vhal_" + '$' + "label\")") &&
+                !sync.contains("remove(") && !sync.contains("removeEx("))
+
+        assertTrue("mode readback no longer leaves live state unverified",
+            !prefs.contains("live_state=unverified") && prefs.contains("live_state=" + '$' + "{live.summary}"))
+        assertTrue("restore requests use VHAL readback to report confirmation",
+            prefs.contains("val live = readLiveModes(helper)") &&
+                prefs.contains("restoreStatus(driveWritten, driveConfirmed)"))
+
+        val service = source("src/main/java/com/example/voiceapp3/VoiceAssistantService.kt")
+        assertTrue("ongoing background polling captures later in-system changes",
+            service.contains("startVehicleModeLiveSync()") &&
+                service.contains("vehicleModeLiveSyncIntervalMs = 15_000L") &&
+                service.contains("VehicleModePreferences.syncLiveModesFromVhal"))
+        assertTrue("current gear is tried in global and area-zero forms",
+            prefs.contains("Ex2Vehicle.CURRENT_GEAR, -1") && prefs.contains("Ex2Vehicle.CURRENT_GEAR, 0"))
+        val ex2 = source("src/main/java/com/example/voiceapp3/car/Ex2Vehicle.kt")
+        assertTrue(ex2.contains("PERF_VEHICLE_SPEED = 0x11600207"))
+        assertTrue(ex2.contains("CURRENT_GEAR = 0x11400401"))
+        assertTrue(ex2.contains("GEAR_PARK = 0x4") && ex2.contains("GEAR_DRIVE = 0x8"))
+        val helper = source("src/main/java/com/example/voiceapp3/car/VehiclePropertyHelper.kt")
+        assertTrue("failed float reads stay distinct from a real speed of zero",
+            helper.contains("fun getFloatPropertyOrNull(propertyId: Int, areaId: Int): Float?"))
+    }
+
+    @Test
+    fun settledReadbacksDoNotGetCancelledByScreenCycleChanges() {
         val service = source("src/main/java/com/example/voiceapp3/VoiceAssistantService.kt")
         assertTrue("service start schedules settled checks when awake",
             service.contains("scheduleSettledVehicleModesRestore(\"service_start\")"))
-        assertTrue("SCREEN_ON schedules settled drive and recup checkpoints",
+        assertTrue("SCREEN_ON schedules settled checkpoints",
             service.contains("scheduleSettledVehicleModesRestore(\"screen_on\")"))
-        assertTrue("USER_PRESENT restarts the settled checkpoints",
+        assertTrue("USER_PRESENT starts another set of checkpoints",
             service.contains("scheduleSettledVehicleModesRestore(\"user_present\")"))
         assertTrue("checkpoints extend through the vehicle wake window",
             service.contains("longArrayOf(2_000L, 8_000L, 25_000L, 60_000L)"))
         assertTrue("final mismatch gets delayed VHAL readback checks",
             service.contains("vehicleModeFinalReadbackDelaysMs = longArrayOf(1_500L, 3_000L)") &&
-                service.contains("scheduleFinalVehicleModeReadback(app, helper, trigger, generation, attemptIndex = 0)"))
+                service.contains("scheduleFinalVehicleModeReadback(\n                                app, helper, trigger, lifecycleGeneration"))
         assertTrue("remaining mismatch is logged as exhausted, not successful",
             service.contains("nextAttempt < vehicleModeFinalReadbackDelaysMs.size") &&
                 service.contains("\"exhausted\""))
+
+        val requestStart = service.indexOf("private fun requestVehicleModeRestore(")
+        val requestEnd = service.indexOf("private fun scheduleSettledVehicleModesRestore(", requestStart)
+        val request = service.substring(requestStart, requestEnd)
+        assertFalse("queued restore reads are not discarded by a newer screen-cycle generation",
+            request.contains("vehicleModeRestoreRetryGeneration.get() != generation"))
+        assertTrue("queued restore reads are cancelled only when the service is destroyed",
+            request.contains("vehicleModeRestoreLifecycleGeneration.get() != lifecycleGeneration"))
+
+        val settledStart = service.indexOf("private fun scheduleSettledVehicleModesRestore(")
+        val settledEnd = service.indexOf("private fun pendingVehicleModeLabels(", settledStart)
+        assertTrue("settled scheduler exists", settledStart >= 0 && settledEnd > settledStart)
+        val settled = service.substring(settledStart, settledEnd)
+        assertFalse("screen-cycle changes cannot make a scheduled VHAL check silently skip",
+            settled.contains("screen_cycle_changed") || settled.contains("vehicleModeWakeRestoreGeneration"))
+
         val screenOffStart = service.indexOf("Intent.ACTION_SCREEN_OFF -> {")
         val screenOffEnd = service.indexOf("\n                    }", screenOffStart)
         val screenOff = if (screenOffStart >= 0 && screenOffEnd > screenOffStart) {
@@ -137,10 +179,11 @@ class VehicleModePersistenceContractTest {
         } else {
             ""
         }
-        assertTrue("screen-off invalidates settled checkpoints and short write retries",
-            screenOff.contains("vehicleModeWakeRestoreGeneration.incrementAndGet()") &&
-                screenOff.contains("vehicleModeRestoreRetryGeneration.incrementAndGet()"))
-        assertTrue("USER_PRESENT cancels stale early retries before its later checkpoints",
+        assertTrue("screen-off still cancels short write retries",
+            screenOff.contains("vehicleModeRestoreRetryGeneration.incrementAndGet()"))
+        assertFalse("screen-off no longer invalidates independent settled readbacks",
+            screenOff.contains("vehicleModeWakeRestoreGeneration"))
+        assertTrue("USER_PRESENT cancels stale immediate retries before its later checkpoints",
             service.contains("vehicleModeRestoreRetryGeneration.incrementAndGet()\n" +
                 "                            scheduleSettledVehicleModesRestore(\"user_present\")"))
     }
