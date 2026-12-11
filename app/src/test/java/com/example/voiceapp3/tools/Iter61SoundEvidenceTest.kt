@@ -117,6 +117,64 @@ class Iter61SoundEvidenceTest {
     }
 
     @Test
+    fun malformedDonePayloadDoesNotProveTerminalCompletion() {
+        val facts = LockOp.parseEvidence(
+            "STARTED=1\nDONE=stale output rc=0\nPRESENT=1\n"
+        )!!
+        assertFalse("terminal file must be exactly rc=<integer>", facts.terminalProven)
+    }
+
+    @Test
+    fun processScanIsThreeValuedAndOnlyCompleteZeroMeansQuiescent() {
+        val active = LockOp.parseEvidence(
+            "STARTED=1\nDONE=\nPRESENT=1\nPROCESS_SCAN=active_found\nACTIVE=1 SCANNED=2 UNREADABLE=1 LIMITED=0\n"
+        )!!
+        assertEquals("positive match is proof of an active script even if scan was incomplete",
+            true, active.processActive)
+
+        val idle = LockOp.parseEvidence(
+            "STARTED=1\nDONE=\nPRESENT=1\nPROCESS_SCAN=complete\nACTIVE=0 SCANNED=42 UNREADABLE=0 LIMITED=0\n"
+        )!!
+        assertEquals("complete zero scan is a quiescence fact", false, idle.processActive)
+
+        val incomplete = LockOp.parseEvidence(
+            "STARTED=1\nDONE=\nPRESENT=1\nPROCESS_SCAN=incomplete\nACTIVE=0 SCANNED=42 UNREADABLE=1 LIMITED=0\n"
+        )!!
+        assertNull("unreadable process table cannot prove absence", incomplete.processActive)
+        val legacy = LockOp.parseEvidence("STARTED=1\nDONE=\nPRESENT=1\n")!!
+        assertNull("legacy evidence has no process scan", legacy.processActive)
+
+        val truncated = LockOp.parseEvidence(
+            "STARTED=1\nDONE=\nPRESENT=1\nPROCESS_SCAN=complete\nACTIVE=0\n"
+        )!!
+        assertNull("truncated summary is not a complete scan", truncated.processActive)
+        val noProcessesVisited = LockOp.parseEvidence(
+            "STARTED=1\nDONE=\nPRESENT=1\nPROCESS_SCAN=complete\nACTIVE=0 SCANNED=0 UNREADABLE=0 LIMITED=0\n"
+        )!!
+        assertNull("zero scanned entries cannot prove absence", noProcessesVisited.processActive)
+        val duplicateSummary = LockOp.parseEvidence(
+            "STARTED=1\nDONE=\nPRESENT=1\nPROCESS_SCAN=complete\n" +
+                "ACTIVE=0 SCANNED=42 UNREADABLE=0 LIMITED=0\n" +
+                "ACTIVE=0 SCANNED=42 UNREADABLE=0 LIMITED=0\n"
+        )!!
+        assertNull("duplicate summaries are ambiguous", duplicateSummary.processActive)
+    }
+
+    @Test
+    fun evidenceCommandFindsAnExactActiveScriptPath() {
+        val scriptName = "active_61.sh"
+        File(dir, scriptName).writeText("#!/bin/sh\nsleep 20\n")
+        val running = ProcessBuilder("/bin/sh", scriptName).directory(dir).start()
+        try {
+            val facts = factsOf(scriptName) ?: error("evidence command returned no fields")
+            assertEquals("active script is positively identified", true, facts.processActive)
+        } finally {
+            running.destroyForcibly()
+            running.waitFor(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
     fun missingOrGarbledStartedLineIsUnknownNotAbsent() {
         assertNull("пустой ответ — свидетельства нет", LockOp.parseEvidence(""))
         assertNull("ответ без STARTED/DONE — свидетельства нет",
@@ -146,29 +204,17 @@ class Iter61SoundEvidenceTest {
     }
 
     @Test
-    fun crashAfterHandoffGetsAtMostOneCompletionAndIsNeverDeclaredClosed() {
-        // iter62 §A3: «вечный фенс» заменён ОДНОКРАТНЫМ безопасным завершением (restore идемпотентен).
-        // Свойство, которое обязано сохраниться: операция НЕ объявляется закрытой без terminal.
+    fun handoffWithoutStartedMarkerIsNotRetriedFromAReadbackGuess() {
         val attempt = "/data/local/tmp/attempt_61h.sh"
-        val ports = Ports(bindTerminal() + (attempt to factsOf(attempt)),
-            outcome = LockOp.RestoreOutcome(true, false, 0, "PARTIAL", ""))
+        val ports = Ports(bindTerminal() + (attempt to factsOf("attempt_61h.sh")))
         val step = LockOp.reconStep(op(attempt, "restore_handoff:$attempt"), ports)
 
-        assertEquals("попытка завершения отправлена ровно один раз", 1, ports.restores)
-        assertNotEquals("операция не закрыта без terminal", LockOp.State.DONE, step.newState)
+        assertEquals("handoff без .started не даёт повтора", 0, ports.restores)
+        assertEquals("absence of .started has its own blocking diagnosis",
+            "previous_restore_started_marker_absent", step.reason)
         assertTrue("операция остаётся неразрешённой", step.unresolved)
-        val persist = step.persist ?: error("запись фазы обязательна")
-        assertTrue("однократность зафиксирована durable: ${persist.reason}",
-            persist.reason.startsWith(LockOp.COMPLETION_USED))
-
-        // Второй проход: повтора больше нет, состояние названо.
-        val second = Ports(bindTerminal() + (attempt to factsOf(attempt)),
-            outcome = LockOp.RestoreOutcome(true, false, 0, "PARTIAL", ""))
-        val step2 = LockOp.reconStep(persist.copy(restoreEv = attempt), second)
-        assertEquals("второго автоповтора нет", 0, second.restores)
-        assertEquals("состояние названо", "previous_restore_unresolved", step2.reason)
-        assertTrue(step2.unresolved)
-        assertTrue("поздний shell по-прежнему исключён как факт", step2.lateShell || step2.unresolved)
+        assertFalse("однократное завершение не расходуется без положительного старта",
+            step.persist?.reason.orEmpty().startsWith(LockOp.COMPLETION_USED))
     }
 
     @Test
@@ -183,8 +229,24 @@ class Iter61SoundEvidenceTest {
         val step = LockOp.reconStep(op(attempt, "restore_prepared"), ports)
 
         assertEquals("противоречие не выдаётся за безопасный повтор",
-            "previous_restore_unresolved", step.reason)
+            "restore_quiesced_unproven", step.reason)
         assertEquals("отправки нет", 0, ports.restores)
+    }
+
+    @Test
+    fun durableNotSentPhaseIsContradictedByAProcessMatchEvenWithoutFiles() {
+        val attempt = "/data/local/tmp/prepared_live_61.sh"
+        val liveWithoutFiles = LockOp.EvidenceFacts(
+            started = "0", done = "none", scriptPresent = false,
+            terminalProven = false, processActive = true
+        )
+        val ports = Ports(bindTerminal() + (attempt to liveWithoutFiles))
+        val step = LockOp.reconStep(op(attempt, "restore_prepared"), ports)
+
+        assertEquals("positive process match defeats the journal's no-handoff inference",
+            "previous_restore_active", step.reason)
+        assertEquals("no competing restore is sent", 0, ports.restores)
+        assertTrue(step.unresolved && step.lateShell)
     }
 
     @Test

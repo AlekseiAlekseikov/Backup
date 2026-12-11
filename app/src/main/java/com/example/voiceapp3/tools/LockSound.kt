@@ -936,11 +936,8 @@ object LockSound {
         val appCtx = ctx.applicationContext
         // P1: всё что ниже — ADB/mount, на BgWorker а не на main.
         BgWorker.post("LockSound.bind") {
-            // Обычная отправка ждёт полной сверки. Только для изолированного late-shell ниже
-            // передадим bind-скрипту точные старые stage-пути, чтобы новый слой мог безопасно
-            // лечь поверх них, не снимая их и не заменяя их evidence/state.
-            var lateShellStages = emptyList<String>()
-            var corruptRecoveryMarker: LockOp.CorruptJournalMarker? = null
+            // Обычная отправка ждёт полной сверки; любой конфликт/неизвестное состояние
+            // останавливает bind до разрешения предыдущей операции.
             // iter52 §5.1(2): незавершённую операцию нельзя перетирать новой. Сверяем журнал
             // ДО записи собственного PLANNED; конфликт/unknown в общем случае остаётся блокировкой.
             // reconcileFirst=false — это вызов ИЗ сверки: иначе сверка → применение → сверка
@@ -967,60 +964,13 @@ object LockSound {
                             return@post
                         }
                         is LockOp.SoundRecovery.Conflict -> {
-                            if (recovery.mayStartDistinctBind) {
-                                val lateIds = recovery.lateShellOps.distinct()
-                                val journalCorruptRecovery = recovery.reason.startsWith("journal_corrupt:")
-                                val marker = if (journalCorruptRecovery)
-                                    LockOp.readCorruptJournalMarker(opFile(appCtx)) else null
-                                val markerMatchesRecovery = !journalCorruptRecovery ||
-                                    (marker != null && marker.recoveryBindOpId.isEmpty() &&
-                                        marker.unresolvedIds.distinct().toSet() == lateIds.toSet())
-                                val journalRead = readOpJournal(appCtx)
-                                val journal = (journalRead as? LockOp.JournalRead.Readable)?.value
-                                val oldOps = lateIds.mapNotNull { journal?.ops?.get(it) }
-                                val unresolvedIds = journal?.unresolved()?.map { it.id }?.toSet()
-                                val journalConfirmsSeparateAttempt = markerMatchesRecovery && journal != null &&
-                                    journal.broken == 0 && lateIds.isNotEmpty() &&
-                                    unresolvedIds == lateIds.toSet() && oldOps.size == lateIds.size &&
-                                    oldOps.all { old ->
-                                        (old.state == LockOp.State.UNDEFINED ||
-                                            (journalCorruptRecovery && old.state == LockOp.State.PLANNED)) &&
-                                            old.evidence.isNotBlank() &&
-                                            old.stage.startsWith(MountInfo.STAGE_PREFIX) &&
-                                            old.stage.endsWith(".wav") &&
-                                            old.targets.isNotEmpty() && old.targets.all { isOurLockPath(it) }
-                                    }
-                                if (!journalConfirmsSeparateAttempt) {
-                                    AppLog.e(appCtx, TAG, "LOCKSOUND_BIND BLOCKED ${recovery.wire()} " +
-                                        "reason=late_shell_journal_mismatch action=no_send " +
-                                        "(неизвестная операция не переписана; нет подтверждённого набора её stage/evidence)")
-                                    recordBindFailure("reconcile_conflict:late_shell_journal_mismatch", appCtx,
-                                        deterministic = false)
-                                    markUnknown(appCtx, "recovery_conflict:" + recovery.reason)
-                                    lastReconcilePendingReason = recovery.reason
-                                    return@post
-                                }
-                                // Сохраняем адреса/состояния старых операций как есть. Новый nonce,
-                                // stage и opId ниже создадут самостоятельную запись; mount-скрипт
-                                // может только накрыть известный старый слой, но не снять его.
-                                corruptRecoveryMarker = marker
-                                lateShellStages = oldOps.map { it.stage }
-                                markUnknown(appCtx, (if (journalCorruptRecovery) "journal_corrupt:" else "late_shell_possible:") +
-                                    lateIds.joinToString(",") + ":separate_bind_pending")
-                                AppLog.w(appCtx, TAG, "LOCKSOUND_BIND RECOVERY ${recovery.wire()} " +
-                                    "action=send_separate old_terminal=unknown old_evidence=preserved " +
-                                    "old_ops=${lateIds.joinToString(",")} " +
-                                    "(новая bind-операция получает отдельный ID; старые записи и evidence не перезаписываются)")
-                                lastReconcilePendingReason = recovery.reason
-                            } else {
-                                AppLog.e(appCtx, TAG, "LOCKSOUND_BIND BLOCKED ${recovery.wire()} " +
-                                    "action=no_send (журнал/слой не разрешён: намерение сохранено, " +
-                                    "новый bind не отправляется)")
-                                recordBindFailure("reconcile_conflict:" + recovery.reason, appCtx, deterministic = false)
-                                markUnknown(appCtx, "recovery_conflict:" + recovery.reason)
-                                lastReconcilePendingReason = recovery.reason
-                                return@post
-                            }
+                            AppLog.e(appCtx, TAG, "LOCKSOUND_BIND BLOCKED ${recovery.wire()} " +
+                                "action=no_send (журнал/операция не разрешены: намерение сохранено, " +
+                                "конкурирующий bind не отправляется)")
+                            recordBindFailure("reconcile_conflict:" + recovery.reason, appCtx, deterministic = false)
+                            markUnknown(appCtx, "recovery_conflict:" + recovery.reason)
+                            lastReconcilePendingReason = recovery.reason
+                            return@post
                         }
                     }
                 }
@@ -1084,7 +1034,7 @@ object LockSound {
                 // доказывается по /proc/self/mountinfo (mount ID + root), а не по первому полю
                 // /proc/mounts (там устройство ФС). `umount … || true` внутри больше нет:
                 // rc фиксируется, результат перечитывается, «снято» заявляется только по факту.
-                val bindScript = LockMountScripts.bindScript(stagePath, lateShellStages)
+                val bindScript = LockMountScripts.bindScript(stagePath)
                 // iter33h A1.5: перед любой записью маунта — проверка пути. Скрипт трогает только
                 // /vendor/etc/carlock/*.wav; если глоб вдруг вернёт что-то другое, это отсекается здесь.
                 // iter51 §3.2: список целей читается ДО монтирования и с проверкой rc. Раньше
@@ -1138,9 +1088,6 @@ object LockSound {
                     id = opId, gen = gen, desired = true, stage = stagePath,
                     targets = glideTargets, state = LockOp.State.PLANNED,
                     evidence = prepared.evidencePath,
-                    reason = corruptRecoveryMarker?.let {
-                        "journal_corrupt_recovery:${it.originalSha256}"
-                    }.orEmpty()
                 )
                 val journalOk = writeOpJournal(appCtx, op)
                 if (!journalOk) {
@@ -1148,19 +1095,6 @@ object LockSound {
                         "op=$opId action=none (учёт не записан — необратимый bind не отправляем)")
                     recordBindFailure("journal_not_confirmed", appCtx, deterministic = false)
                     return@post
-                }
-                corruptRecoveryMarker?.let { marker ->
-                    if (!LockOp.linkCorruptJournalRecovery(opFile(appCtx), marker, op.id)) {
-                        AppLog.e(ctx, TAG, "LOCKSOUND_BIND SKIP reason=corrupt_marker_link_unconfirmed " +
-                            "op=${op.id} archive=${marker.archiveName} action=no_send " +
-                            "(отдельная bind-операция записана, но marker не подтверждён; shell не отправлен)")
-                        recordBindFailure("corrupt_marker_link_unconfirmed", appCtx, deterministic = false)
-                        markUnknown(appCtx, "journal_corrupt_marker_link_unconfirmed")
-                        return@post
-                    }
-                    AppLog.i(ctx, TAG, "LOCKSOUND_JOURNAL_RECOVERY linked=1 " +
-                        "old_ops=${marker.unresolvedIds.joinToString(",")} new_op=${op.id} " +
-                        "(старая evidence не переписана; отдельный PLANNED сохранён до отправки)")
                 }
                 AppLog.i(ctx, TAG, "LOCKSOUND_OP planned ${op.wire()} evidence=${op.evidence} " +
                     "(запись журнала подтверждена чтением ДО mount; путь-свидетельство известен " +
@@ -1305,7 +1239,6 @@ object LockSound {
                     if (appliedConfirmed) {
                         cleanupCommittedBindEvidence(appCtx, op.id, op.evidence)
                         val archiveMarker = LockOp.readCorruptJournalMarker(opFile(appCtx))
-                            ?: corruptRecoveryMarker
                         val archivedIds = archiveMarker?.unresolvedIds?.toSet().orEmpty()
                         val journalAfter = (readOpJournal(appCtx) as? LockOp.JournalRead.Readable)?.value
                         val journalUnresolved = journalAfter?.unresolved()?.size?.toString() ?: "unknown"
@@ -2027,16 +1960,26 @@ object LockSound {
              */
             override fun observe(op: LockOp.BindOp): LockOp.Reconcile? {
                 val script = LockMountScripts.observeScript(op.targets.map { it to op.stage })
-                val r = runCatching { AdbClient.execute(script, 15000, expectRoot = false) }.getOrNull()
-                if (r == null) {
-                    AppLog.w(appCtx, TAG, "LOCKSOUND_OBSERVE op=${op.id} action=unreadable " +
-                        "(состояние целей не прочитано: остаётся неизвестным)")
+                // The observer is >4 KiB for the production target set. Use the same verified
+                // chunked transport as other scripts; parse no partial/lost stdout as a readback.
+                val result = runCatching {
+                    AdbClient.executeScriptDetailed("lock_observe", script, 15000, expectRoot = false)
+                }.getOrNull()
+                if (result == null || result.state != ScriptDelivery.State.RUN_CONFIRMED ||
+                    result.payloadRc == ScriptDelivery.RC_UNKNOWN) {
+                    AppLog.w(appCtx, TAG, "LOCKSOUND_OBSERVE op=${op.id} " +
+                        "transport=${result?.state?.name?.lowercase() ?: "unreadable"} " +
+                        "rc=${result?.rc ?: "none"} payload_rc=${result?.payloadRc ?: "unknown"} " +
+                        "bytes=${result?.plan?.bytes ?: "unknown"} action=unproven " +
+                        "(скрипт/terminal не подтверждён; stdout не используется как readback)")
                     return null
                 }
-                val detail = LockOp.reconcileDetail(r.first, r.second, op.targets)
-                AppLog.i(appCtx, TAG, "LOCKSOUND_OBSERVE op=${op.id} rc=${r.first} " +
-                    "verdict=${detail.verdict.name.lowercase()} proven=${detail.proven.size} " +
-                    "missing=${detail.missing.size} action=none")
+                val detail = LockOp.reconcileDetail(result.payloadRc, result.out, op.targets)
+                AppLog.i(appCtx, TAG, "LOCKSOUND_OBSERVE op=${op.id} " +
+                    "transport=${result.state.name.lowercase()} rc=${result.payloadRc} " +
+                    "bytes=${result.plan.bytes} verdict=${detail.verdict.name.lowercase()} " +
+                    "proven=${detail.proven.size} owned=${detail.owned.size} " +
+                    "missing=${detail.missing.size} action=readback")
                 return detail.verdict
             }
 
@@ -2153,7 +2096,8 @@ object LockSound {
             // Одна запись на проход: состояние + обновлённый адрес свидетельства restore.
             // iter60 §5: без durable DONE операция НЕ объявляется закрытой — она остаётся
             // незавершённой, а проход сообщает «журнал не закреплён» вместо «готово».
-            val journalOk = finishOpJournal(appCtx, step.persist ?: op, step.newState, step.reason)
+            val durable = step.persist ?: op.copy(reason = step.reason)
+            val journalOk = finishOpJournal(appCtx, durable, step.newState, durable.reason)
             if (!journalOk) {
                 journalUnconfirmed += op.id
                 unresolvedNow += op.id

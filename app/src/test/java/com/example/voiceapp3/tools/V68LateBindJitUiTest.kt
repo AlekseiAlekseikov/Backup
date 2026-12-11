@@ -21,49 +21,33 @@ class V68LateBindJitUiTest {
     private fun reflectedMethod(target: Any, name: String, parameterCount: Int): Method? =
         target.javaClass.methods.firstOrNull { it.name == name && it.parameterCount == parameterCount }
 
-    private fun lateBindPermission(recovery: LockOp.SoundRecovery): Boolean {
-        val getter = reflectedMethod(recovery, "getMayStartDistinctBind", 0)
-        assertNotNull("SoundRecovery must expose the narrowly scoped separate-bind decision", getter)
-        return getter!!.invoke(recovery) as Boolean
-    }
-
     @Test
-    fun lateShellAllowsOnlyANewDistinctBindAndOnlyWhenItIsTheWholeConflict() {
-        val allowed = LockOp.recoveryGate(
-            unresolved = listOf("bind_old"),
-            conflict = "late_shell_possible:bind_old",
-            lateShell = listOf("bind_old"),
-            readOnlyPass = false
-        )!!
-        assertTrue(allowed is LockOp.SoundRecovery.Conflict)
-        assertTrue("permission is for a separate new operation, not a DONE claim", lateBindPermission(allowed))
-
-        val mixed = LockOp.recoveryGate(
-            unresolved = listOf("bind_old", "bind_other"),
-            conflict = "late_shell_possible:bind_old",
-            lateShell = listOf("bind_old"),
-            readOnlyPass = false
-        )!!
-        assertFalse("another unresolved operation still blocks the exception", lateBindPermission(mixed))
-
-        val foreignConflict = LockOp.recoveryGate(
-            unresolved = listOf("bind_old"),
-            conflict = "foreign_above:bind_old",
-            lateShell = listOf("bind_old"),
-            readOnlyPass = false
-        )!!
-        assertFalse("a foreign-layer conflict is not bypassed", lateBindPermission(foreignConflict))
-
-        val readOnly = LockOp.recoveryGate(
-            unresolved = listOf("bind_old"),
-            conflict = "late_shell_possible:bind_old",
-            lateShell = listOf("bind_old"),
-            readOnlyPass = true
-        )!!
-        assertFalse("a read-only reconciliation pass never authorizes a bind", lateBindPermission(readOnly))
-
+    fun unresolvedConflictsNeverAuthorizeACompetingBind() {
+        val cases = listOf(
+            LockOp.recoveryGate(
+                unresolved = listOf("bind_old"), conflict = "late_shell_possible:bind_old",
+                lateShell = listOf("bind_old"), readOnlyPass = false
+            ),
+            LockOp.recoveryGate(
+                unresolved = listOf("bind_old", "bind_other"), conflict = "late_shell_possible:bind_old",
+                lateShell = listOf("bind_old"), readOnlyPass = false
+            ),
+            LockOp.recoveryGate(
+                unresolved = listOf("bind_old"), conflict = "foreign_above:bind_old",
+                lateShell = listOf("bind_old"), readOnlyPass = false
+            ),
+            LockOp.recoveryGate(
+                unresolved = listOf("bind_old"), conflict = "late_shell_possible:bind_old",
+                lateShell = listOf("bind_old"), readOnlyPass = true
+            )
+        )
+        for (state in cases) {
+            assertTrue("unresolved/foreign history remains a conflict", state is LockOp.SoundRecovery.Conflict)
+            assertFalse("conflict never permits a side effect", state!!.mayBind)
+        }
         val pending = LockOp.recoveryGate(listOf("bind_old"), null, emptyList(), readOnlyPass = false)!!
-        assertFalse("ordinary pending remains blocked", lateBindPermission(pending))
+        assertTrue(pending is LockOp.SoundRecovery.Pending)
+        assertFalse("ordinary pending also blocks", pending.mayBind)
     }
 
     @Test
@@ -91,16 +75,16 @@ class V68LateBindJitUiTest {
     }
 
     @Test
-    fun lockSoundUsesSeparateIdentityAndAllowsStackingOnlyAboveKnownLateShellStages() {
+    fun lockSoundBlocksConflictsBeforeCreatingACompetingBind() {
         val lockSound = source("src/main/java/com/example/voiceapp3/tools/LockSound.kt")
-        assertTrue("only the explicit late-shell policy can continue after recovery",
-            lockSound.contains("recovery.mayStartDistinctBind"))
-        assertTrue("the exception is logged as a separate send, not as old-op completion",
-            lockSound.contains("action=send_separate") && lockSound.contains("old_terminal=unknown"))
-        assertTrue("previous unresolved stages are read from their own journal entries",
-            lockSound.contains("lateShellStages"))
-        assertTrue("the new bind passes only those known stages to the mount script",
-            lockSound.contains("LockMountScripts.bindScript(stagePath, lateShellStages)"))
+        assertTrue("conflict handling returns without sending",
+            lockSound.contains("is LockOp.SoundRecovery.Conflict ->") &&
+                lockSound.contains("action=no_send") && lockSound.contains("return@post"))
+        assertFalse("no separate bind exception remains", lockSound.contains("mayStartDistinctBind"))
+        assertFalse("no old late-shell operation is stacked under a new bind",
+            lockSound.contains("action=send_separate") || lockSound.contains("lateShellStages"))
+        assertTrue("normal bind does not pass unresolved stages",
+            lockSound.contains("LockMountScripts.bindScript(stagePath)"))
         assertTrue("each attempt has a fresh nonce in its stage identity",
             lockSound.contains("val bindNonce = ScriptDelivery.newNonce()") &&
                 lockSound.contains("carlock_custom_g${'$'}{gen}_${'$'}{contentHash}_${'$'}bindNonce.wav"))
@@ -108,30 +92,30 @@ class V68LateBindJitUiTest {
             lockSound.contains("val opId = \"bind_${'$'}{gen}_${'$'}bindNonce\""))
         assertTrue("delivery evidence uses that same nonce",
             lockSound.contains("ScriptDelivery.prepare(\"lock_bind\", bindScript, nonce = bindNonce)"))
-        assertTrue("the new operation still gates applied on complete mount evidence and its own durable DONE",
+        assertTrue("the bind still gates applied on complete mount evidence and its own durable DONE",
             lockSound.contains("val appliedConfirmed = complete && journalConfirmed"))
-        assertFalse("the exception does not bypass the prepared delivery path with a raw mount command",
+        assertFalse("no raw mount command bypasses the prepared delivery path",
             lockSound.contains("su 0 mount -o bind"))
+    }
 
-        val stackMethod = reflectedMethod(LockMountScripts, "bindScript", 2)
-        assertNotNull("bindScript must accept explicit prior late-shell stages only", stackMethod)
-        val newStage = "/data/local/tmp/carlock_custom_g3_abcdef12_0123456789abcdef.wav"
-        val oldStage = "/data/local/tmp/carlock_custom_g2_12345678.wav"
-        val script = stackMethod!!.invoke(
-            LockMountScripts,
-            newStage,
-            listOf(oldStage)
-        ) as String
-        assertTrue(script.contains("is_known_previous_root"))
-        assertTrue(script.contains("action=stack_without_removal"))
-        assertTrue("only the journaled prior staging path is allowlisted",
-            script.contains("expected_root_for '$oldStage'"))
-
-        val normalMethod = reflectedMethod(LockMountScripts, "bindScript", 1)
-        assertNotNull("ordinary bind overload remains available", normalMethod)
-        val ordinary = normalMethod!!.invoke(LockMountScripts, newStage) as String
-        assertFalse("ordinary binds do not gain permission to stack over arbitrary layers",
-            ordinary.contains("action=stack_without_removal"))
+    @Test
+    fun generationChangeLeavesTheOldAttemptUnresolvedAndNeverAppliedAsCurrent() {
+        val lockSound = source("src/main/java/com/example/voiceapp3/tools/LockSound.kt")
+        val generationCheck = lockSound.indexOf("val genChanged = bindGen != gen")
+        assertTrue("bind compares the captured generation to the current owner generation",
+            generationCheck >= 0)
+        val staleStart = lockSound.indexOf("if (genChanged || desiredOff)", generationCheck)
+        val nextBranch = lockSound.indexOf("\n                if (ok) {", staleStart)
+        assertTrue("stale-generation branch is bounded before the normal success branch",
+            staleStart > generationCheck && nextBranch > staleStart)
+        val stale = lockSound.substring(staleStart, nextBranch)
+        assertTrue("stale attempt is durably left unresolved with its original identity",
+            stale.contains("finishOpJournal(appCtx, op, LockOp.State.UNDEFINED,"))
+        assertTrue("current intent is reconciled after stale completion",
+            stale.contains("convergeAfterBind(appCtx, desiredOff)"))
+        assertTrue("stale intent is not marked applied", stale.contains("markApplied(appCtx, false"))
+        assertFalse("old evidence is not cleaned before durable resolution",
+            stale.contains("cleanupCommittedBindEvidence"))
     }
 
     private fun runtimeJitPosition(state: String): Boolean? {

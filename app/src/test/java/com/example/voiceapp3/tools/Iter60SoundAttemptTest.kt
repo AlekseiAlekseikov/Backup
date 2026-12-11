@@ -96,7 +96,7 @@ class Iter60SoundAttemptTest {
     fun provenNotSentAttemptIsRetriedInsteadOfBlockingForever() {
         // Прошлая попытка: restore доказанно не уходил, `restoreEv` сохранён (дефект iter59:
         // именно это состояние делало `previous_restore_unresolved` и запрещало восстановление).
-        val ports = Ports(facts = bindTerminal() + (attemptA to facts("", "", present = false)),
+        val ports = Ports(facts = bindTerminal() + (attemptA to facts("0", "", present = false)),
             restoreOutcome = LockOp.RestoreOutcome(true, false, 0, "STOCK_OK:$t1", ""))
         val blocked = LockOp.reconStep(op(restoreEv = attemptA, reason = "restore_not_sent:socket_closed"), ports)
 
@@ -139,8 +139,8 @@ class Iter60SoundAttemptTest {
             restoreOutcome = LockOp.RestoreOutcome(true, false, 0, "STOCK_OK:$t1", "")
         )
         val stepB = LockOp.reconStep(op(restoreEv = attemptA, reason = "restore_prepared"), afterSend)
-        assertEquals("после send — previous_restore_unresolved",
-            "previous_restore_unresolved", stepB.reason)
+        assertEquals("started exists and no process is active, but readback is unproven",
+            "restore_quiesced_unproven", stepB.reason)
         assertEquals("новая отправка запрещена", 0, afterSend.restores)
         ensureTrue("операция не закрыта", stepB.unresolved)
 
@@ -197,7 +197,7 @@ class Iter60SoundAttemptTest {
             restoreOutcome = LockOp.RestoreOutcome(true, false, 0, "STOCK_OK:$t1", "")
         )
         val step = LockOp.reconStep(op(restoreEv = attemptA, reason = "restore_outcome_unknown"), ports)
-        assertEquals("previous_restore_unresolved", step.reason)
+        assertEquals("previous_restore_evidence_unreadable", step.reason)
         assertEquals("новая отправка запрещена", 0, ports.restores)
     }
 

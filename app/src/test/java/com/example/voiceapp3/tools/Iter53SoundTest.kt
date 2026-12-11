@@ -42,6 +42,35 @@ class Iter53SoundTest {
     }
 
     @Test
+    fun observerOwnProofIsDistinctFromIntermediateRestoreProofs() {
+        val observed = LockOp.reconcileDetail(
+            0, "OWN_PROOF:/t1 source=observe root=/stage/x\n", listOf("/t1")
+        )
+        assertEquals(LockOp.Reconcile.OWN_LAYER_PRESENT, observed.verdict)
+        assertEquals(listOf("/t1"), observed.owned)
+        assertTrue(observed.proven.isEmpty())
+
+        val intermediateOnly = LockOp.reconcileDetail(
+            0, "OWN_PROOF:/t1 method=root mid=7 root=/stage/x\n", listOf("/t1")
+        )
+        assertEquals("restore's intermediate ownership check is not a current-state readback",
+            LockOp.Reconcile.UNPROVEN, intermediateOnly.verdict)
+        assertTrue(intermediateOnly.owned.isEmpty())
+
+        // Restore legitimately prints one ownership proof and one successful umount per layer,
+        // then exactly one final stock marker. Intermediate proofs are not duplicate finals.
+        val restored = LockOp.reconcileDetail(
+            0,
+            "OWN_PROOF:/t1 layer=top\nUMOUNTED_OK:/t1\n" +
+                "OWN_PROOF:/t1 layer=under\nUMOUNTED_OK:/t1\nSTOCK_OK:/t1\n",
+            listOf("/t1")
+        )
+        assertEquals(LockOp.Reconcile.STOCK_RESTORED, restored.verdict)
+        assertEquals(listOf("/t1"), restored.proven)
+        assertTrue(restored.duplicates.isEmpty())
+    }
+
+    @Test
     fun nonzeroRcWinsOverSuccessMarkers() {
         // iter52: rc проверялся ПОСЛЕ маркеров → «umount не удался, но успех напечатан» давал DONE.
         val out = "STOCK_OK:/t1\nUMOUNT_FAILED:/t2\nSTOCK_OK:/t2\n"

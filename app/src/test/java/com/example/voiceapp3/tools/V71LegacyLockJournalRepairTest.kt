@@ -68,7 +68,14 @@ class V71LegacyLockJournalRepairTest {
             assertEquals("legacy_append_boundary", repaired.repairPath)
             assertEquals(0, repaired.removedLines)
             assertTrue(repaired.diagnostics.any { it.contains("stage=archive_identity result=mismatch") })
-            assertTrue(repaired.diagnostics.any { it.contains("stage=boundary_repair result=verified") })
+            assertTrue("verified boundary telemetry carries format, byte offset, sizes, backup and path",
+                repaired.diagnostics.any {
+                    it.contains("stage=boundary_repair result=verified") &&
+                        it.contains("format=timestamp_pipe_semicolon_kv") &&
+                        it.contains("boundary_offset_bytes=") && it.contains("expected_prefix_bytes=") &&
+                        it.contains("found_active_bytes=") && it.contains("backup=") &&
+                        it.contains("repair_path=insert_lf_after_verified_archive_prefix")
+                })
             assertTrue(repaired.diagnostics.any { it.contains("stage=repair_readback result=verified") })
             val active = LockOp.parseJournal(journalFile.readText())
             assertEquals(0, active.broken)
@@ -134,7 +141,7 @@ class V71LegacyLockJournalRepairTest {
                 lateShell = emptyList(),
                 readOnlyPass = false,
             ) as? LockOp.SoundRecovery.Conflict ?: error("expected blocked cleanup conflict")
-            assertFalse("unproven archive identity must keep bind blocked", gate.mayStartDistinctBind)
+            assertFalse("unproven archive identity must keep bind blocked", gate.mayBind)
         } finally {
             dir.deleteRecursively()
         }

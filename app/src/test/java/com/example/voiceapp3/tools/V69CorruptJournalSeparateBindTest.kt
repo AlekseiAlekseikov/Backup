@@ -15,16 +15,14 @@ class V69CorruptJournalSeparateBindTest {
             evidence = evidence, reason = reason)
 
     @Test
-    fun journalCorruptionAllowsSeparateBindForKnownUnresolvedIdsOnlyOnWritablePass() {
+    fun journalCorruptionBlocksCompetingBindEvenOnWritablePass() {
         val recovery = LockOp.recoveryGate(
             unresolved = listOf("bind_a", "bind_b"),
             conflict = "journal_corrupt:broken=1",
             lateShell = emptyList(),
             readOnlyPass = false
         ) as LockOp.SoundRecovery.Conflict
-        assertEquals(listOf("bind_a", "bind_b"), recovery.lateShellOps)
-        assertTrue(recovery.mayStartDistinctBind)
-        assertFalse(recovery.mayBind)
+        assertFalse("corrupt archive never authorizes a competing bind", recovery.mayBind)
     }
 
     @Test
@@ -33,37 +31,34 @@ class V69CorruptJournalSeparateBindTest {
             unresolved = listOf("bind_a"), conflict = "journal_corrupt:broken=1",
             lateShell = emptyList(), readOnlyPass = true
         ) as LockOp.SoundRecovery.Conflict
-        assertTrue(readOnly.lateShellOps.isEmpty())
-        assertFalse(readOnly.mayStartDistinctBind)
+        assertFalse(readOnly.mayBind)
 
         val noKnownOps = LockOp.recoveryGate(
             unresolved = emptyList(), conflict = "journal_corrupt:broken=1",
             lateShell = emptyList(), readOnlyPass = false
         ) as LockOp.SoundRecovery.Conflict
-        assertTrue(noKnownOps.lateShellOps.isEmpty())
-        assertFalse(noKnownOps.mayStartDistinctBind)
+        assertFalse(noKnownOps.mayBind)
 
         val unrelated = LockOp.recoveryGate(
             unresolved = listOf("bind_a"), conflict = "journal_unknown:io",
             lateShell = emptyList(), readOnlyPass = false
         ) as LockOp.SoundRecovery.Conflict
-        assertTrue(unrelated.lateShellOps.isEmpty())
-        assertFalse(unrelated.mayStartDistinctBind)
+        assertFalse(unrelated.mayBind)
     }
 
     @Test
-    fun lateShellExceptionStillRequiresAnExactSetMatch() {
+    fun lateShellConflictBlocksCompetingBindRegardlessOfSetMatch() {
         val exact = LockOp.recoveryGate(
             unresolved = listOf("bind_a"), conflict = "late_shell_possible:bind_a",
             lateShell = listOf("bind_a"), readOnlyPass = false
         ) as LockOp.SoundRecovery.Conflict
-        assertEquals(listOf("bind_a"), exact.lateShellOps)
+        assertFalse("even an exact late-shell identity remains blocked", exact.mayBind)
 
         val mismatch = LockOp.recoveryGate(
             unresolved = listOf("bind_a", "bind_b"), conflict = "late_shell_possible:bind_a",
             lateShell = listOf("bind_a"), readOnlyPass = false
         ) as LockOp.SoundRecovery.Conflict
-        assertTrue(mismatch.lateShellOps.isEmpty())
+        assertFalse("a mismatch also remains blocked", mismatch.mayBind)
     }
 
     @Test
@@ -90,6 +85,16 @@ class V69CorruptJournalSeparateBindTest {
             val afterLink = LockOp.cleanupCorruptedJournal(file)
             assertTrue("linked marker accepted: ${afterLink.failure}", afterLink.success)
             assertEquals(newOp.id, afterLink.marker?.recoveryBindOpId)
+            assertEquals("verified_no_rewrite", afterLink.repairPath)
+            assertTrue("clean active/archive equality is explicitly evidenced",
+                afterLink.diagnostics.any {
+                    it.contains("stage=archive_identity result=verified") &&
+                        it.contains("format=timestamp_pipe_semicolon_kv") &&
+                        it.contains("expected_marker=") && it.contains("found_marker=") &&
+                        it.contains("backup=") && it.contains("archive_bytes=") &&
+                        it.contains("active_bytes=") && it.contains("offset=not_applicable") &&
+                        it.contains("repair_path=verified_no_rewrite")
+                })
             assertEquals(LockOp.State.UNDEFINED, LockOp.parseJournal(file.readText()).ops[old.id]?.state)
             assertEquals(old.evidence, LockOp.parseJournal(file.readText()).ops[old.id]?.evidence)
 
@@ -132,7 +137,7 @@ class V69CorruptJournalSeparateBindTest {
     }
 
     @Test
-    fun productionUsesCorruptionMarkerToSendDistinctBindAndLeavesOldOpsUntouched() {
+    fun productionBlocksACompetingBindOnCorruptOrUnresolvedHistory() {
         val sound = File("app/src/main/java/com/example/voiceapp3/tools/LockSound.kt").readText()
         val cleanupStart = sound.indexOf("internal fun reconcilePendingOps(")
         val cleanupEnd = sound.indexOf("/** Тело сверки", cleanupStart)
@@ -141,20 +146,17 @@ class V69CorruptJournalSeparateBindTest {
         assertTrue(reconcileBody.contains("marker.unresolvedIds"))
         assertTrue(reconcileBody.contains("readOnlyPass = !allowRestore"))
 
-        val gateStart = sound.indexOf("private fun applySystemLockSoundBind(")
-        val gateEnd = sound.indexOf("lateShellStages = oldOps.map { it.stage }", gateStart)
-        assertTrue(gateStart >= 0 && gateEnd > gateStart)
-        val bindGate = sound.substring(gateStart, gateEnd)
-        assertTrue(bindGate.contains("recovery.reason.startsWith(\"journal_corrupt:\")"))
-        assertTrue(sound.contains("LockOp.linkCorruptJournalRecovery(opFile(appCtx), marker, op.id)"))
-        assertTrue(bindGate.contains("old.state == LockOp.State.UNDEFINED ||"))
-        assertTrue(bindGate.contains("old.evidence.isNotBlank()"))
-        assertTrue(bindGate.contains("journal.broken == 0"))
-        assertTrue(sound.contains("action=send_separate"))
-
-        val op = File("app/src/main/java/com/example/voiceapp3/tools/LockOp.kt").readText()
-        assertTrue(op.contains("onlyJournalCorrupt -> unresolvedIds"))
-        assertTrue(op.contains("recoveryBindOpId"))
+        val bindStart = sound.indexOf("private fun applySystemLockSoundBind(")
+        val bindEnd = sound.indexOf("// §5.2 iter47", bindStart)
+        assertTrue(bindStart >= 0 && bindEnd > bindStart)
+        val bindGate = sound.substring(bindStart, bindEnd)
+        assertTrue(bindGate.contains("is LockOp.SoundRecovery.Conflict ->"))
+        assertTrue(bindGate.contains("action=no_send"))
+        assertFalse(bindGate.contains("mayStartDistinctBind"))
+        assertFalse(bindGate.contains("action=send_separate"))
+        assertFalse(sound.contains("LockOp.linkCorruptJournalRecovery(opFile(appCtx), marker, op.id)"))
+        assertTrue(sound.contains("LockMountScripts.bindScript(stagePath)"))
+        assertTrue(sound.contains("val appliedConfirmed = complete && journalConfirmed"))
     }
 
     private fun tempDir(): File = File.createTempFile("v69-separate-bind", "").let { file ->

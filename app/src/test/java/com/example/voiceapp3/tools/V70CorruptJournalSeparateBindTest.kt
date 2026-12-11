@@ -49,8 +49,7 @@ class V70CorruptJournalSeparateBindTest {
                 lateShell = emptyList(),
                 readOnlyPass = false,
             ) as? LockOp.SoundRecovery.Conflict ?: error("expected corruption conflict")
-            assertEquals(listOf(old.id), gate.lateShellOps)
-            assertTrue(gate.mayStartDistinctBind)
+            assertFalse("unresolved archive row blocks a competing bind", gate.mayBind)
 
             val planned = op(
                 id = "bind_recovery",
@@ -128,7 +127,7 @@ class V70CorruptJournalSeparateBindTest {
     }
 
     @Test
-    fun productionKeepsSeparateBindDistinctAndReportsTruthfulOutcome() {
+    fun productionBlocksCompetingBindsUntilHistoryIsResolved() {
         val source = File("app/src/main/java/com/example/voiceapp3/tools/LockSound.kt").readText()
         val reconcileStart = source.indexOf("internal fun reconcilePendingOps(")
         val reconcileEnd = source.indexOf("/** Тело сверки", reconcileStart)
@@ -140,32 +139,15 @@ class V70CorruptJournalSeparateBindTest {
         assertTrue(reconcile.contains("readOnlyPass = !allowRestore"))
 
         val bindStart = source.indexOf("private fun applySystemLockSoundBind(")
-        val bindEnd = source.indexOf("lateShellStages = oldOps.map { it.stage }", bindStart)
+        val bindEnd = source.indexOf("// §5.2 iter47", bindStart)
         assertTrue(bindStart >= 0 && bindEnd > bindStart)
         val bindGate = source.substring(bindStart, bindEnd)
-        assertTrue(bindGate.contains("recovery.reason.startsWith(\"journal_corrupt:\")"))
-        assertTrue(bindGate.contains("journal.broken == 0"))
-        assertTrue(bindGate.contains("old.evidence.isNotBlank()"))
-        assertTrue(bindGate.contains("old.state == LockOp.State.UNDEFINED ||"))
-        assertTrue(source.contains("LockOp.linkCorruptJournalRecovery(opFile(appCtx), marker, op.id)"))
-        assertTrue(source.contains("action=send_separate"))
-
-        assertTrue(source.contains("LOCKSOUND_BIND sent=ok reason=none"))
-        assertTrue(source.contains("bind_sent=yes off_applied=no unresolved=0"))
-        assertTrue(source.contains("unresolved_scope=bind_op:"))
-        assertTrue(source.contains("journal_unresolved=\$journalUnresolved"))
-        assertTrue(source.contains("preserved_old_unresolved=\$archivedUnresolved"))
-
-        // Closing playback remains the OEM framework's job: normal app preference changes write
-        // its path/enable settings and invoke the same production bind, not a manual adb workflow.
-        val enableStart = source.indexOf("fun setEnabled(ctx: Context, enabled: Boolean)")
-        val enableEnd = source.indexOf("fun isUnlockSoundEnabled", enableStart)
-        assertTrue(enableStart >= 0 && enableEnd > enableStart)
-        val enableBody = source.substring(enableStart, enableEnd)
-        assertTrue(enableBody.contains("Settings.System.putString(ctx.contentResolver, SETTINGS_LOCK_CAR_AUDIO_PATH, customPath)"))
-        assertTrue(enableBody.contains("Settings.System.putString(ctx.contentResolver, SETTINGS_LOCK_CAR_AUDIO_ENABLE, oemSysVal)"))
-        assertTrue(enableBody.contains("applySystemLockSoundBind(ctx, File(sp))"))
-        assertTrue(source.contains("Звук ЗАКРЫТИЯ играется самим фреймворком Geely"))
+        assertTrue(bindGate.contains("is LockOp.SoundRecovery.Conflict ->"))
+        assertTrue(bindGate.contains("action=no_send"))
+        assertFalse(bindGate.contains("mayStartDistinctBind"))
+        assertFalse(bindGate.contains("action=send_separate"))
+        assertTrue(source.contains("LockMountScripts.bindScript(stagePath)"))
+        assertTrue(source.contains("val appliedConfirmed = complete && journalConfirmed"))
     }
 
     private fun tempDir(): File = File.createTempFile("v70-separate-bind", "").let { file ->

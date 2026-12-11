@@ -10,8 +10,8 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * iter62 §A3 — ЗВУК: восстановление из журнала и ОДНОКРАТНЫЙ безопасный путь завершения
- * handoff-Unknown (без вечного pending).
+ * iter62 §A3 — ЗВУК: восстановление из журнала и однократное завершение только после
+ * положительного started + полного process-scan quiescence и независимого owned-layer readback.
  *
  * Дефекты iter61:
  *  • `preparedRestore` — in-memory (`LockSound.kt:1830`): после рестарта процесса restore с durable
@@ -92,31 +92,56 @@ class Iter62SoundRecoveryTest {
     // ───────── A3-3: handoff-Unknown — РОВНО один безопасный повтор ─────────
 
     @Test
-    fun a3HandoffUnknownGetsExactlyOneSafeCompletionAttempt() {
-        val f = factsOf("never_ran.sh")!!
-        // Первый проход после crash: handoff есть, terminal нет ⇒ идемпотентный повтор завершения.
-        // Исход повтора намеренно НЕ доказывает сток, чтобы проверить именно однократность.
-        val first = Ports(bindTerminal() + (attemptA to f),
-            outcome = LockOp.RestoreOutcome(true, false, 0, "PARTIAL", ""))
+    fun a3HandoffUnknownGetsOneCompletionOnlyAfterQuiescenceAndOwnedReadback() {
+        File(dir, "started_a.sh.started").writeText("started=1\n")
+        val firstFacts = factsOf("started_a.sh")!!
+        assertEquals("positive started and complete idle scan", false, firstFacts.processActive)
+        val first = Ports(
+            bindTerminal() + (attemptA to firstFacts),
+            outcome = LockOp.RestoreOutcome(true, false, 0, "PARTIAL", ""),
+            observeResult = LockOp.Reconcile.OWN_LAYER_PRESENT
+        )
         val step1 = LockOp.reconStep(op(attemptA, "restore_handoff:$attemptA"), first)
-        assertEquals("повтор завершения отправлен", 1, first.restores)
-        val persist = step1.persist ?: error("запись фазы обязательна")
-        assertTrue("попытка помечена как использованная: ${persist.reason}",
-            persist.reason.startsWith(LockOp.COMPLETION_USED))
+        assertEquals("one bounded completion attempt is sent", 1, first.restores)
+        assertTrue("one-shot is included in the durable reason: ${step1.persist?.reason}",
+            step1.persist?.reason.orEmpty().startsWith(LockOp.COMPLETION_USED))
+        val persist = step1.persist ?: error("durable attempt identity is required")
 
-        // Второй проход: повтор уже был и снова без terminal ⇒ дальше НЕ повторяем.
-        val second = Ports(bindTerminal() + (attemptA to f),
-            outcome = LockOp.RestoreOutcome(true, false, 0, "PARTIAL", ""))
-        val step2 = LockOp.reconStep(persist.copy(restoreEv = attemptA), second)
-        assertEquals("второго автоматического повтора нет", 0, second.restores)
-        assertEquals("состояние названо", "previous_restore_unresolved", step2.reason)
-        assertTrue("операция не закрыта фиктивно", step2.unresolved)
+        // A read-only pass cannot spend or erase the one-shot completion marker.
+        File(dir, "started_ro.sh.started").writeText("started=1\n")
+        val readOnlyFacts = factsOf("started_ro.sh")!!
+        val readOnly = Ports(
+            bindTerminal() + (persist.restoreEv to readOnlyFacts),
+            observeResult = LockOp.Reconcile.OWN_LAYER_PRESENT,
+            readOnlyPass = true
+        )
+        val readOnlyStep = LockOp.reconStep(persist, readOnly)
+        assertEquals("read-only pass reports the remaining owned layer",
+            "restore_quiesced_own_layer", readOnlyStep.reason)
+        assertEquals("read-only pass does not send another restore", 0, readOnly.restores)
+        val afterReadOnly = readOnlyStep.persist ?: error("one-shot marker must remain durable")
+        assertTrue("one-shot marker survives read-only reconciliation",
+            afterReadOnly.reason.startsWith(LockOp.COMPLETION_USED))
+
+        File(dir, "started_b.sh.started").writeText("started=1\n")
+        val secondFacts = factsOf("started_b.sh")!!
+        val second = Ports(
+            bindTerminal() + (afterReadOnly.restoreEv to secondFacts),
+            outcome = LockOp.RestoreOutcome(true, false, 0, "PARTIAL", ""),
+            observeResult = LockOp.Reconcile.OWN_LAYER_PRESENT
+        )
+        val step2 = LockOp.reconStep(persist, second)
+        assertEquals("second automatic completion is blocked", 0, second.restores)
+        assertEquals("bounded exhaustion is explicit", "restore_completion_exhausted", step2.reason)
+        assertTrue(step2.unresolved)
     }
 
     @Test
     fun a3SuccessfulCompletionClosesTheOperationAndSendsOnce() {
-        val f = factsOf("never_ran.sh")!!
-        val ports = Ports(bindTerminal() + (attemptA to f))
+        File(dir, "started_success.sh.started").writeText("started=1\n")
+        val f = factsOf("started_success.sh")!!
+        val ports = Ports(bindTerminal() + (attemptA to f),
+            observeResult = LockOp.Reconcile.OWN_LAYER_PRESENT)
         val step = LockOp.reconStep(op(attemptA, "restore_handoff:$attemptA"), ports)
         assertEquals("одна отправка завершения", 1, ports.restores)
         assertEquals("операция закрыта по доказанному стоку", LockOp.State.DONE, step.newState)
@@ -125,7 +150,8 @@ class Iter62SoundRecoveryTest {
 
     @Test
     fun a3ReadOnlyPassClosesTheOperationOnlyByObservedStock() {
-        val f = factsOf("never_ran.sh")!!
+        File(dir, "started_readonly.sh.started").writeText("started=1\n")
+        val f = factsOf("started_readonly.sh")!!
         val used = op(attemptA, LockOp.COMPLETION_USED + attemptA)
         // (а) сток наблюдается — операция закрывается БЕЗ mutation.
         val stock = Ports(bindTerminal() + (attemptA to f),
@@ -139,7 +165,7 @@ class Iter62SoundRecoveryTest {
         val unknown = Ports(bindTerminal() + (attemptA to f),
             observeResult = null, readOnlyPass = true)
         val stepB = LockOp.reconStep(used, unknown)
-        assertEquals("previous_restore_unresolved", stepB.reason)
+        assertEquals("restore_quiesced_unproven", stepB.reason)
         assertEquals("мутаций не было", 0, unknown.restores)
         assertTrue(stepB.unresolved)
     }
@@ -163,13 +189,16 @@ class Iter62SoundRecoveryTest {
 
     @Test
     fun a3OtherAttemptsTerminalNeverClosesThisOne() {
+        File(dir, "started_current.sh.started").writeText("started=1\n")
+        val currentFacts = factsOf("started_current.sh")!!
         val other = "/data/local/tmp/voiceapp3_lock_restore_zzz.sh"
         File(dir, "zzz.sh").writeText("#!/bin/sh\ntrue\n")
         File(dir, "zzz.sh.started").writeText("started=1\n")
         File(dir, "zzz.sh.done").writeText("rc=0\n")
         val ports = Ports(
-            bindTerminal() + (other to factsOf("zzz.sh")) + (attemptA to factsOf("nothing_a.sh")),
-            outcome = LockOp.RestoreOutcome(true, false, 0, "PARTIAL", "")
+            bindTerminal() + (other to factsOf("zzz.sh")) + (attemptA to currentFacts),
+            outcome = LockOp.RestoreOutcome(true, false, 0, "PARTIAL", ""),
+            observeResult = LockOp.Reconcile.OWN_LAYER_PRESENT
         )
         val step = LockOp.reconStep(op(attemptA, "restore_handoff:$attemptA"), ports)
         assertNotEquals("чужая identity не закрывает попытку", LockOp.State.DONE, step.newState)
@@ -183,14 +212,17 @@ class Iter62SoundRecoveryTest {
 
     @Test
     fun a3DesiredFlipsDuringPendingConvergeToTheLastChoice() {
-        val f = factsOf("never_ran.sh")!!
+        File(dir, "started_flip.sh.started").writeText("started=1\n")
+        val f = factsOf("started_flip.sh")!!
         val opOn = op(attemptA, "restore_handoff:$attemptA")
-        val p1 = Ports(bindTerminal() + (attemptA to f))
+        val p1 = Ports(bindTerminal() + (attemptA to f),
+            outcome = LockOp.RestoreOutcome(true, true, -1, "", attemptA, "stdout_lost"),
+            observeResult = LockOp.Reconcile.OWN_LAYER_PRESENT)
         val s1 = LockOp.reconStep(opOn, p1)
         assertNotNull("первый проход что-то решил", s1)
         // Владелец переключил OFF (новая операция) и снова ON: каждая новая операция проходит
         // свою сверку, а прежняя закрывается наблюдаемым стоком в читающем проходе.
-        val opOff = opOn.copy(id = "bind_62_off", desired = false,
+        val opOff = opOn.copy(id = "bind_63_off", gen = 63L, desired = false,
             reason = LockOp.COMPLETION_USED + attemptA)
         val p2 = Ports(bindTerminal() + (attemptA to f),
             observeResult = LockOp.Reconcile.STOCK_RESTORED, readOnlyPass = true)
@@ -205,6 +237,12 @@ class Iter62SoundRecoveryTest {
     fun a3ProductionRebuildsPreparationFromTheJournalPath() {
         val src = File("app/src/main/java/com/example/voiceapp3/tools/LockSound.kt").readText()
         assertTrue("путь восстановления объявлен", src.contains("rebuildPrepared(op, attempt)"))
+        assertTrue("durable reason from ReconStep is not overwritten by its display reason",
+            src.contains("val durable = step.persist ?: op.copy(reason = step.reason)") &&
+                src.contains("finishOpJournal(appCtx, durable, step.newState, durable.reason)"))
+        assertTrue("observer uses bounded verified long-script transport",
+            src.contains("AdbClient.executeScriptDetailed(\"lock_observe\", script, 15000") &&
+                src.contains("result.state != ScriptDelivery.State.RUN_CONFIRMED"))
         assertTrue("имя строится по production-схеме",
             src.contains("voiceapp3_\" + ScriptDelivery.sanitize(name) + \"_\""))
         assertTrue("путь сверяется перед отправкой",
@@ -214,7 +252,7 @@ class Iter62SoundRecoveryTest {
         val op = File("app/src/main/java/com/example/voiceapp3/tools/LockOp.kt").readText()
         assertTrue("однократный повтор завершения объявлен", op.contains("COMPLETION_USED"))
         assertTrue("читающий проход закрывает по наблюдаемому стоку",
-            op.contains("observed_stock_after_unknown_restore"))
+            op.contains("observed_stock_after_quiescent_restore"))
         assertFalse("вечный deferReread для handoff-Unknown убран из этой ветки",
             op.contains("reason = \"previous_restore_unresolved\"),\n                deferReread = true,\n                note = \"прежний restore не терминален: новая попытка не отправляется\"\n            )\n        }\n\n        // ── 3"))
     }

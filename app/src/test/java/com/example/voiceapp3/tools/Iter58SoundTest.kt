@@ -162,7 +162,7 @@ class Iter58SoundTest {
         assertEquals("повторный umount не отправлен", 0, p.restores)
         assertEquals("новый адрес не готовился", 0, p.prepares)
         assertEquals(LockOp.State.UNDEFINED, step.newState)
-        assertEquals("previous_restore_unresolved", step.reason)
+        assertEquals("previous_restore_evidence_unreadable", step.reason)
         assertTrue("операция остаётся открытой: ${step.wire()}", step.unresolved && step.lateShell)
         assertTrue("конфликт назван: ${step.conflict}", step.conflict != null)
         assertFalse("bind запрещён", step.mayBind)

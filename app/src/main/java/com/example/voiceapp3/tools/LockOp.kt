@@ -47,7 +47,13 @@ internal object LockOp {
         val done: String,
         val scriptPresent: Boolean,
         /** `done` содержит `rc=<число>` → запуск ДОКАЗАННО завершился. */
-        val terminalProven: Boolean
+        val terminalProven: Boolean,
+        /**
+         * `true`/`false` только после полного read-only сканирования файлов `/proc/<pid>/cmdline`.
+         * `false` означает, что операция сейчас не исполняется; само по себе это НЕ успех.
+         * `null` (старый формат/неполный скан) никогда не снимает fence.
+         */
+        val processActive: Boolean? = null
     ) {
         val startedMark: StartedMark
             get() = when (started) {
@@ -57,7 +63,8 @@ internal object LockOp {
             }
 
         fun wire(): String = "started=$started done=$done script=$scriptPresent " +
-            "terminal=$terminalProven mark=${startedMark.name.lowercase()}"
+            "terminal=$terminalProven process_active=${processActive?.toString() ?: "unknown"} " +
+            "mark=${startedMark.name.lowercase()}"
     }
 
     /**
@@ -73,11 +80,33 @@ internal object LockOp {
         val started = Regex("STARTED=(\\S*)").find(out)?.groupValues?.get(1).orEmpty()
         val done = Regex("DONE=(.*)").find(out)?.groupValues?.get(1)?.trim().orEmpty()
         val present = Regex("PRESENT=(\\d)").find(out)?.groupValues?.get(1) == "1"
+        val activeCounts = Regex("(?m)^ACTIVE=(\\d+)(?:\\s|$)")
+            .findAll(out).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
+        val scanKinds = Regex("(?m)^PROCESS_SCAN=(\\S+)\\s*$")
+            .findAll(out).map { it.groupValues[1] }.toList()
+        val scanStats = Regex("(?m)^ACTIVE=(\\d+) SCANNED=(\\d+) UNREADABLE=(\\d+) LIMITED=(\\d+)\\s*$")
+            .findAll(out).mapNotNull { match ->
+                (1..4).map { match.groupValues[it].toIntOrNull() }
+                    .takeIf { values -> values.all { it != null } }
+                    ?.map { it!! }
+            }.toList()
+        // A positive match is conservative evidence of an active process even when the scan is
+        // otherwise incomplete. Absence is accepted only from one internally complete record;
+        // a truncated "PROCESS_SCAN=complete\\nACTIVE=0" must never prove quiescence.
+        val processActive = when {
+            activeCounts.any { it > 0 } -> true
+            activeCounts.size == 1 && activeCounts.single() == 0 &&
+                scanKinds == listOf("complete") && scanStats.size == 1 &&
+                scanStats.single()[0] == 0 && scanStats.single()[1] > 0 &&
+                scanStats.single()[2] == 0 && scanStats.single()[3] == 0 -> false
+            else -> null
+        }
         return EvidenceFacts(
             started = started.ifEmpty { "unknown" },
             done = done.ifEmpty { "none" },
             scriptPresent = present,
-            terminalProven = Regex("rc=-?\\d+").containsMatchIn(done)
+            terminalProven = Regex("^rc=-?\\d+$").matches(done),
+            processActive = processActive
         )
     }
 
@@ -91,42 +120,27 @@ internal object LockOp {
      *
      * Три состояния вместо булева флага:
      *  • [Ready]    — история прочитана, незавершённых/конфликтующих операций нет;
-     *  • [Pending]  — исход прошлой операции ещё не доказан: bind НЕ отправляется, нужна
-     *                 повторная read-only сверка (событие/повтор), свидетельство сохраняется;
-     *  • [Conflict] — журнал/слой обычно блокирует действие. Узкое исключение: если ВСЕ
-     *                 незавершённые операции — `late_shell_possible`, разрешается только НОВАЯ
-     *                 отдельная bind-операция; старые операции остаются UNDEFINED со своим
-     *                 evidence до фактического terminal-свидетельства.
+     *  • [Pending]  — исход прошлой операции ещё не доказан: bind/restore НЕ отправляются,
+     *                 нужна bounded read-only сверка, свидетельство сохраняется;
+     *  • [Conflict] — журнал/слой блокирует действие. Ни late-shell ID, ни архив не разрешают
+     *                 конкурирующую операцию.
      */
     sealed interface SoundRecovery {
         data object Ready : SoundRecovery
 
         data class Pending(val reason: String, val evidence: String = "") : SoundRecovery
 
-        data class Conflict(
-            val reason: String,
-            /** Только операции late-shell, которые можно оставить отдельными от нового bind. */
-            val lateShellOps: List<String> = emptyList()
-        ) : SoundRecovery
+        data class Conflict(val reason: String) : SoundRecovery
 
         fun wire(): String = when (this) {
             is Ready -> "recovery=ready"
             is Pending -> "recovery=pending reason=$reason" +
                 (if (evidence.isEmpty()) "" else " evidence=$evidence")
-            is Conflict -> "recovery=conflict reason=$reason" +
-                (if (lateShellOps.isEmpty()) "" else
-                    " separate_bind=allowed old_ops=${lateShellOps.joinToString(",")}")
+            is Conflict -> "recovery=conflict reason=$reason"
         }
 
-        /** Старое правило: обычная сходимость разрешена только после полностью Ready. */
+        /** Only a fully resolved history permits another side effect. */
         val mayBind: Boolean get() = this is Ready
-
-        /**
-         * Разрешена ли обычная отправка или строго отдельная новая bind-операция.
-         * Это НЕ закрывает старые операции и не меняет их evidence/state.
-         */
-        val mayStartDistinctBind: Boolean get() = this is Ready ||
-            (this is Conflict && lateShellOps.isNotEmpty())
     }
 
     /**
@@ -452,9 +466,10 @@ internal object LockOp {
             bytes = bytes,
             journal = journal,
             diagnostic = "stage=archive_validate result=verified " +
-                "expected_marker={${markerSummary(marker)}} found_marker={$markerFoundText} " +
-                "archive_sha256=$foundHash archive_broken=${journal.broken} " +
-                "archive_unresolved=${boundedIds(foundIds)}"
+                "format=timestamp_pipe_semicolon_kv expected_marker={${markerSummary(marker)}} " +
+                "found_marker={$markerFoundText} backup=${diagnosticToken(marker.archiveName)} " +
+                "archive_sha256=$foundHash archive_bytes=${bytes.size} offset=not_applicable " +
+                "archive_broken=${journal.broken} archive_unresolved=${boundedIds(foundIds)}"
         )
     }
 
@@ -615,7 +630,7 @@ internal object LockOp {
             reason,
             "stage=boundary_repair result=refused reason=$reason expected_marker={$markerText} " +
                 "found_marker={$markerText} expected_prefix_sha256=$prefixHash " +
-                "expected_prefix_bytes=${cleanedPrefix.size} " +
+                "expected_prefix_bytes=${cleanedPrefix.size} candidate_boundary_offset_bytes=${cleanedPrefix.size} " +
                 "found_active_sha256=$activeHash found_active_bytes=${activeBytes.size} " +
                 (if (detail.isEmpty()) "" else "$detail ") + "repair_path=none"
         )
@@ -671,10 +686,13 @@ internal object LockOp {
         }
         return LegacyAppendBoundaryRepair.Repaired(
             repaired,
-            "stage=boundary_repair result=verified expected_marker={$markerText} found_marker={$markerText} " +
+            "stage=boundary_repair result=verified format=timestamp_pipe_semicolon_kv " +
+                "expected_marker={$markerText} found_marker={$markerText} " +
                 "expected_prefix_sha256=$prefixHash found_prefix_sha256=${sha256(foundPrefix)} " +
-                "suffix_sha256=${sha256(suffix)} suffix_rows=${rows.size} " +
-                "appended_ids=${boundedIds(appendedIds.distinct())} " +
+                "expected_prefix_bytes=${cleanedPrefix.size} found_active_bytes=${activeBytes.size} " +
+                "boundary_offset_bytes=${cleanedPrefix.size} " +
+                "suffix_sha256=${sha256(suffix)} suffix_bytes=${suffix.size} suffix_rows=${rows.size} " +
+                "appended_ids=${boundedIds(appendedIds.distinct())} backup=${diagnosticToken(marker.archiveName)} " +
                 "identity=preserved repair_path=insert_lf_after_verified_archive_prefix"
         )
     }
@@ -845,12 +863,17 @@ internal object LockOp {
                 val markerDiagnostic = "stage=marker_compare " +
                     "expected_marker={${expectedMarker?.let(::markerSummary) ?: "unverifiable_from_archive"}} " +
                     "found_marker={${foundMarker?.let(::markerSummary) ?: "invalid_or_unreadable"}} " +
-                    "archive_sha256=${sha256(archiveBytes)}$rebuildReason"
+                    "archive_sha256=${sha256(archiveBytes)} archive_bytes=${archiveBytes.size}$rebuildReason"
                 if (expectedMarker == null || foundMarker != expectedMarker || foundMarker != prior) {
                     diagnostics += archiveValidation.diagnostic
                     diagnostics += markerDiagnostic
-                    diagnostics += "stage=archive_identity result=refused expected_archive=${archive.wire()} " +
-                        "found_active=${after.wire()} reason=marker_archive_identity_mismatch repair_path=none"
+                    diagnostics += "stage=archive_identity result=refused format=timestamp_pipe_semicolon_kv " +
+                        "expected_marker={${expectedMarker?.let(::markerSummary) ?: "unverifiable_from_archive"}} " +
+                        "found_marker={${foundMarker?.let(::markerSummary) ?: "invalid_or_unreadable"}} " +
+                        "expected_archive={${archive.wire()}} found_active={${after.wire()}} " +
+                        "backup=${diagnosticToken(prior.archiveName)} archive_bytes=${archiveBytes.size} " +
+                        "active_bytes=${original.size} offset=not_applicable " +
+                        "reason=marker_archive_identity_mismatch repair_path=none"
                     return priorResult(prior, "marker_archive_identity_mismatch")
                 }
 
@@ -858,11 +881,13 @@ internal object LockOp {
                 if (identityMismatches.isNotEmpty()) {
                     diagnostics += archiveValidation.diagnostic
                     diagnostics += markerDiagnostic
-                    diagnostics += "stage=archive_identity result=mismatch reason=protected_bind_identity_mismatch " +
+                    diagnostics += "stage=archive_identity result=mismatch format=timestamp_pipe_semicolon_kv " +
+                        "reason=protected_bind_identity_mismatch " +
                         "expected_marker={${markerSummary(expectedMarker)}} found_marker={${markerSummary(foundMarker)}} " +
-                        "expected_archive=${archive.wire()} found_active=${after.wire()} " +
-                        "active_sha256=${oldHash} identity_diff=${identityMismatches.joinToString("|")} " +
-                        "repair_path=pending"
+                        "expected_archive={${archive.wire()}} found_active={${after.wire()}} " +
+                        "backup=${diagnosticToken(prior.archiveName)} archive_bytes=${archiveBytes.size} " +
+                        "active_sha256=${oldHash} active_bytes=${original.size} offset=not_applicable " +
+                        "identity_diff=${identityMismatches.joinToString("|")} repair_path=pending"
                     when (val repair = repairLegacyAppendBoundary(archiveBytes, archive, prior, original)) {
                         is LegacyAppendBoundaryRepair.Rejected -> {
                             diagnostics += repair.diagnostic
@@ -910,6 +935,21 @@ internal object LockOp {
                                 "repair_path=$selectedRepairPath"
                         }
                     }
+                }
+                if (selectedRepairPath == "none") {
+                    // A clean active journal is not a failed repair. Name the verified no-write path
+                    // explicitly so repeated recovery-link checks do not look like repair_path=none.
+                    selectedRepairPath = "verified_no_rewrite"
+                    diagnostics += archiveValidation.diagnostic
+                    diagnostics += markerDiagnostic
+                    diagnostics += "stage=archive_identity result=verified format=timestamp_pipe_semicolon_kv " +
+                        "reason=active_rows_preserve_archived_identities " +
+                        "expected_marker={${expectedMarker?.let(::markerSummary) ?: "unverifiable_from_archive"}} " +
+                        "found_marker={${foundMarker?.let(::markerSummary) ?: "invalid_or_unreadable"}} " +
+                        "expected_archive={${archive.wire()}} found_active={${after.wire()}} " +
+                        "backup=${diagnosticToken(prior.archiveName)} archive_sha256=${sha256(archiveBytes)} " +
+                        "archive_bytes=${archiveBytes.size} active_sha256=$oldHash active_bytes=${original.size} " +
+                        "offset=not_applicable repair_path=$selectedRepairPath"
                 }
                 if (prior.recoveryBindOpId.isNotEmpty()) {
                     val recovery = after.ops[prior.recoveryBindOpId]
@@ -1087,7 +1127,7 @@ internal object LockOp {
      *  • [FOREIGN_LEFT]  — сверху чужой слой: чужое НЕ трогаем, запись остаётся;
      *  • [UNPROVEN]      — таблица/namespace не прочитаны, идентичность не доказана.
      */
-    enum class Reconcile { STOCK_RESTORED, FOREIGN_LEFT, UNPROVEN }
+    enum class Reconcile { STOCK_RESTORED, OWN_LAYER_PRESENT, FOREIGN_LEFT, UNPROVEN }
 
     // ───────────── iter57 §5.2/§5.3: РЕШАТЕЛЬ СВЕРКИ (production-путь) ─────────────
 
@@ -1117,10 +1157,8 @@ internal object LockOp {
      * @param lateShell  id операций, где поздний shell всё ещё возможен.
      * @param readOnlyPass true для отложенного прохода: он читает свидетельства, но не действует.
      *
-     * Коррупционный отдельный bind допускается только после успешного cleanup, который вернул
-     * `journal_corrupt:<...>` с проверенными unresolved ID. `journal_cleanup_failed:<...>` сюда
-     * приходит после отказа/неудачи проверки архива и не даёт права на bind: сам gate не читает
-     * байты архива и не может доказать границу журнала.
+     * Любая отметка corruption/late-shell остаётся блокировкой: gate не очищает журнал,
+     * не интерпретирует архив как разрешение на side effect и не отправляет конкурирующий bind.
      */
     fun recoveryGate(
         unresolved: List<String>,
@@ -1129,32 +1167,9 @@ internal object LockOp {
         readOnlyPass: Boolean
     ): SoundRecovery? {
         val why = conflict ?: lateShell.firstOrNull()?.let { "late_shell_possible:" + it }
-        if (why != null) {
-            // Separate bind is allowed only on a writable pass with a fully identified unresolved
-            // set: either the established late-shell case, or rows preserved by a corruption archive.
-            // Unknown journal rows themselves are never treated as operation IDs.
-            val unresolvedIds = unresolved.distinct()
-            val lateShellIds = lateShell.distinct()
-            val onlyLateShell = !readOnlyPass && unresolved.isNotEmpty() && lateShell.isNotEmpty() &&
-                unresolvedIds.size == unresolved.size && lateShellIds.size == lateShell.size &&
-                unresolvedIds.toSet() == lateShellIds.toSet()
-            val journalCleanupFailed = conflict?.startsWith("journal_cleanup_failed:") == true
-            val journalCorruptConflict = conflict?.startsWith("journal_corrupt:") == true
-            val onlyJournalCorrupt = !journalCleanupFailed && !readOnlyPass && unresolved.isNotEmpty() &&
-                unresolvedIds.size == unresolved.size && unresolvedIds.all { it.isNotBlank() } &&
-                journalCorruptConflict
-            val conflictMatchesLateShell = conflict == null ||
-                (conflict.startsWith("late_shell_possible:") &&
-                    conflict.substringAfter("late_shell_possible:").let { it.isNotBlank() && it in lateShellIds })
-            val separateBindOps = when {
-                onlyJournalCorrupt -> unresolvedIds
-                onlyLateShell && conflictMatchesLateShell -> lateShellIds
-                else -> emptyList()
-            }
-            return SoundRecovery.Conflict(why, lateShellOps = separateBindOps)
-        }
+        if (why != null) return SoundRecovery.Conflict(why)
         if (unresolved.isNotEmpty()) {
-            return SoundRecovery.Pending("unresolved:" + unresolved.joinToString(","))
+            return SoundRecovery.Pending("unresolved:" + unresolved.distinct().joinToString(","))
         }
         if (readOnlyPass) return SoundRecovery.Pending("read_only_pass")
         return null
@@ -1260,103 +1275,145 @@ internal object LockOp {
             )
         }
 
-        // ── 1) BIND: пока его terminal не доказан, НИЧЕГО не отправляем ──────────────────────
-        // iter59 §3.2.5: дефект iter58 — `prepareRestore`/`ports.restore` вызывались ДО этой
-        // проверки, поэтому поздний bind мог накрыть уже восстановленное состояние. Теперь
-        // сначала решается «можно ли действовать», и только потом действие.
+        // ── 1) BIND: terminal OR positive quiescence proof is required before restore ─────────
+        // A stock/own-layer snapshot alone cannot close a potentially live shell. Quiescence is
+        // accepted only when this operation's .started exists AND a complete /proc scan says no
+        // process is still executing this exact script path.
         val bindFacts = if (op.evidence.isEmpty()) null else ports.evidence(op, op.evidence)
         val bindTerminal = bindFacts?.terminalProven == true
-        if (!bindTerminal) {
-            val why = if (bindFacts == null) "evidence_absent_or_unreadable" else "late_shell_unproven"
+        val bindQuiescent = !bindTerminal && bindFacts?.let {
+            it.startedMark == StartedMark.PRESENT && it.processActive == false
+        } == true
+        if (!bindTerminal && !bindQuiescent) {
+            val why = when {
+                bindFacts == null -> "evidence_absent_or_unreadable"
+                bindFacts.processActive == true -> "late_shell_active"
+                else -> "late_shell_unproven"
+            }
             val conflict = if (bindFacts == null) "evidence_unknown:" + op.id
-                           else "late_shell_possible:" + op.id
+                else "late_shell_possible:" + op.id
             return ReconStep(
                 op.id, State.UNDEFINED, why, conflict = conflict, unresolved = true, lateShell = true,
                 persist = op.copy(reason = why), deferReread = op.evidence.isNotEmpty(),
-                note = "terminal bind не доказан facts=${bindFacts?.wire() ?: "unreadable"}: " +
+                note = "terminal/quiescence bind не доказан facts=${bindFacts?.wire() ?: "unreadable"}: " +
                     "restore и новый bind не отправляются"
             )
         }
 
-        // ── 2) ПРЕДЫДУЩАЯ попытка restore: её terminal относится к НЕЙ, а не к новой ─────────
-        // iter59 §3.2.1: дефект iter58 — `restoreTerminal` вычислялся по старому `restoreEv` и
-        // затем применялся к исходу НОВОЙ отправки. Здесь terminal проверяется только для того,
-        // чтобы решить, можно ли начинать следующую попытку.
-        val prevEv = op.restoreEv
-        val prevFacts = if (prevEv.isEmpty()) null else ports.evidence(op, prevEv)
-        val prevTerminal = prevFacts?.terminalProven == true
-        // iter60 §5: `NotSent` с НЕПУСТЫМ `restoreEv` больше не превращается в «вечный»
-        // `previous_restore_unresolved`. Если прошлая попытка доказанно не уходила, terminal у неё
-        // не появится НИКОГДА, и требовать его — значит запрещать восстановление звука бессрочно
-        // (дефект iter59: `restore_not_sent` сохранял путь, а следующая сверка падала в шаг 2).
-        // iter61 §5.2: доказательство «не отправляли» берётся ИЗ ЖУРНАЛА, а не из отсутствия
-        // следов на устройстве.
-        //  • `restore_not_sent:*` — слой доставки вернул NotSent (durable-фаза);
-        //  • `restore_prepared` — identity записана, но передача транспорту НЕ начиналась:
-        //    `LockSound.restore` пишет durable-фазу `restore_handoff:<path>` ПЕРЕД вызовом
-        //    транспорта, поэтому запись без handoff означает «до отправки не дошли»;
-        //  • `restore_handoff:*` — передача начиналась ⇒ terminal обязателен, иначе запрет.
-        // Следы на устройстве — СВЕРКА: если журнал говорит «не отправляли», а скрипт/`.started`
-        // /terminal на месте, это противоречие ⇒ исход НЕ доказан (блокируем и просим разбор).
-        val journalProvesNoHandoff = op.reason == "restore_prepared"
-        val journalProvesNotSent = op.reason.startsWith("restore_not_sent")
-        val evidenceContradicts = prevFacts != null && (
-            prevFacts.startedMark != StartedMark.ABSENT || prevFacts.terminalProven ||
-                prevFacts.scriptPresent
-            )
-        val prevProvenNotSent = prevEv.isNotEmpty() && (
-            journalProvesNotSent ||
-                (journalProvesNoHandoff && !evidenceContradicts)
-            )
-        // iter62 §A3.2 — ОГРАНИЧЕННЫЙ БЕЗОПАСНЫЙ ПУТЬ ЗАВЕРШЕНИЯ для handoff-Unknown.
-        //
-        // Дефект iter61 (`:496–503`): crash ПОСЛЕ durable `restore_handoff` и до исполнения
-        // оставлял операцию навсегда `previous_restore_unresolved` с `deferReread` — владелец видел
-        // «звук не вернулся», и действия не было. Монтирования идемпотентны: повторный restore тех
-        // же целей — нормальная операция, поэтому разрешён РОВНО ОДИН автоматический повтор той же
-        // identity (новый handoff), после чего состояние становится названным, а не бесконечным:
-        // читающий проход может закрыть операцию по наблюдаемому стоку.
-        val prevIsHandoff = op.reason.startsWith("restore_handoff")
-        val completionUsed = op.reason.startsWith(COMPLETION_USED)
-        if (prevEv.isNotEmpty() && !prevTerminal && !prevProvenNotSent) {
-            if (prevIsHandoff && !completionUsed) {
-                // Продолжаем ниже: одна идемпотентная попытка завершения.
-            } else if (ports.readOnly()) {
-                // Читающий проход: закрыть можно ТОЛЬКО по наблюдаемому стоку.
-                if (ports.observe(op) == Reconcile.STOCK_RESTORED) {
-                    return ReconStep(
-                        op.id, State.DONE, "observed_stock_after_unknown_restore",
-                        persist = op.copy(reason = ""),
-                        note = "слоёв нет по факту чтения: операция закрыта без mutation"
-                    )
-                }
-                return ReconStep(
-                    op.id, State.UNDEFINED, "previous_restore_unresolved",
-                    conflict = "previous_restore_unresolved:" + op.id, unresolved = true,
-                    lateShell = true, persist = op.copy(reason = "previous_restore_unresolved"),
-                    note = "прежний restore не терминален; сток не наблюдается"
+        // A timed-out bind can be cleaned only after the process is proven gone and an independent
+        // observer identifies the current state. Stock closes it as a no-effect terminal; owned
+        // layers may be restored by the normal path, but a read-only pass never mutates.
+        if (!bindTerminal && bindQuiescent) {
+            when (ports.observe(op)) {
+                Reconcile.STOCK_RESTORED -> return ReconStep(
+                    op.id, State.DONE, "bind_quiesced_stock", persist = op.copy(reason = "bind_quiesced_stock"),
+                    note = "shell не активен, все цели stock: bind разрешён как terminal без эффекта"
                 )
-            } else {
-                return ReconStep(
-                    op.id, State.UNDEFINED, "previous_restore_unresolved",
-                    conflict = "previous_restore_unresolved:" + op.id, unresolved = true,
-                    lateShell = true, persist = op.copy(reason = "previous_restore_unresolved"),
-                    deferReread = true,
-                    note = "прежний restore не терминален: новая попытка не отправляется"
+                Reconcile.OWN_LAYER_PRESENT -> if (ports.readOnly()) return ReconStep(
+                    op.id, State.UNDEFINED, "bind_quiesced_own_layer", unresolved = true,
+                    persist = op.copy(reason = "bind_quiesced_own_layer"),
+                    note = "shell не активен, собственный слой прочитан; нужен обычный проход для restore"
+                )
+                Reconcile.FOREIGN_LEFT -> return ReconStep(
+                    op.id, State.UNDEFINED, "bind_quiesced_foreign", conflict = "foreign_above:" + op.id,
+                    unresolved = true, persist = op.copy(reason = "bind_quiesced_foreign"),
+                    note = "shell не активен, но найден чужой слой: не снимаем"
+                )
+                else -> return ReconStep(
+                    op.id, State.UNDEFINED, "bind_quiesced_unproven",
+                    conflict = "unproven:" + op.id, unresolved = true,
+                    persist = op.copy(reason = "bind_quiesced_unproven"),
+                    note = "shell не активен, но readback не доказал stock/наш слой"
                 )
             }
         }
 
-        // ── 3) ЧИТАЮЩИЙ проход: mutation запрещены, но операция может быть ЗАКРЫТА по факту ──
-        // iter59 §3.2.7: дефект iter58 — в read-only проходе `prepareRestore` возвращал пустую
-        // строку, и запись навсегда оставалась `restore_evidence_not_prepared`. Теперь проход
-        // читает РЕАЛЬНОЕ состояние целей и закрывает операцию только по доказанному стоку.
+        // ── 2) PREVIOUS RESTORE: its terminal belongs to that attempt, not a new one ─────────
+        val prevEv = op.restoreEv
+        val prevFacts = if (prevEv.isEmpty()) null else ports.evidence(op, prevEv)
+        val prevTerminal = prevFacts?.terminalProven == true
+        val journalProvesNoHandoff = op.reason == "restore_prepared"
+        val journalProvesNotSent = op.reason.contains("restore_not_sent:")
+        val evidenceContradicts = prevFacts != null && (
+            prevFacts.startedMark != StartedMark.ABSENT || prevFacts.terminalProven ||
+                prevFacts.scriptPresent || prevFacts.processActive == true
+        )
+        val prevProvenNotSent = prevEv.isNotEmpty() &&
+            (journalProvesNotSent || journalProvesNoHandoff) && !evidenceContradicts
+        val completionUsed = op.reason.startsWith(COMPLETION_USED)
+        val completionToken = if (completionUsed) op.reason.substringBefore(' ') else ""
+        fun persistPreviousReason(reason: String): String =
+            if (completionToken.isEmpty()) reason else "$completionToken $reason"
+        var retryAfterQuiescence = false
+
+        if (prevEv.isNotEmpty() && !prevTerminal && !prevProvenNotSent) {
+            val prevQuiescent = prevFacts?.let {
+                it.startedMark == StartedMark.PRESENT && it.processActive == false
+            } == true
+            if (!prevQuiescent) {
+                val why = when {
+                    prevFacts == null -> "previous_restore_evidence_unreadable"
+                    prevFacts.processActive == true -> "previous_restore_active"
+                    prevFacts.startedMark == StartedMark.ABSENT -> "previous_restore_started_marker_absent"
+                    prevFacts.startedMark == StartedMark.UNKNOWN -> "previous_restore_started_marker_unknown"
+                    prevFacts.processActive == null -> "previous_restore_process_scan_unproven"
+                    else -> "previous_restore_quiescence_unproven"
+                }
+                return ReconStep(
+                    op.id, State.UNDEFINED, why,
+                    conflict = "$why:${op.id}", unresolved = true,
+                    lateShell = prevFacts?.processActive != false,
+                    persist = op.copy(reason = persistPreviousReason(why)), deferReread = true,
+                    note = "restore terminal/quiescence не доказан facts=${prevFacts?.wire() ?: "unreadable"}; " +
+                        "повторный restore и competing bind запрещены"
+                )
+            }
+            when (ports.observe(op)) {
+                Reconcile.STOCK_RESTORED -> return ReconStep(
+                    op.id, State.DONE, "observed_stock_after_quiescent_restore",
+                    persist = op.copy(reason = "observed_stock_after_quiescent_restore"),
+                    note = "restore-процесс не активен и все цели stock: операция terminal по readback"
+                )
+                Reconcile.OWN_LAYER_PRESENT -> {
+                    if (ports.readOnly()) return ReconStep(
+                        op.id, State.UNDEFINED, "restore_quiesced_own_layer", unresolved = true,
+                        persist = op.copy(reason = persistPreviousReason("restore_quiesced_own_layer")),
+                        note = "restore-процесс не активен, слой ещё есть; read-only проход не повторяет side effect"
+                    )
+                    if (completionUsed) return ReconStep(
+                        op.id, State.UNDEFINED, "restore_completion_exhausted",
+                        conflict = "restore_completion_exhausted:" + op.id, unresolved = true,
+                        persist = op.copy(reason = op.reason),
+                        note = "единственное quiescent-завершение уже использовано; нужен terminal/readback"
+                    )
+                    retryAfterQuiescence = true
+                }
+                Reconcile.FOREIGN_LEFT -> return ReconStep(
+                    op.id, State.UNDEFINED, "restore_quiesced_foreign",
+                    conflict = "foreign_above:" + op.id, unresolved = true,
+                    persist = op.copy(reason = persistPreviousReason("restore_quiesced_foreign")),
+                    note = "restore-процесс не активен, но найден чужой слой: не снимаем"
+                )
+                else -> return ReconStep(
+                    op.id, State.UNDEFINED, "restore_quiesced_unproven",
+                    conflict = "unproven:" + op.id, unresolved = true,
+                    persist = op.copy(reason = persistPreviousReason("restore_quiesced_unproven")),
+                    note = "restore-процесс не активен, но readback не доказал состояние"
+                )
+            }
+        }
+
+        // ── 3) READ-ONLY pass: never sends restore; only conclusive stock closes an op ─────────
         if (ports.readOnly()) {
-            val obs = ports.observe(op)
-            return when (obs) {
+            return when (ports.observe(op)) {
                 Reconcile.STOCK_RESTORED -> ReconStep(
-                    op.id, State.DONE, "observed_stock", persist = op.copy(reason = ""),
+                    op.id, State.DONE, "observed_stock", persist = op.copy(reason = "observed_stock"),
                     note = "слоёв нет по факту чтения (без device-side mutation)"
+                )
+                Reconcile.OWN_LAYER_PRESENT -> ReconStep(
+                    op.id, State.UNDEFINED, "observed_own_layer", unresolved = true,
+                    persist = op.copy(reason = "observed_own_layer"),
+                    note = "собственный слой прочитан; обычный проход должен завершить restore"
                 )
                 Reconcile.FOREIGN_LEFT -> ReconStep(
                     op.id, State.UNDEFINED, "observed_foreign_above",
@@ -1367,12 +1424,12 @@ internal object LockOp {
                 else -> ReconStep(
                     op.id, State.UNDEFINED, "observed_unproven", unresolved = true,
                     persist = op.copy(reason = "observed_unproven"), deferReread = true,
-                    note = "прочитать состояние не удалось: нужен обычный проход"
+                    note = "прочитать состояние не удалось: нужен bounded повтор"
                 )
             }
         }
 
-        // ── 4) НОВАЯ попытка: identity готовится и подтверждается ДО отправки ─────────────────
+        // ── 4) NEW restore attempt: identity is durable before transport handoff ───────────────
         val attempt = ports.prepareRestore(op)
         if (attempt.isEmpty()) {
             return ReconStep(
@@ -1381,54 +1438,43 @@ internal object LockOp {
                 note = "identity новой попытки не подтверждена: отправки нет"
             )
         }
-        // С этого места КАЖДАЯ запись журнала несёт identity этой попытки. Дефект iter58:
-        // последующие ветки возвращали `persist = op.copy(...)` (старый/пустой `restoreEv`), и
-        // последняя строка журнала затирала только что сохранённый путь (parseJournal = last wins).
-        // Попытка завершения handoff-Unknown помечается durable, чтобы автоматический повтор был
-        // РОВНО один (иначе «безопасный повтор» сам стал бы вечным pending).
         val withAttempt = op.copy(
             restoreEv = attempt,
-            reason = if (prevIsHandoff && !completionUsed) COMPLETION_USED + attempt else ""
+            reason = if (retryAfterQuiescence) COMPLETION_USED + attempt else ""
         )
-
-        // Метка «повтор завершения уже был» должна переживать НЕУДАЧНЫЙ исход: иначе следующий
-        // проход снова разрешил бы повтор, и «однократность» стала бы вечной.
         fun keepMark(base: String): String =
-            if (withAttempt.reason.startsWith(COMPLETION_USED)) withAttempt.reason + " " + base
-            else base
+            if (withAttempt.reason.startsWith(COMPLETION_USED)) withAttempt.reason + " " + base else base
 
         val out = ports.restore(op, attempt)
         if (!out.sent && !out.unknown) {
-            // Фаза «доказано не отправлено» durable: следующий проход НЕ требует terminal этой
-            // попытки (его не будет) и может повторить restore безопасно.
+            val why = "restore_not_sent:" + out.why.ifEmpty { "unknown" }
             return ReconStep(
-                op.id, State.UNDEFINED, "restore_not_sent:" + out.why.ifEmpty { "unknown" },
-                unresolved = true,
-                persist = withAttempt.copy(reason = "restore_not_sent:" + out.why.ifEmpty { "unknown" }),
-                note = "restore доказанно не уходил: повтор возможен, побочных действий не было"
+                op.id, State.UNDEFINED, why, unresolved = true,
+                persist = withAttempt.copy(reason = if (withAttempt.reason.startsWith(COMPLETION_USED))
+                    withAttempt.reason + " " + why else why),
+                note = "restore доказанно не уходил: побочных действий не было, retry безопасен"
             )
         }
-        // terminal ЭТОЙ попытки: `Finished` от слоя доставки означает, что terminal-файл
-        // (`<path>.done` с rc) этого самого пути прочитан. Исход Unknown остаётся Unknown
-        // независимо от того, что прежняя попытка когда-то завершилась (дефект iter58: там
-        // terminal СТАРОЙ попытки разрешал новую).
         if (out.unknown) {
-            // Отличие от crash-до-send: здесь отправка НАЧАЛАСЬ (identity ушла в shell), поэтому
-            // фаза — «могло исполниться», и требуется terminal ЭТОЙ попытки.
             val why = "restore_outcome_unknown"
             return ReconStep(
                 op.id, State.UNDEFINED, why, conflict = "restore_unknown:" + op.id,
                 unresolved = true, lateShell = true,
                 persist = withAttempt.copy(reason = keepMark(why)), deferReread = true,
-                note = "поздний umount этой попытки возможен: новый bind не отправляется"
+                note = "restore мог исполниться; повтор запрещён до terminal/quiescence evidence"
             )
         }
-        // ── 5) terminal bind И terminal этой попытки доказаны → можно судить по фактам ─────────
         val detail = reconcileDetail(out.rc, out.out, op.targets)
         return when (detail.verdict) {
             Reconcile.STOCK_RESTORED -> ReconStep(
                 op.id, State.DONE, "reconciled_restore", persist = withAttempt.copy(reason = ""),
-                note = "сток по всем целям при доказанных terminal bind и restore"
+                note = "terminal restore и stock readback подтверждены по всем целям"
+            )
+            Reconcile.OWN_LAYER_PRESENT -> ReconStep(
+                op.id, State.UNDEFINED, "restore_layer_still_present",
+                conflict = "unproven:" + op.id, unresolved = true,
+                persist = withAttempt.copy(reason = keepMark("restore_layer_still_present")),
+                note = "после terminal restore собственный слой ещё присутствует"
             )
             Reconcile.FOREIGN_LEFT -> ReconStep(
                 op.id, State.UNDEFINED, "foreign_above_left", conflict = "foreign_above:" + op.id,
@@ -1481,17 +1527,18 @@ internal object LockOp {
         val extra: List<String>,
         val duplicates: List<String>,
         val detached: List<String>,
-        val note: String
+        val note: String,
+        val owned: List<String> = emptyList()
     ) {
         fun wire(): String =
             "verdict=${verdict.name.lowercase()} expected=${expected.size} proven=${proven.size} " +
-                "missing=${missing.ifEmpty { listOf("none") }.joinToString(",")} " +
+                "owned=${owned.size} missing=${missing.ifEmpty { listOf("none") }.joinToString(",")} " +
                 "extra=${extra.ifEmpty { listOf("none") }.joinToString(",")} " +
                 "dup=${duplicates.ifEmpty { listOf("none") }.joinToString(",")} " +
                 "detached=${detached.ifEmpty { listOf("none") }.joinToString(",")} note=$note"
     }
 
-    private val TARGET_MARKER = Regex("^(STOCK_OK|UMOUNTED_OK|UMOUNT_DETACHED):(\\S+)\\s*(.*)$")
+    private val TARGET_MARKER = Regex("^(STOCK_OK|UMOUNTED_OK|UMOUNT_DETACHED|OWN_PROOF):(\\S+)\\s*(.*)$")
 
     /**
      * iter59 §3.2.3 — ПОЛНАЯ сверка записанной операции с тем, что прочиталось из журнала.
@@ -1518,43 +1565,64 @@ internal object LockOp {
         val exp = expected.filter { it.isNotBlank() }.distinct()
         fun r(v: Reconcile, note: String, proven: List<String> = emptyList(),
               missing: List<String> = exp, extra: List<String> = emptyList(),
-              dup: List<String> = emptyList(), det: List<String> = emptyList()) =
-            Reconciled(v, exp, proven, missing, extra, dup, det, note)
+              dup: List<String> = emptyList(), det: List<String> = emptyList(),
+              owned: List<String> = emptyList()) =
+            Reconciled(v, exp, proven, missing, extra, dup, det, note, owned)
 
-        // 1) Отказы, при которых чужое/неизвестное НЕ трогаем (это не «успех», rc их не отменяет).
+        // Foreign/unknown markers and nonzero rc always defeat a success classification.
         if (out.contains("FOREIGN_MOUNT:") || out.contains("STOCK_FOREIGN_LEFT:"))
             return r(Reconcile.FOREIGN_LEFT, "foreign_above")
         if (out.contains("STOCK_UNPROVEN:") || out.contains("RESTORE_BLOCKED"))
             return r(Reconcile.UNPROVEN, "unproven_marker")
-        // 2) Код возврата — ДО поиска успешных маркеров: при rc≠0 «STOCK_OK» ничего не доказывает
-        //    (именно этот порядок был дефектом: успех искали первым и находили).
         if (rc != 0) return r(Reconcile.UNPROVEN, "rc=$rc")
-        // 3) По маркерам на цель.
-        val stock = LinkedHashMap<String, MutableList<String>>()
+
+        // Only OWN_PROOF with source=observe is a readback of the current owned layer. Restore
+        // scripts emit OWN_PROOF with method=root as an intermediate pre-umount check; it is not a
+        // final state and cannot prove OWN_LAYER_PRESENT. A completed restore needs STOCK_OK.
+        data class TargetMarker(val kind: String, val detail: String)
+        val byTarget = LinkedHashMap<String, MutableList<TargetMarker>>()
         for (line in out.lineSequence()) {
             val m = TARGET_MARKER.matchEntire(line.trim()) ?: continue
-            stock.getOrPut(m.groupValues[2]) { mutableListOf() }.add(m.groupValues[1])
+            byTarget.getOrPut(m.groupValues[2]) { mutableListOf() }
+                .add(TargetMarker(m.groupValues[1], m.groupValues[3]))
         }
         val proven = mutableListOf<String>()
+        val owned = mutableListOf<String>()
         val missing = mutableListOf<String>()
         val dup = mutableListOf<String>()
         val det = mutableListOf<String>()
         for (t in exp) {
-            val marks = stock[t] ?: run { missing += t; null } ?: continue
-            // `UMOUNTED_OK` — это шаг снятия, `STOCK_OK` — итоговое состояние цели после снятия.
-            // Доказательством служит РОВНО ОДИН итоговый `STOCK_OK`; повтор того же маркера или
-            // второй итог по той же цели — уже не доказательство (подмена/склейка вывода).
-            val finals = marks.count { it == "STOCK_OK" }
-            val umounts = marks.count { it == "UMOUNTED_OK" }
-            if (finals > 1 || umounts > 1) dup += t
-            if (marks.any { it == "UMOUNT_DETACHED" }) det += t
-            if (finals == 1) proven += t
+            val marks = byTarget[t]
+            if (marks == null) {
+                missing += t
+                continue
+            }
+            val stockMarks = marks.count { it.kind == "STOCK_OK" }
+            val observerOwnMarks = marks.count {
+                it.kind == "OWN_PROOF" && Regex("(?:^|\\s)source=observe(?:\\s|$)")
+                    .containsMatchIn(it.detail)
+            }
+            val intermediateOwnMarks = marks.count { it.kind == "OWN_PROOF" } - observerOwnMarks
+            val umounts = marks.count { it.kind == "UMOUNTED_OK" }
+            if (stockMarks > 1 || observerOwnMarks > 1 ||
+                (stockMarks == 1 && observerOwnMarks > 0)) dup += t
+            if (marks.any { it.kind == "UMOUNT_DETACHED" }) det += t
+            when {
+                stockMarks == 1 && observerOwnMarks == 0 -> proven += t
+                stockMarks == 0 && observerOwnMarks == 1 && intermediateOwnMarks == 0 && umounts == 0 ->
+                    owned += t
+                else -> missing += t
+            }
         }
-        val extra = stock.keys.filter { it !in exp }
-        val ok = exp.isNotEmpty() && missing.isEmpty() && dup.isEmpty() &&
-            extra.isEmpty() && det.isEmpty() && proven.size == exp.size
-        return if (ok) r(Reconcile.STOCK_RESTORED, "all_targets", proven, emptyList())
-        else r(Reconcile.UNPROVEN, "incomplete", proven, missing, extra, dup, det)
+        val extra = byTarget.keys.filter { it !in exp }
+        val complete = exp.isNotEmpty() && missing.isEmpty() && dup.isEmpty() &&
+            extra.isEmpty() && det.isEmpty() && proven.size + owned.size == exp.size
+        return when {
+            !complete -> r(Reconcile.UNPROVEN, "incomplete", proven, missing, extra, dup, det, owned)
+            owned.isNotEmpty() -> r(Reconcile.OWN_LAYER_PRESENT, "observed_owned_layer", proven,
+                emptyList(), emptyList(), emptyList(), emptyList(), owned)
+            else -> r(Reconcile.STOCK_RESTORED, "all_targets", proven, emptyList())
+        }
     }
 
     /**
@@ -1568,7 +1636,7 @@ internal object LockOp {
     /** Состояние журнала, соответствующее вердикту (для честного статуса операции). */
     fun stateForVerdict(v: Reconcile): State = when (v) {
         Reconcile.STOCK_RESTORED -> State.DONE
-        Reconcile.FOREIGN_LEFT, Reconcile.UNPROVEN -> State.UNDEFINED
+        Reconcile.OWN_LAYER_PRESENT, Reconcile.FOREIGN_LEFT, Reconcile.UNPROVEN -> State.UNDEFINED
     }
 
     /**

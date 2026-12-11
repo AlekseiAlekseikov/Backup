@@ -1,38 +1,46 @@
-# Agent handoff — Task 2 (TTL) only
+# Agent handoff — Task 3 (LOCK_SOUND)
 
-- Repository: `/home/user/voiceapp3_v73_fixv2`; branch `fix/v2`; local HEAD and `origin/fix/v2` both `e9222f67e13185a5976eb61c41645ece38164b7d` at last check.
-- Active scope: only Task 2, TTL ownership/readback. Do not start Tasks 3–5. Do not install on the head unit. No commit or push has been made for this work.
-- User acceptance focus: parse quoted/unquoted iptables comment-marker readback; prove exact owned rule structure rather than chain-name/TTL similarity; never mutate a foreign/wrong-TTL chain; use registry-derived chain in diagnostics; verify IPv4/IPv6 idempotence and cross-family safety; report privacy-safe structured readback; do not claim `rules_restored=yes` from counts alone.
+## Current state
 
-## Current changes
+- Task 3 source/test work is complete within the available offline environment. Changes remain **uncommitted** on `/home/user/voiceapp3_v73_fixv2`, branch `fix/v2`.
+- Local `HEAD` and `origin/fix/v2` are both `ae6a54a218ae37c269669eedec6312a8f8b65bab`; 13 tracked files are modified. No commit or push was made.
+- Do not start Task 4 or later tasks. No app was installed on a device. Android/ADB/toybox behavior is **NOT VERIFIED**; a valid Android SDK was unavailable.
+- If continuing, keep scope to Task 3 and run Android compilation/device checks only when the required SDK/device and authorization are available.
 
-- `app/src/main/java/com/example/voiceapp3/tools/TtlScript.kt`
-  - Normalizes quoted, single-quoted and unquoted serialized ownership markers, then requires exact remaining rule body.
-  - Preserves empty/unproven/foreign chains; ownership remains family-specific.
-  - After a no-comment chain is created and its device-side marker is read back, updates that same run's family-specific named-ownership state so final readback can verify the created rule.
-  - Emits `TTL_RULE_READBACK` with registry chain/token/apply generation, per-family ownership basis/reason, counts, hashed rule/jump signatures, read state and references. Raw rule bodies are not included. iptables reads/mutations use bounded `-w 5` waits.
-- `app/src/main/java/com/example/voiceapp3/tools/TtlVerify.kt`
-  - Parses the registry-derived identity and structured snapshot; a final count mismatch or unreadable snapshot prevents success. Registry chain can be supplied as fallback if output omitted the identity.
-- `app/src/main/java/com/example/voiceapp3/tools/NetworkTtl.kt`
-  - Carries parsed facts into `TTL_APPLY_RESULT`, including chain/token/generation, ownership basis/reason, counts, signatures, references and read status.
-  - `ttlRuleCounts()` reads only the current registry-derived chain; unknown registry returns `(-1,-1)`, absent registry returns `(0,0)`, and legacy `VAPP_TTL` is not treated as the current installation.
-  - Boot `rules_restored=yes` now requires the verifier-confirmed final ON result, not positive candidate counts.
-- `app/src/main/java/com/example/voiceapp3/tools/TtlRules.kt`
-  - Allows boot diagnostic to receive the verified result separately from candidate counts.
-- Tests changed/added:
-  - `app/src/test/java/com/example/voiceapp3/tools/TtlOwnershipReadbackRegressionTest.kt`
-  - `app/src/test/java/com/example/voiceapp3/tools/TtlRunnerConcurrencyTest.kt`
-  - `Iter55TtlTest.kt`, `Iter68TtlApplyTraceTest.kt`, `TtlRulesTest.kt`
+## V72 evidence and `recovery_linked` / `repair_path=none`
 
-## Verification
+- Inputs: `/home/user/uploads/prompt_v72_fixes_v73.md` and `/home/user/uploads/voiceapp3-11.12.2026.log`, run `6d295ea6`.
+- The log's line 20378 records `action=recovery_linked ... repair_path=none`; line 20383 shortly after reports `ops=12 unresolved=10 broken=0`.
+- Root cause of this combination: `recovery_linked` only means the durable recovery-bind ID was linked to the validated archive marker; it does **not** mean the older unresolved operations are terminal or resolved. On the subsequent clean-journal validation path, old code retained the default `selectedRepairPath="none"` because no active journal rewrite was needed, then returned success. `none` therefore described “no rewrite on this pass,” not a failed archive repair. The result now names this verified no-write path `verified_no_rewrite`, with marker/archive/active identities, hashes, format, backup name, byte sizes, reason and applicable offset in diagnostics. Legacy append-boundary repair telemetry includes the boundary byte offset and sizes. The archive and old evidence remain preserved.
+- V72 also shows why the observer never produced a trustworthy readback: at lines 19383–19474, ADB rejected the ~7.3 KB inline command with `ERR_ADB_TOO_LONG` (limit 4096); LOCK_SOUND consequently reported `rc=1`, `missing=5`, `unproven`.
 
-- Final offline TTL harness: `./gradlew -p /tmp/voiceapp3-ttl-tests test --offline --no-daemon` — **116 tests passed, 0 failed**. It compiles the pure-JVM production pieces and runs generated `TtlScript` with fake iptables/ip6tables plus ownership/readback, family conflict, idempotence, runner concurrency, stale-generation and delivery-outcome tests. `NetworkTtl.kt` is used as source text by a few checks, not compiled in this harness.
-- Final `git diff --check` passed; branch remains `fix/v2`, and local/remote HEAD are equal at the task-1 commit. TTL changes remain uncommitted.
-- `./gradlew :app:compileDebugKotlin --offline --no-daemon` was attempted and stopped during Android project configuration: SDK location not found; `local.properties` points to a missing SDK directory. Therefore Android compilation, full root unit tests, device behavior and real iptables behavior remain **NOT VERIFIED**.
-- Next verification step: run `git diff --check`, then use CI or a host with a valid Android SDK to run `:app:compileDebugKotlin` and the app TTL/unit tests. Do not describe that build as passed until it actually runs.
+## Implemented changes
 
-## Scope and safety
+- `LockOp.kt`
+  - Evidence parsing now distinguishes positive active-process proof, complete quiescence proof, and unknown/incomplete scans. Only a positive `.started` marker plus a complete zero-active `/proc` scan can prove quiescence; an active-process match contradicts durable “not sent” evidence.
+  - Bind/restore reconciliation requires terminal or sufficient quiescence plus independent readback. Unknown outcomes remain unresolved; restore completion is bounded/one-shot, and durable reason/attempt identity is retained.
+  - Current owned-layer observation (`OWN_PROOF source=observe`) is distinct from intermediate restore-script proofs; every expected target must have an unambiguous result.
+  - Corrupt archive validation and legacy append-boundary repair remain fail-closed. Successful no-write validation reports `verified_no_rewrite`; repair diagnostics carry expected/found identity, format, sizes, backup, offset where relevant, reason and repair path.
+- `LockSound.kt`
+  - Unresolved late-shell/corrupt-history conflicts no longer authorize a competing separate bind or stacked old stages. Conflict returns before side effects.
+  - Long observer scripts use `executeScriptDetailed`; partial, lost, or nonterminal output is never parsed as a mount readback.
+  - Durable reconciliation reason is preserved when writing the final journal record.
+- `ScriptDelivery.kt`
+  - Read-only delivery evidence now includes a bounded process scan for the exact script path, with explicit active/complete/incomplete summary; journal paths are shell-quoted.
+- Tests changed/added in `Iter53SoundTest.kt`, `Iter58SoundTest.kt`, `Iter60SoundAttemptTest.kt`, `Iter61SoundEvidenceTest.kt`, `Iter62SoundRecoveryTest.kt`, `V68LateBindJitUiTest.kt`, `V69CorruptJournalSeparateBindTest.kt`, `V70CorruptJournalSeparateBindTest.kt`, and `V71LegacyLockJournalRepairTest.kt`.
 
-- No head-unit install; no tasks 3–5; no commit/push.
-- The offline fake-iptables harness is not evidence about the real vehicle kernel or on-device shell/permissions.
-- No HVAC, backup/prefs, status-bar or non-TTL source changes are intended.
+## Verification actually run
+
+- Offline pure-JVM LOCK_SOUND-focused harness, using `/tmp/voiceapp3-lock-tests`: **147 tests passed, 0 failed**. This includes journal/archive/boundary repair, evidence parsing, bounded process scan, observer transport sizing, generation-change, restore and gate regressions.
+- Full pure-JVM harness: **149 tests, 148 passed, 1 failed**. Sole failure is `V68LateBindJitUiTest.jitUiUsesRuntimeStateAndPublishesItWithoutPreferenceFallback` at line 159. The unchanged JIT test expects `addProperty("perfJitState", AppPerformance.jitConfirmedState(appContext))`; unchanged `ToolsBackend.kt` currently uses `JitRef.confirmedState(jitFact)`. No JIT production code was modified; this is outside Task 3 and was not changed.
+- Generated observer payload: **5774 chars / 7013 UTF-8 bytes**, over the 3500-byte direct threshold and 4096-byte ADB limit; selected upload plan is **4 chunks**. This size/plan is a local harness result, not an on-device delivery test.
+- `git diff --check`: passed.
+- `./gradlew :app:compileDebugKotlin --offline --no-daemon` was attempted earlier and stopped during Android SDK configuration: `local.properties` points to a missing SDK directory and `ANDROID_HOME` is unset. Android build, Android/toybox process scan, real ADB delivery and vehicle behavior remain **NOT VERIFIED**.
+
+## Modified files / repository state
+
+- `AGENT_HANDOFF.md`
+- Production: `app/src/main/java/com/example/voiceapp3/tools/LockOp.kt`, `LockSound.kt`, `ScriptDelivery.kt`
+- Tests: `Iter53SoundTest.kt`, `Iter58SoundTest.kt`, `Iter60SoundAttemptTest.kt`, `Iter61SoundEvidenceTest.kt`, `Iter62SoundRecoveryTest.kt`, `V68LateBindJitUiTest.kt`, `V69CorruptJournalSeparateBindTest.kt`, `V70CorruptJournalSeparateBindTest.kt`, `V71LegacyLockJournalRepairTest.kt`
+- Current diff: 13 files, 663 insertions / 505 deletions. No commit/push.
+- Harness reports: `/tmp/voiceapp3-lock-tests/build/reports/tests/test/index.html`; the full-run JUnit XML is under `/tmp/voiceapp3-lock-tests/build/test-results/test/`.

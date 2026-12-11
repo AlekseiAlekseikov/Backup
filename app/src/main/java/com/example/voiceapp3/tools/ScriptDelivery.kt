@@ -541,12 +541,46 @@ object ScriptDelivery {
             "if $check; then echo \"RM_FAIL rc=\$RMC exists=1\"; else echo \"RM_OK rc=\$RMC exists=0\"; fi"
     }
 
-    /** Read-only: что реально осталось на устройстве по этому пути (для поздней сверки). */
-    fun evidenceCommand(path: String): String =
-        "echo \"SH=\$([ -e $path ] && echo 1 || echo 0)\"; " +
-            "echo \"STARTED=\$([ -e $path.started ] && echo 1 || echo 0)\"; " +
-            "echo \"DONE=\$(cat $path.done 2>/dev/null)\"; " +
-            "echo \"PRESENT=\$([ -e $path ] && echo 1 || echo 0)\""
+    /** Read-only: delivery evidence plus a bounded scan for a still-running exact script path. */
+    fun evidenceCommand(path: String): String {
+        val qPath = shellQuote(path)
+        val qStarted = shellQuote("$path.started")
+        val qDone = shellQuote("$path.done")
+        return """
+            p=$qPath
+            echo "SH=${'$'}([ -e $qPath ] && echo 1 || echo 0)"
+            echo "STARTED=${'$'}([ -e $qStarted ] && echo 1 || echo 0)"
+            echo "DONE=${'$'}(cat $qDone 2>/dev/null)"
+            echo "PRESENT=${'$'}([ -e $qPath ] && echo 1 || echo 0)"
+            self=${'$'}${'$'}
+            active=0; scanned=0; unreadable=0; limited=0
+            for f in /proc/[0-9]*/cmdline; do
+              [ -e "${'$'}f" ] || continue
+              [ "${'$'}f" = "/proc/${'$'}self/cmdline" ] && continue
+              scanned=${'$'}((scanned+1))
+              if [ "${'$'}scanned" -gt 4096 ]; then limited=1; break; fi
+              if [ ! -r "${'$'}f" ]; then unreadable=${'$'}((unreadable+1)); continue; fi
+              cmd=${'$'}(tr '\000' ' ' < "${'$'}f" 2>/dev/null); tr_rc=${'$'}?
+              if [ "${'$'}tr_rc" != "0" ]; then
+                if [ -e "${'$'}f" ]; then unreadable=${'$'}((unreadable+1)); fi
+                continue
+              fi
+              case "${'$'}cmd" in *"${'$'}p"*) active=1; break ;; esac
+            done
+            if [ "${'$'}active" = "1" ]; then
+              echo "PROCESS_SCAN=active_found"
+            elif [ "${'$'}unreadable" = "0" ] && [ "${'$'}limited" = "0" ] && [ "${'$'}scanned" -gt "0" ]; then
+              echo "PROCESS_SCAN=complete"
+            else
+              echo "PROCESS_SCAN=incomplete"
+            fi
+            echo "ACTIVE=${'$'}active SCANNED=${'$'}scanned UNREADABLE=${'$'}unreadable LIMITED=${'$'}limited"
+        """.trimIndent()
+    }
+
+    /** POSIX shell quoting for paths read from a journal. */
+    private fun shellQuote(value: String): String =
+        "'" + value.replace("'", "'\\''") + "'"
 
     /** Чтение terminal-файла операции (короткая read-only команда). */
     fun doneCommand(path: String): String =
