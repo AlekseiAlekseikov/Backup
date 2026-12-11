@@ -222,6 +222,7 @@ class MainActivity : AppCompatActivity() {
         com.timhss.capyenergy.projection.ProjectionPresenceBridge.getOrCreate(
             applicationContext
         ) { json ->
+            projectionRender?.onCarplaySessionPresence(json)
             if (::bridge.isInitialized) {
                 bridge.pushToUi("projection.presence", json)
                 runOnUiThread {
@@ -412,11 +413,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         lifecycle("onPause")
-        // Stage CPv2, R4 (как MainActivity.onPause в capy): release CarPlay,
-        // release Android Auto и подъём активных touch-жестов — СИНХРОННО,
-        // до super.onPause(). OEM CarplayActivity строит свою SurfaceView
-        // после того, как эта пауза вернётся; detach, прилетевший позже,
-        // разрушит только что созданное EGL-состояние и оставит экран чёрным.
+        // Stage CPv2: фиксируем pause до super.onPause(). CarPlay немедленно
+        // закрывает requested-attach gate, а OEM Binder detach выполняется на
+        // CarplayHost, чтобы зависший EGL-вызов не блокировал Activity thread.
+        // Touch-up также уходит через ProjectionTouch worker.
         projectionRender?.onActivityPausedSynchronously()
         telemetryHost?.onActivityPaused()
         navHost?.onActivityPaused()

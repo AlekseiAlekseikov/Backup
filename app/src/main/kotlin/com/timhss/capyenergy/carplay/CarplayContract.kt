@@ -28,6 +28,20 @@ object CarplayContract {
      * the explicit user refresh as the recovery path.
      */
     const val HEARTBEAT_MS = 0L
+
+    /** A missing binder callback is retried without blocking the Activity thread. */
+    const val CONNECT_TIMEOUT_MS = 5_000L
+    const val RECONNECT_TIMEOUT_MS = 5_000L
+    val RECONNECT_DELAYS_MS = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L, 30_000L)
+
+    /** Log a slow synchronous OEM transaction; it runs only on CarplayHost. */
+    const val RPC_TIMEOUT_MS = 5_000L
+
+    /** `onPause` work stays off-main; this warns if the host queue is stalled. */
+    const val PAUSE_RECONCILE_TIMEOUT_MS = 1_000L
+
+    /** Health checks are gated by a known live session and actual frame progress. */
+    const val FRAME_WATCHDOG_INTERVAL_MS = 2_000L
 }
 
 /** Everything the attach decision depends on. No Android types — keep it that way. */

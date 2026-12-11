@@ -42,6 +42,26 @@ class CarplayRenderCoordinator(
     /** R3. Same-surface re-attach: repairs a torn-down EGL, no-op when healthy. */
     fun refresh() = reconcile(refreshRequested = true)
 
+    /**
+     * Escalated recovery after a confirmed frame stall. Unlike [refresh], this
+     * deliberately gives up the current renderer ownership before attaching
+     * again, rebuilding the remote EGL state rather than blindly repeating a
+     * same-surface attach.
+     */
+    fun recoverTakeOver() {
+        if (!CarplayAttachPolicy.shouldRender(inputs)) {
+            reconcile(refreshRequested = false)
+            return
+        }
+        if (attached) {
+            val detached = gateway.detach()
+            attached = false
+            lastError = if (detached) null else "DETACH_FAILED"
+            onChanged()
+        }
+        applyAttach(isTakeOver = true)
+    }
+
     private inline fun update(transform: (CarplayInputs) -> CarplayInputs) {
         val next = transform(inputs)
         if (next == inputs) return

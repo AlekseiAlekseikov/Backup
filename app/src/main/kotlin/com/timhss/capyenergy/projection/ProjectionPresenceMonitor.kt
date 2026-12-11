@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.Log
 
 /**
  * Which phone is connected.
@@ -34,7 +35,9 @@ class ProjectionPresenceMonitor(
 
     private var carplay = PresenceState.UNKNOWN
     private var androidAuto = PresenceState.UNKNOWN
+    @Volatile
     private var carplayAvailable = false
+
     private var androidAutoAvailable = false
     private var carplayEdgeAt: Long? = null
     private var androidAutoEdgeAt: Long? = null
@@ -81,6 +84,7 @@ class ProjectionPresenceMonitor(
             addAction(ProjectionContract.ANDROID_AUTO_BROADCAST)
         }
         runCatching { appContext.registerReceiver(receiver, filter) }
+        Log.i(TAG, "CARPLAY_SESSION state=unknown source=monitor_start timestamp_ms=${SystemClock.elapsedRealtime()}")
         refresh()
     }
 
@@ -94,6 +98,7 @@ class ProjectionPresenceMonitor(
             val aaAvailable = androidAutoProbe.available()
             val cp = carplayProbe.read()
             val aa = androidAutoProbe.read()
+            var carplayTransition: Pair<PresenceState, PresenceState>? = null
             val snapshot = synchronized(lock) {
                 if (disposed) return@post
                 carplayAvailable = cpAvailable
@@ -103,6 +108,7 @@ class ProjectionPresenceMonitor(
                 // touched when the state changes, so a re-read that confirms
                 // what we already knew does not reorder two live sessions.
                 if (cp != carplay) {
+                    carplayTransition = carplay to cp
                     carplay = cp
                     carplayEdgeAt = SystemClock.elapsedRealtime()
                 }
@@ -111,6 +117,9 @@ class ProjectionPresenceMonitor(
                     androidAutoEdgeAt = SystemClock.elapsedRealtime()
                 }
                 buildLocked()
+            }
+            carplayTransition?.let { (previous, current) ->
+                logCarplayTransition(previous, current, source = "binder_probe")
             }
             onSnapshot(snapshot)
         }
@@ -135,11 +144,13 @@ class ProjectionPresenceMonitor(
         state: PresenceState,
         at: Long,
     ) {
+        var carplayTransition: Pair<PresenceState, PresenceState>? = null
         val snapshot = synchronized(lock) {
             if (disposed) return
             when (protocol) {
                 ProjectionPresenceParser.Protocol.CARPLAY -> {
                     if (carplay == state) return
+                    carplayTransition = carplay to state
                     carplay = state
                     carplayEdgeAt = at
                 }
@@ -152,7 +163,26 @@ class ProjectionPresenceMonitor(
             }
             buildLocked()
         }
+        carplayTransition?.let { (previous, current) ->
+            logCarplayTransition(previous, current, source = "broadcast", atMs = at)
+        }
         onSnapshot(snapshot)
+    }
+
+    private fun logCarplayTransition(
+        previous: PresenceState,
+        current: PresenceState,
+        source: String,
+        atMs: Long = SystemClock.elapsedRealtime(),
+    ) {
+        Log.i(
+            TAG,
+            "CARPLAY_SESSION state=${current.wireName()} previous=${previous.wireName()} " +
+                "source=$source timestamp_ms=$atMs available=$carplayAvailable",
+        )
+        if (previous == PresenceState.CONNECTED && current != PresenceState.CONNECTED) {
+            Log.i(TAG, "CARPLAY_DISCONNECT reason=session_${current.wireName()} source=$source timestamp_ms=$atMs")
+        }
     }
 
     private fun buildLocked() = ProjectionPresenceSnapshot(
@@ -163,4 +193,8 @@ class ProjectionPresenceMonitor(
         carplayEdgeAt = carplayEdgeAt,
         androidAutoEdgeAt = androidAutoEdgeAt,
     )
+
+    private companion object {
+        const val TAG = "ProjectionPresence"
+    }
 }

@@ -13,437 +13,806 @@ import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Surface
-import android.view.TextureView
 import android.view.WindowManager
 import com.njda.carplay.exfeature.IExFeatureManager
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Android glue: binder, render [SurfaceTexture], threading, watchdog.
+ * Android glue: OEM binder, Surface lifetime, lifecycle and render recovery.
  *
- * ПОРТ из capy (`carplay/CarplaySurfaceHost.kt`). Единственная адаптация:
- * Flutter `TextureRegistry` заменён на [TextureView] — UI GeelyTools живёт
- * в WebView, и SurfaceTexture показывается TextureView-оверлеем поверх него
- * (см. `ui/ProjectionRenderBridge`). Все остальные гарантии перенесены
- * дословно:
+ * All coordinator/service state is serialized on [hostThread]. OEM AIDL calls
+ * remain synchronous (the vendor service's generated Stub expects a reply), but
+ * they are never made while holding the platform/surface lock and never run on
+ * the main looper. This is important: a slow `eglSetupContext` or detach must
+ * not make Activity callbacks wait behind the renderer.
  *
- *  - R1+R7: attach только когда выполнены все условия ([CarplayAttachPolicy]);
- *  - R2: takeover — всегда `detach()` и только затем `attach()`;
- *  - R3: two bounded same-surface repairs at 600/1800 ms; no blind periodic re-attach during playback;
- *  - R4: [onActivityPaused] синхронно на главном потоке, без post;
- *  - R8: detach → `Surface.release()` → освобождение буферов (в этом порту —
- *    до возврата `true` из `onSurfaceTextureDestroyed`);
- *  - R9: ни один сбой удалённой стороны не выходит наружу исключением.
- *
- * Threading (как в capy):
- *  - обычная работа (activate, deactivate, watchdog, колбэки сервиса) — на
- *    `HandlerThread("CarplayHost")`, блокирующие binder-вызовы не трогают
- *    платформенный поток;
- *  - операции с `TextureView`/`Surface` — только на главном looper;
- *  - [onActivityPaused] и [releaseSurfaceSynchronously] — синхронно на
- *    вызывающем (главном) потоке, никогда не постятся (R4).
+ * Surface objects are handed off between the platform and host threads under a
+ * short [surfaceLock]; that lock is never held while doing IPC. When a TextureView
+ * is destroyed, the listener retains its SurfaceTexture (returns `false`) and
+ * both it and the Surface are released on the main looper only after queued detach.
  */
 class CarplaySurfaceHost(
     private val context: Context,
     private val onStatus: (CarplayStatus) -> Unit,
 ) {
-    private val lock = Any()
-
     private val hostThread = HandlerThread("CarplayHost")
     private val hostHandler: Handler
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val surfaceLock = Any()
+    private val pendingSurfaceReleases = ConcurrentLinkedQueue<Surface>()
+    private val pendingSurfaceTextureReleases = ConcurrentLinkedQueue<SurfaceTexture>()
+    // Guarded by surfaceLock; TextureView ownership must outlive asynchronous OEM detach.
+    private val ownedSurfaceTextures = Collections.newSetFromMap(
+        IdentityHashMap<SurfaceTexture, Boolean>(),
+    )
+    private val queuedSurfaceTextureReleases = Collections.newSetFromMap(
+        IdentityHashMap<SurfaceTexture, Boolean>(),
+    )
+    private val surfaceGeneration = AtomicLong(0L)
+    private val lifecycleSequence = AtomicLong(0L)
+    private val rpcSequence = AtomicLong(0L)
 
-    /**
-     * Re-queried on every [activate]: the OEM CarPlay app can be installed,
-     * updated or disabled after our engine was configured, and a value captured
-     * once at construction would pin the UI to "unavailable" for the lifetime
-     * of the process with no way back.
-     */
-    private var available: Boolean = serviceAvailable()
-
-    private var service: IExFeatureManager? = null
-    private var bindingActive = false
+    @Volatile
     private var surface: Surface? = null
+
+    @Volatile
     private var surfaceTexture: SurfaceTexture? = null
-    private var bufferWidth = 0
-    private var bufferHeight = 0
-    private var hostError: String? = null
+
+    @Volatile
+    private var requestedDartActive = false
+
+    @Volatile
+    private var requestedActivityResumed = false
+
+    @Volatile
+    private var requestedSurfaceAvailable = false
+
+    @Volatile
+    private var lastFrameAtMs = 0L
+
+    @Volatile
     private var disposed = false
 
+    @Volatile
+    private var latestStatus: CarplayStatus? = null
+
+    private var available: Boolean = serviceAvailable()
+    private var service: IExFeatureManager? = null
+    private var bindingActive = false
+    private var bindingWanted = false
+    private var bindingStartedAtMs = 0L
+    private var serviceGeneration = 0L
+    private var reconnectAttempt = 0
+    private var serviceDisconnectedAtMs = 0L
+    private var hostError: String? = null
+    @Volatile
+    private var desiredWidth = 0
+
+    @Volatile
+    private var desiredHeight = 0
+    private var lastReportedAttached = false
+    private var attachedSinceMs = 0L
+    private var sessionConnectedAtMs = 0L
+    private var sessionConnected: Boolean? = null
+    private var preserveFrameRecoveryState = false
+    private val frameRecoveryPolicy = CarplayFrameRecoveryPolicy()
+
+    @Volatile
+    private var activeRpc: RpcWatch? = null
+
     private val coordinator: CarplayRenderCoordinator
+
+    private inner class RpcWatch(
+        val id: Long,
+        val phase: String,
+        val startedAtMs: Long,
+    ) {
+        @Volatile
+        var timedOut: Boolean = false
+
+        val timeoutTask = Runnable {
+            if (activeRpc === this) {
+                timedOut = true
+                val elapsed = SystemClock.elapsedRealtime() - startedAtMs
+                Log.w(
+                    TAG,
+                    "CARPLAY_TIMEOUT phase=$phase call_id=$id elapsed_ms=$elapsed " +
+                        "threshold_ms=${CarplayContract.RPC_TIMEOUT_MS} action=host_thread_isolated",
+                )
+            }
+        }
+    }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             runOnHost {
-                service = IExFeatureManager.Stub.asInterface(binder)
-                hostError = null
-                Log.i(TAG, "CARPLAY_CONNECT state=connected reason=binder_connected")
+                if (!bindingWanted || !bindingActive) {
+                    Log.i(TAG, "CARPLAY_CONNECT state=ignored reason=stale_connected_callback")
+                    unbindServiceOnly("stale_connected_callback")
+                    return@runOnHost
+                }
+                val manager = IExFeatureManager.Stub.asInterface(binder)
+                if (manager == null) {
+                    service = null
+                    recordError("NULL_BINDER", "connect")
+                    unbindServiceOnly("null_binder")
+                    scheduleReconnect("null_binder")
+                    return@runOnHost
+                }
+                hostHandler.removeCallbacks(bindTimeoutTask)
+                hostHandler.removeCallbacks(disconnectedTimeoutTask)
+                val bindElapsedMs = connectionElapsedMs()
+                service = manager
+                bindingActive = true
+                bindingStartedAtMs = 0L
+                serviceGeneration += 1
+                reconnectAttempt = 0
+                serviceDisconnectedAtMs = 0L
+                if (hostError?.let(CONNECTION_ERRORS::contains) == true) hostError = null
+                Log.i(
+                    TAG,
+                    "CARPLAY_CONNECT state=connected generation=$serviceGeneration " +
+                        "reason=binder_connected elapsed_ms=$bindElapsedMs",
+                )
                 coordinator.setServiceConnected(true)
-                publishStatusLocked()
+                publishStatus()
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            // Binder died or service stopped. Keep the binding: the framework
-            // rebinds with BIND_AUTO_CREATE.
+            // Android normally keeps this binding and reconnects it after the
+            // process restarts. Keep the fast path, with a timeout fallback if
+            // the framework never delivers the second callback.
             runOnHost {
+                if (!bindingWanted || !bindingActive) {
+                    Log.i(TAG, "CARPLAY_DISCONNECT reason=stale_callback state=ignored")
+                    return@runOnHost
+                }
+                val hadService = service != null
                 service = null
-                Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=binder_disconnected")
+                serviceDisconnectedAtMs = SystemClock.elapsedRealtime()
+                if (hadService) {
+                    Log.w(TAG, "CARPLAY_DISCONNECT reason=binder_disconnected generation=$serviceGeneration")
+                }
+                recordError("SERVICE_DISCONNECTED", "connection")
                 coordinator.setServiceConnected(false)
-                publishStatusLocked()
+                publishStatus()
+                hostHandler.removeCallbacks(disconnectedTimeoutTask)
+                hostHandler.postDelayed(disconnectedTimeoutTask, CarplayContract.RECONNECT_TIMEOUT_MS)
             }
         }
 
         override fun onBindingDied(name: ComponentName?) {
             runOnHost {
+                if (!bindingWanted || !bindingActive) {
+                    Log.i(TAG, "CARPLAY_DISCONNECT reason=stale_binding_died_callback state=ignored")
+                    return@runOnHost
+                }
                 service = null
-                Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=binding_died")
                 coordinator.setServiceConnected(false)
-                hostError = "BINDING_DIED"
-                bindingActive = false
-                runCatching { context.unbindService(this) }
-                bindLocked()
-                publishStatusLocked()
+                recordError("BINDING_DIED", "connection")
+                unbindServiceOnly("binding_died")
+                scheduleReconnect("binding_died")
+                publishStatus()
             }
         }
 
         override fun onNullBinding(name: ComponentName?) {
             runOnHost {
+                if (!bindingWanted || !bindingActive) {
+                    Log.i(TAG, "CARPLAY_DISCONNECT reason=stale_null_binding_callback state=ignored")
+                    return@runOnHost
+                }
                 service = null
-                hostError = "NULL_BINDING"
-                Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=null_binding")
-                publishStatusLocked()
+                coordinator.setServiceConnected(false)
+                recordError("NULL_BINDING", "connection")
+                unbindServiceOnly("null_binding")
+                scheduleReconnect("null_binding")
+                publishStatus()
             }
         }
     }
 
     private val repairTask = Runnable {
-        synchronized(lock) {
-            if (disposed || !coordinator.attached) return@Runnable
-            coordinator.refresh()
-        }
+        if (disposed || !coordinator.attached) return@Runnable
+        Log.i(TAG, "CARPLAY_ATTACH phase=startup_repair state=begin timestamp_ms=${SystemClock.elapsedRealtime()}")
+        coordinator.refresh()
     }
 
     private val heartbeatTask = object : Runnable {
         override fun run() {
-            var rearm = false
-            synchronized(lock) {
-                if (disposed || !coordinator.attached) return
-                coordinator.refresh()
-                rearm = true
-            }
-            if (rearm && CarplayContract.HEARTBEAT_MS > 0) {
+            if (disposed || !coordinator.attached) return
+            coordinator.refresh()
+            if (CarplayContract.HEARTBEAT_MS > 0L) {
                 hostHandler.postDelayed(this, CarplayContract.HEARTBEAT_MS)
             }
         }
     }
 
+    private val bindTimeoutTask = Runnable {
+        if (disposed || !bindingWanted || !bindingActive || service != null) return@Runnable
+        val elapsed = connectionElapsedMs()
+        Log.e(TAG, "CARPLAY_TIMEOUT phase=connect elapsed_ms=$elapsed threshold_ms=${CarplayContract.CONNECT_TIMEOUT_MS}")
+        recordError("BIND_TIMEOUT", "connect")
+        coordinator.setServiceConnected(false)
+        unbindServiceOnly("bind_timeout")
+        scheduleReconnect("bind_timeout")
+        publishStatus()
+    }
+
+    private val disconnectedTimeoutTask = Runnable {
+        if (disposed || !bindingWanted || service != null || !bindingActive) return@Runnable
+        val elapsed = SystemClock.elapsedRealtime() - serviceDisconnectedAtMs
+        Log.e(
+            TAG,
+            "CARPLAY_TIMEOUT phase=reconnect elapsed_ms=$elapsed " +
+                "threshold_ms=${CarplayContract.RECONNECT_TIMEOUT_MS}",
+        )
+        coordinator.setServiceConnected(false)
+        unbindServiceOnly("reconnect_timeout")
+        scheduleReconnect("reconnect_timeout")
+        publishStatus()
+    }
+
+    private val reconnectTask = Runnable {
+        if (!disposed && bindingWanted && service == null && !bindingActive) {
+            bindOnHost("retry")
+        }
+    }
+
+    private val frameWatchdogTask = Runnable {
+        runFrameWatchdog()
+    }
+
     init {
         CarplayAttachPolicy.decisionLogger = { message -> Log.i(TAG, message) }
-        val heartbeatIntervalMs = CarplayContract.HEARTBEAT_MS
         Log.i(
             TAG,
-            "CARPLAY_HEARTBEAT state=${if (heartbeatIntervalMs > 0L) "enabled" else "disabled"} " +
-                "interval_ms=$heartbeatIntervalMs",
+            "CARPLAY_HEARTBEAT state=${if (CarplayContract.HEARTBEAT_MS > 0L) "enabled" else "disabled"} " +
+                "interval_ms=${CarplayContract.HEARTBEAT_MS}; recovery=frame_stall_gated",
         )
-        Log.i(TAG, "CARPLAY_MEDIA state=not_instrumented reason=no_carplay_specific_source")
         hostThread.start()
         hostHandler = Handler(hostThread.looper)
         coordinator = CarplayRenderCoordinator(
             gateway = BinderRenderGateway(),
             onChanged = { onCoordinatorChanged() },
         )
+        latestStatus = buildStatus()
     }
 
-    // --- Public API (как в capy, §5.6) ---
+    // --- Public API ---
 
     fun activate(width: Int?, height: Int?, onComplete: (CarplayStatus) -> Unit) {
+        requestedDartActive = true
         hostHandler.post {
-            val status = synchronized(lock) {
-                if (!disposed) {
-                    available = serviceAvailable()
-                    val (w, h) = resolveGeometry(width, height)
-                    if (surface == null || bufferWidth != w || bufferHeight != h) {
-                        // R8: the detach happens here, on the host thread,
-                        // before the platform thread frees the old buffers.
-                        coordinator.setSurfaceReady(false)
-                        configureTexture(w, h)
-                    }
-                    bindLocked()
-                    coordinator.setDartActive(true)
-                    publishStatusLocked()
+            if (!disposed) {
+                bindingWanted = true
+                available = serviceAvailable()
+                val (w, h) = resolveGeometry(width, height)
+                desiredWidth = w
+                desiredHeight = h
+                if (surface == null || bufferWidth() != w || bufferHeight() != h) {
+                    coordinator.setSurfaceReady(false)
+                    releasePendingSurfacesOnMain()
+                    configureTexture(w, h)
                 }
-                buildStatusLocked()
+                bindOnHost("activate")
+                coordinator.setDartActive(true)
+                publishStatus()
             }
-            onComplete(status)
+            onComplete(buildStatus())
         }
     }
 
-    /**
-     * Establishes the binder connection alone — no texture, no `dartActive`, no
-     * attach. `bindService` never touches the shared render singleton; only
-     * tx16/tx17 do, so this carries none of R1's exposure and is safe to call
-     * before the CarPlay tab is ever on screen.
-     */
+    /** Establishes the binder connection without creating or attaching a Surface. */
     fun ensureBound(onComplete: (CarplayStatus) -> Unit) {
         hostHandler.post {
-            val status = synchronized(lock) {
-                if (!disposed) {
-                    available = serviceAvailable()
-                    bindLocked()
-                }
-                buildStatusLocked()
+            if (!disposed) {
+                bindingWanted = true
+                available = serviceAvailable()
+                bindOnHost("ensure_bound")
             }
-            onComplete(status)
+            onComplete(buildStatus())
         }
     }
 
     fun deactivate(onComplete: (CarplayStatus) -> Unit) {
+        requestedDartActive = false
         hostHandler.post {
-            val status = synchronized(lock) {
-                if (!disposed) {
-                    coordinator.setDartActive(false)
-                    releaseTexture()
-                    unbindLocked()
-                    publishStatusLocked()
-                }
-                buildStatusLocked()
+            if (!disposed) {
+                coordinator.setDartActive(false)
+                releaseTextureAfterDetach(clearTexture = false)
+                bindingWanted = false
+                cancelReconnect()
+                coordinator.setServiceConnected(false)
+                unbindServiceOnly("tab_deactivated")
+                publishStatus()
             }
-            onComplete(status)
+            onComplete(buildStatus())
         }
     }
 
     fun requestRefresh(onComplete: (CarplayStatus) -> Unit) {
         hostHandler.post {
-            val status = synchronized(lock) {
-                if (!disposed) coordinator.refresh()
-                buildStatusLocked()
+            if (!disposed) {
+                Log.i(TAG, "CARPLAY_ATTACH phase=manual_refresh state=requested timestamp_ms=${SystemClock.elapsedRealtime()}")
+                coordinator.refresh()
             }
-            onComplete(status)
+            onComplete(buildStatus())
         }
     }
 
     /**
-     * Posted to the host thread on purpose: resuming with the tab already open
-     * reconciles straight into a TAKE_OVER, and the attach is a blocking binder
-     * call whose remote side runs a full `eglSetupContext` synchronously.
-     * Only the *detach* ordering is load-bearing (R4) — and that is
-     * [onActivityPaused]'s job.
+     * The requested lifecycle gate is changed immediately on the caller thread,
+     * so a not-yet-started attach is canceled. The coordinator and any required
+     * detach run on CarplayHost, never on the UI thread.
      */
     fun onActivityResumed() {
+        lifecycleSequence.incrementAndGet()
+        requestedActivityResumed = true
+        Log.i(TAG, "CARPLAY_LIFECYCLE state=activity_resumed timestamp_ms=${SystemClock.elapsedRealtime()}")
         hostHandler.post {
-            synchronized(lock) {
-                if (!disposed) coordinator.setActivityResumed(true)
+            if (!disposed) coordinator.setActivityResumed(true)
+        }
+    }
+
+    fun onActivityPaused() {
+        val sequence = lifecycleSequence.incrementAndGet()
+        requestedActivityResumed = false
+        val requestedAt = SystemClock.elapsedRealtime()
+        Log.i(TAG, "CARPLAY_LIFECYCLE state=activity_paused detach=queued timestamp_ms=$requestedAt")
+        hostHandler.postAtFrontOfQueue {
+            if (!disposed) {
+                coordinator.setActivityResumed(false)
+                Log.i(
+                    TAG,
+                    "CARPLAY_LIFECYCLE state=activity_paused detach=reconciled " +
+                        "queue_delay_ms=${SystemClock.elapsedRealtime() - requestedAt}",
+                )
+            }
+        }
+        mainHandler.postDelayed({
+            if (lifecycleSequence.get() == sequence && !requestedActivityResumed && latestStatus?.attached == true) {
+                Log.w(
+                    TAG,
+                    "CARPLAY_TIMEOUT phase=pause_detach elapsed_ms=${SystemClock.elapsedRealtime() - requestedAt} " +
+                        "action=host_thread_isolated",
+                )
+            }
+        }, CarplayContract.PAUSE_RECONCILE_TIMEOUT_MS)
+    }
+
+    /** Snapshot is lock-free; it never waits behind an OEM Binder transaction. */
+    fun status(): CarplayStatus = latestStatus ?: buildStatus()
+
+    /**
+     * Main looper callback. Return false while this host owns the texture: the
+     * TextureView must not release its consumer before the queued OEM detach.
+     * Once detached, the retained Surface and SurfaceTexture are released on
+     * the main looper. A stale callback never invalidates a newer surface.
+     *
+     * @return false when this host will release the texture after detach; true
+     *         when the callback refers to a texture this host no longer owns.
+     */
+    fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+        var currentTexture = false
+        var retainedByHost = false
+        var oldSurface: Surface? = null
+        var generation = surfaceGeneration.get()
+        synchronized(surfaceLock) {
+            if (surfaceTexture === st) {
+                currentTexture = true
+                retainedByHost = true
+                requestedSurfaceAvailable = false
+                surfaceTexture = null
+                oldSurface = surface
+                surface = null
+                if (oldSurface != null) pendingSurfaceReleases.add(oldSurface)
+                queueSurfaceTextureReleaseLocked(st)
+                generation = surfaceGeneration.incrementAndGet()
+            } else {
+                // A replacement callback may already have queued this texture
+                // for release. Keep returning false until that release occurs.
+                retainedByHost = ownedSurfaceTextures.contains(st)
+            }
+        }
+        if (!retainedByHost) {
+            Log.i(
+                TAG,
+                "CARPLAY_SURFACE state=stale_destroy_ignored generation=$generation " +
+                    "timestamp_ms=${SystemClock.elapsedRealtime()}",
+            )
+            return true
+        }
+        Log.i(
+            TAG,
+            "CARPLAY_SURFACE state=${if (currentTexture) "destroy_requested" else "destroy_already_queued"} " +
+                "generation=$generation had_surface=${oldSurface != null} " +
+                "timestamp_ms=${SystemClock.elapsedRealtime()}",
+        )
+        if (currentTexture) {
+            hostHandler.postAtFrontOfQueue {
+                if (!disposed) {
+                    coordinator.setSurfaceReady(false)
+                    releasePendingSurfacesOnMain()
+                    publishStatus()
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Non-blocking hidden-tab release. Kept as a separate operation from
+     * deactivation so callers can request it without touching the OEM binder.
+     */
+    fun requestSurfaceRelease() {
+        requestedSurfaceAvailable = false
+        val oldSurface: Surface?
+        val generation: Long
+        synchronized(surfaceLock) {
+            oldSurface = surface
+            surface = null
+            if (oldSurface != null) pendingSurfaceReleases.add(oldSurface)
+            generation = surfaceGeneration.incrementAndGet()
+        }
+        Log.i(
+            TAG,
+            "CARPLAY_SURFACE state=release_requested generation=$generation " +
+                "had_surface=${oldSurface != null} timestamp_ms=${SystemClock.elapsedRealtime()}",
+        )
+        hostHandler.postAtFrontOfQueue {
+            if (!disposed) {
+                coordinator.setSurfaceReady(false)
+                releasePendingSurfacesOnMain()
+                publishStatus()
             }
         }
     }
 
-    /**
-     * R4. Main thread, synchronous, never posted. The OEM CarplayActivity
-     * creates its SurfaceView after this returns; any detach that lands later
-     * tears down the EGL state it just built and leaves it black.
-     */
-    fun onActivityPaused() {
-        synchronized(lock) {
-            coordinator.setActivityResumed(false)
+    /** Main looper: SurfaceTexture has a new producer frame. */
+    fun onSurfaceFrame() {
+        lastFrameAtMs = SystemClock.elapsedRealtime()
+    }
+
+    /** The session signal comes from the OEM's read-only `isConnected()` probe. */
+    fun onSessionStateChanged(connected: Boolean?) {
+        hostHandler.post {
+            if (disposed || sessionConnected == connected) return@post
+            val previous = sessionConnected
+            sessionConnected = connected
+            val now = SystemClock.elapsedRealtime()
+            sessionConnectedAtMs = if (connected == true) now else 0L
+            Log.i(
+                TAG,
+                "CARPLAY_SESSION state=${connected?.let { if (it) "connected" else "disconnected" } ?: "unknown"} " +
+                    "previous=${previous?.let { if (it) "connected" else "disconnected" } ?: "unknown"} " +
+                    "source=presence_monitor timestamp_ms=$now",
+            )
+            if (previous == true && connected != true) {
+                Log.i(TAG, "CARPLAY_DISCONNECT reason=session_${if (connected == false) "disconnected" else "unknown"}")
+            }
+            frameRecoveryPolicy.onSessionChanged(connected == true, now)
+            if (connected == true && coordinator.attached && CarplayAttachPolicy.shouldRender(coordinator.inputs)) {
+                Log.i(TAG, "CARPLAY_SESSION state=connected action=single_refresh reason=session_resumed")
+                coordinator.refresh()
+            }
+            if (connected == true) scheduleFrameWatchdog() else hostHandler.removeCallbacks(frameWatchdogTask)
         }
     }
 
-    /** Snapshot under [lock], safe to call from any thread. */
-    fun status(): CarplayStatus = synchronized(lock) { buildStatusLocked() }
-
     fun dispose() {
-        synchronized(lock) {
-            if (disposed) return
-            disposed = true
+        if (disposed) return
+        disposed = true
+        requestedDartActive = false
+        requestedActivityResumed = false
+        requestedSurfaceAvailable = false
+        hostHandler.postAtFrontOfQueue {
             cancelRepairs()
+            cancelReconnect()
             coordinator.setDartActive(false)
             coordinator.setSurfaceReady(false)
             service = null
-            Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=dispose")
             coordinator.setServiceConnected(false)
             hostError = null
-            if (bindingActive) {
-                bindingActive = false
-                runCatching { context.unbindService(serviceConnection) }
-            }
+            unbindServiceOnly("dispose")
+            mainHandler.post { releasePlatformTexture() }
+            hostHandler.removeCallbacksAndMessages(null)
+            hostThread.quitSafely()
         }
-        mainHandler.post { releasePlatformTexture() }
-        hostHandler.removeCallbacksAndMessages(null)
-        hostThread.quitSafely()
     }
 
-    // --- TextureView (адаптация TextureRegistry → TextureView) ---
+    // --- TextureView / Surface handoff ---
 
-    /**
-     * Main thread only. The bridge calls this when the TextureView's
-     * SurfaceTexture appears. Configures the buffer and hands the reconcile
-     * back to the host thread — never reconciles on the platform thread, for
-     * the same reason capy's `createPlatformTexture` does not.
-     */
+    /** Main thread only. */
     fun onSurfaceTextureAvailable(st: SurfaceTexture) {
-        val ready = synchronized(lock) {
-            if (disposed) return
-            if (surface != null) return // уже сконфигурирована
-            if (bufferWidth > 0 && bufferHeight > 0) {
-                st.setDefaultBufferSize(bufferWidth, bufferHeight)
+        if (disposed) return
+        val width: Int
+        val height: Int
+        val replaced: Boolean
+        val generation: Long
+        synchronized(surfaceLock) {
+            replaced = surfaceTexture != null && surfaceTexture !== st
+            if (replaced) {
+                surface?.let { pendingSurfaceReleases.add(it) }
+                surfaceTexture?.let(::queueSurfaceTextureReleaseLocked)
+                surface = null
             }
             surfaceTexture = st
-            surface = Surface(st)
-            Log.i(
-                TAG,
-                "CARPLAY_SURFACE state=available timestamp_ms=${SystemClock.elapsedRealtime()} " +
-                    "buffer=${bufferWidth}x$bufferHeight",
-            )
-            Pair(bufferWidth, bufferHeight)
+            ownedSurfaceTextures.add(st)
+            width = desiredWidth.takeIf { it > 0 } ?: bufferWidth()
+            height = desiredHeight.takeIf { it > 0 } ?: bufferHeight()
+            if (width > 0 && height > 0) st.setDefaultBufferSize(width, height)
+            if (surface == null || replaced) surface = Surface(st)
+            requestedSurfaceAvailable = surface?.isValid == true
+            generation = surfaceGeneration.incrementAndGet()
         }
-        if (ready.first > 0 && ready.second > 0) {
-            hostHandler.post { markSurfaceReady(ready.first, ready.second) }
-        }
-    }
-
-    /**
-     * Main thread only, from `TextureView.SurfaceTextureListener`. The release
-     * is synchronous and happens BEFORE `true` is returned (R8): the view
-     * frees the SurfaceTexture right after this callback, and the OEM must
-     * have been detached by then. Idempotent — a surface that was already
-     * released by deactivate() releases nothing here.
-     */
-    fun onSurfaceTextureDestroyed() {
-        releaseSurfaceSynchronously()
-    }
-
-    /** Synchronous teardown for onPause/hidden-tab paths. Idempotent. */
-    fun releaseSurfaceSynchronously() {
-        synchronized(lock) {
-            if (disposed) return
-            val hadSurface = surface != null || surfaceTexture != null
-            coordinator.setSurfaceReady(false) // RELEASE: detach раньше освобождения
-            surface?.release()
-            surface = null
-            surfaceTexture = null
-            if (hadSurface) {
-                Log.i(TAG, "CARPLAY_SURFACE state=released timestamp_ms=${SystemClock.elapsedRealtime()}")
+        Log.i(
+            TAG,
+            "CARPLAY_SURFACE state=available generation=$generation buffer=${width}x$height " +
+                "timestamp_ms=${SystemClock.elapsedRealtime()}",
+        )
+        hostHandler.post {
+            if (disposed) return@post
+            if (replaced) {
+                coordinator.setSurfaceReady(false)
+                releasePendingSurfacesOnMain()
             }
-            publishStatusLocked()
+            if (width > 0 && height > 0) markSurfaceReady(width, height)
+            else publishStatus()
         }
     }
 
     /**
-     * Host thread, under [lock]. The caller must already have driven
-     * `setSurfaceReady(false)` so the detach precedes the buffer change (R8).
-     * Posts to the main looper: `TextureView`/`Surface` are platform-thread-only.
+     * Synchronous only for short Surface bookkeeping; it never calls OEM IPC.
+     * The host thread performs the reconcile and release in order.
      */
     private fun configureTexture(width: Int, height: Int) {
         mainHandler.post { configurePlatformTexture(width, height) }
     }
 
-    /**
-     * Main looper. Applies the geometry to the live SurfaceTexture — the
-     * TextureView keeps its own SurfaceTexture alive across buffer changes,
-     * so unlike capy's registry there is nothing to recreate; a size change
-     * simply re-arms the default buffer size. Does **not** touch the
-     * coordinator: the reconcile is handed back to the host thread.
-     */
+    /** Main looper. */
     private fun configurePlatformTexture(width: Int, height: Int) {
-        synchronized(lock) {
-            if (disposed) return
-            if (surface != null && bufferWidth == width && bufferHeight == height) return
-            surface?.release()
+        if (disposed || width <= 0 || height <= 0) return
+        val generation: Long
+        var created = false
+        synchronized(surfaceLock) {
+            if (desiredWidth != width || desiredHeight != height) return
+            if (surface != null && bufferWidth() == width && bufferHeight() == height) return
+            surface?.let { pendingSurfaceReleases.add(it) }
             surface = null
             val st = surfaceTexture
             if (st != null) {
                 st.setDefaultBufferSize(width, height)
                 surface = Surface(st)
+                requestedSurfaceAvailable = surface?.isValid == true
+                created = true
+            } else {
+                requestedSurfaceAvailable = false
             }
-            bufferWidth = width
-            bufferHeight = height
+            setBufferSize(width, height)
+            generation = surfaceGeneration.incrementAndGet()
         }
         Log.i(
             TAG,
-            "CARPLAY_SURFACE state=configured width=$width height=$height " +
-                "timestamp_ms=${SystemClock.elapsedRealtime()}",
+            "CARPLAY_SURFACE state=configured generation=$generation width=$width height=$height " +
+                "surface_created=$created timestamp_ms=${SystemClock.elapsedRealtime()}",
         )
-        hostHandler.post { markSurfaceReady(width, height) }
+        // activate() detached before posting this platform operation.
+        releasePendingSurfacesOnMain()
+        hostHandler.post {
+            if (disposed || generation != surfaceGeneration.get()) return@post
+            markSurfaceReady(width, height)
+        }
     }
 
-    /** Host thread: the reconcile — and any attach it triggers — lands here. */
+    /** Host thread. */
     private fun markSurfaceReady(width: Int, height: Int) {
-        synchronized(lock) {
-            if (disposed) return
-            // A newer activate() may have replaced the geometry while this hop
-            // was in flight; that call owns the reconcile for its own geometry.
-            if (surface == null || bufferWidth != width || bufferHeight != height) return
-            coordinator.setBufferSize(width, height)
+        if (disposed || surface == null || bufferWidth() != width || bufferHeight() != height) {
             Log.i(
                 TAG,
-                "CARPLAY_SURFACE state=ready width=$width height=$height " +
+                "CARPLAY_SURFACE state=ready_skipped width=$width height=$height " +
+                    "reason=${if (surface == null) "surface_missing" else "geometry_changed"}",
+            )
+            return
+        }
+        coordinator.setBufferSize(width, height)
+        Log.i(
+            TAG,
+            "CARPLAY_SURFACE state=ready generation=${surfaceGeneration.get()} width=$width height=$height " +
+                "timestamp_ms=${SystemClock.elapsedRealtime()}",
+        )
+        coordinator.setSurfaceReady(true)
+        publishStatus()
+    }
+
+    /** Host thread. The remote detach has completed before we retire the Surface. */
+    private fun releaseTextureAfterDetach(clearTexture: Boolean) {
+        coordinator.setSurfaceReady(false)
+        val oldSurface: Surface?
+        synchronized(surfaceLock) {
+            oldSurface = surface
+            surface = null
+            if (oldSurface != null) pendingSurfaceReleases.add(oldSurface)
+            if (clearTexture) {
+                surfaceTexture?.let(::queueSurfaceTextureReleaseLocked)
+                surfaceTexture = null
+            }
+            requestedSurfaceAvailable = false
+            surfaceGeneration.incrementAndGet()
+        }
+        if (oldSurface != null) {
+            Log.i(TAG, "CARPLAY_SURFACE state=retire_after_detach generation=${surfaceGeneration.get()}")
+        }
+        releasePendingSurfacesOnMain()
+    }
+
+    /** Main looper; called after the last detach during dispose. */
+    private fun releasePlatformTexture() {
+        val toRelease = ArrayList<Surface>()
+        val texturesToRelease = ArrayList<SurfaceTexture>()
+        synchronized(surfaceLock) {
+            surface?.let { toRelease.add(it) }
+            surface = null
+            surfaceTexture?.let(::queueSurfaceTextureReleaseLocked)
+            surfaceTexture = null
+            requestedSurfaceAvailable = false
+            setBufferSize(0, 0)
+            while (true) {
+                val pending = pendingSurfaceReleases.poll() ?: break
+                toRelease.add(pending)
+            }
+            while (true) {
+                val pending = pendingSurfaceTextureReleases.poll() ?: break
+                texturesToRelease.add(pending)
+            }
+            surfaceGeneration.incrementAndGet()
+        }
+        toRelease.forEach { runCatching { it.release() } }
+        texturesToRelease.forEach { texture ->
+            runCatching { texture.release() }
+            synchronized(surfaceLock) {
+                queuedSurfaceTextureReleases.remove(texture)
+                ownedSurfaceTextures.remove(texture)
+            }
+        }
+        if (toRelease.isNotEmpty() || texturesToRelease.isNotEmpty()) {
+            Log.i(
+                TAG,
+                "CARPLAY_SURFACE state=platform_released surfaces=${toRelease.size} " +
+                    "textures=${texturesToRelease.size} timestamp_ms=${SystemClock.elapsedRealtime()}",
+            )
+        }
+    }
+
+    /** Call only after the corresponding remote detach has completed. */
+    private fun releasePendingSurfacesOnMain() {
+        val toRelease = ArrayList<Surface>()
+        val texturesToRelease = ArrayList<SurfaceTexture>()
+        while (true) {
+            val pending = pendingSurfaceReleases.poll() ?: break
+            toRelease.add(pending)
+        }
+        while (true) {
+            val pending = pendingSurfaceTextureReleases.poll() ?: break
+            texturesToRelease.add(pending)
+        }
+        if (toRelease.isEmpty() && texturesToRelease.isEmpty()) return
+        val release = Runnable {
+            toRelease.forEach { runCatching { it.release() } }
+            var releasedTextures = 0
+            texturesToRelease.forEach { texture ->
+                // A destroyed texture can be offered again before this main-loop
+                // task runs. In that case keep it alive and cancel its retirement.
+                val stillCurrent = synchronized(surfaceLock) {
+                    val current = surfaceTexture === texture
+                    if (current) queuedSurfaceTextureReleases.remove(texture)
+                    current
+                }
+                if (!stillCurrent) {
+                    runCatching { texture.release() }
+                    releasedTextures += 1
+                    synchronized(surfaceLock) {
+                        queuedSurfaceTextureReleases.remove(texture)
+                        ownedSurfaceTextures.remove(texture)
+                    }
+                }
+            }
+            Log.i(
+                TAG,
+                "CARPLAY_SURFACE state=retired surfaces=${toRelease.size} textures=$releasedTextures " +
                     "timestamp_ms=${SystemClock.elapsedRealtime()}",
             )
-            coordinator.setSurfaceReady(true)
-            publishStatusLocked()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) release.run() else mainHandler.post { release.run() }
+    }
+
+    /** Must be called while holding [surfaceLock]. */
+    private fun queueSurfaceTextureReleaseLocked(texture: SurfaceTexture) {
+        ownedSurfaceTextures.add(texture)
+        if (queuedSurfaceTextureReleases.add(texture)) {
+            pendingSurfaceTextureReleases.add(texture)
         }
     }
 
-    /**
-     * Host thread, under [lock]. R8: `detach` (via `setSurfaceReady(false)`,
-     * synchronously here) → `Surface.release()` (on the main looper, below).
-     */
-    private fun releaseTexture() {
-        Log.i(TAG, "CARPLAY_SURFACE state=release_requested timestamp_ms=${SystemClock.elapsedRealtime()}")
-        coordinator.setSurfaceReady(false)
-        mainHandler.post { releasePlatformTexture() }
-    }
-
-    /**
-     * Main looper. No `disposed` guard on purpose: `dispose()` schedules this
-     * so the buffers are still freed on teardown. Idempotent.
-     */
-    private fun releasePlatformTexture() {
-        synchronized(lock) {
-            val hadSurface = surface != null
-            surface?.release()
-            surface = null
-            bufferWidth = 0
-            bufferHeight = 0
-            if (hadSurface) {
-                Log.i(TAG, "CARPLAY_SURFACE state=platform_released timestamp_ms=${SystemClock.elapsedRealtime()}")
-            }
-            publishStatusLocked()
-        }
-    }
-
-    // --- Binding ---
+    // --- Binding / reconnect ---
 
     private fun exfeatureIntent() =
         Intent(CarplayContract.EXFEATURE_ACTION).setPackage(CarplayContract.PACKAGE)
 
-    private fun serviceAvailable(): Boolean =
+    private fun serviceAvailable(): Boolean = runCatching {
         context.packageManager.queryIntentServices(exfeatureIntent(), 0).isNotEmpty()
+    }.onFailure { Log.w(TAG, "CARPLAY_ERROR code=SERVICE_QUERY_FAILED phase=connect", it) }
+        .getOrDefault(false)
 
-    private fun bindLocked() {
-        if (bindingActive || service != null) return
-        val accepted = runCatching {
+    private fun bindOnHost(reason: String) {
+        if (disposed || !bindingWanted || bindingActive || service != null) return
+        available = serviceAvailable()
+        val startedAt = SystemClock.elapsedRealtime()
+        val result = runCatching {
             context.bindService(exfeatureIntent(), serviceConnection, Context.BIND_AUTO_CREATE)
-        }.getOrDefault(false)
+        }
+        val accepted = result.getOrDefault(false)
         bindingActive = accepted
         if (accepted) {
-            Log.i(TAG, "CARPLAY_CONNECT state=binding_requested")
-        }
-        if (!accepted) {
-            // bindService can leak its registration record when it fails.
+            bindingStartedAtMs = startedAt
+            hostHandler.removeCallbacks(bindTimeoutTask)
+            hostHandler.postDelayed(bindTimeoutTask, CarplayContract.CONNECT_TIMEOUT_MS)
+            Log.i(
+                TAG,
+                "CARPLAY_CONNECT state=binding_requested reason=$reason attempt=${reconnectAttempt + 1} " +
+                    "timestamp_ms=$startedAt timeout_ms=${CarplayContract.CONNECT_TIMEOUT_MS}",
+            )
+        } else {
             runCatching { context.unbindService(serviceConnection) }
-            hostError = "BIND_FAILED"
-            Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=bind_failed")
+            val throwable = result.exceptionOrNull()
+            if (throwable != null) recordError("BIND_EXCEPTION", "connect", throwable)
+            else recordError("BIND_FAILED", "connect")
+            scheduleReconnect(if (throwable != null) "bind_exception" else "bind_failed")
         }
     }
 
-    private fun unbindLocked() {
-        if (!bindingActive) return
+    private fun unbindServiceOnly(reason: String) {
+        hostHandler.removeCallbacks(bindTimeoutTask)
+        hostHandler.removeCallbacks(disconnectedTimeoutTask)
+        if (!bindingActive) {
+            service = null
+            return
+        }
         bindingActive = false
         service = null
-        Log.i(TAG, "CARPLAY_CONNECT state=disconnected reason=unbind")
-        coordinator.setServiceConnected(false)
+        Log.i(TAG, "CARPLAY_DISCONNECT reason=$reason state=unbinding timestamp_ms=${SystemClock.elapsedRealtime()}")
         runCatching { context.unbindService(serviceConnection) }
+            .onFailure { Log.w(TAG, "CARPLAY_ERROR code=UNBIND_FAILED phase=disconnect reason=$reason", it) }
+    }
+
+    private fun scheduleReconnect(reason: String) {
+        if (disposed || !bindingWanted) return
+        val index = reconnectAttempt.coerceAtMost(CarplayContract.RECONNECT_DELAYS_MS.lastIndex)
+        val delayMs = CarplayContract.RECONNECT_DELAYS_MS[index]
+        reconnectAttempt += 1
+        hostHandler.removeCallbacks(reconnectTask)
+        Log.i(
+            TAG,
+            "CARPLAY_CONNECT state=reconnect_scheduled reason=$reason attempt=$reconnectAttempt delay_ms=$delayMs",
+        )
+        hostHandler.postDelayed(reconnectTask, delayMs)
+    }
+
+    private fun cancelReconnect() {
+        hostHandler.removeCallbacks(reconnectTask)
+        hostHandler.removeCallbacks(bindTimeoutTask)
+        hostHandler.removeCallbacks(disconnectedTimeoutTask)
+        reconnectAttempt = 0
+    }
+
+    private fun connectionElapsedMs(): Long = when {
+        bindingStartedAtMs > 0L -> SystemClock.elapsedRealtime() - bindingStartedAtMs
+        serviceDisconnectedAtMs > 0L -> SystemClock.elapsedRealtime() - serviceDisconnectedAtMs
+        else -> 0L
     }
 
     // --- Geometry ---
@@ -451,8 +820,7 @@ class CarplaySurfaceHost(
     private fun resolveGeometry(width: Int?, height: Int?): Pair<Int, Int> {
         val overrideInvalid = (width != null && width <= 0) || (height != null && height <= 0)
         if (overrideInvalid) {
-            // R7: reject the override, fall back to the default, and say so.
-            hostError = "INVALID_BUFFER_SIZE"
+            recordError("INVALID_BUFFER_SIZE", "surface")
         } else if (hostError == "INVALID_BUFFER_SIZE") {
             hostError = null
         }
@@ -461,38 +829,103 @@ class CarplaySurfaceHost(
     }
 
     private fun defaultBufferSize(): Pair<Int, Int> {
-        val metrics = DisplayMetrics()
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        @Suppress("DEPRECATION")
-        wm.defaultDisplay.getRealMetrics(metrics) // minSdk 28
-        val w = metrics.widthPixels
-        val h = metrics.heightPixels
-        return if (w > 0 && h > 0) {
-            w to h
-        } else {
-            CarplayContract.DEFAULT_BUFFER_WIDTH to CarplayContract.DEFAULT_BUFFER_HEIGHT
+        val measured = runCatching {
+            val metrics = DisplayMetrics()
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            metrics.widthPixels to metrics.heightPixels
+        }.getOrElse {
+            recordError("DISPLAY_QUERY_FAILED", "surface", it)
+            0 to 0
+        }
+        return if (measured.first > 0 && measured.second > 0) measured
+        else CarplayContract.DEFAULT_BUFFER_WIDTH to CarplayContract.DEFAULT_BUFFER_HEIGHT
+    }
+
+    // --- Connection / frame recovery ---
+
+    private fun runFrameWatchdog() {
+        if (disposed || !coordinator.attached || sessionConnected != true) return
+        val now = SystemClock.elapsedRealtime()
+        val renderReady = CarplayAttachPolicy.shouldRender(coordinator.inputs)
+        val action = frameRecoveryPolicy.nextAction(
+            nowMs = now,
+            lastFrameAtMs = lastFrameAtMs,
+            attached = coordinator.attached,
+            renderReady = renderReady,
+        )
+        if (action != CarplayFrameRecoveryAction.NONE) {
+            val frameAt = lastFrameAtMs
+            val sessionAttachStart = maxOf(attachedSinceMs, sessionConnectedAtMs)
+            val base = if (frameAt > sessionAttachStart) frameAt else sessionAttachStart
+            val stalledFor = (now - base).coerceAtLeast(0L)
+            Log.w(
+                TAG,
+                "CARPLAY_TIMEOUT phase=frame_stall stalled_ms=$stalledFor recovery=${action.name.lowercase()} " +
+                    "session=connected surface_generation=${surfaceGeneration.get()}",
+            )
+            when (action) {
+                CarplayFrameRecoveryAction.NONE -> Unit
+                CarplayFrameRecoveryAction.REFRESH -> {
+                    Log.i(TAG, "CARPLAY_ATTACH phase=frame_recovery action=same_surface_refresh")
+                    coordinator.refresh()
+                }
+                CarplayFrameRecoveryAction.TAKE_OVER -> {
+                    Log.i(TAG, "CARPLAY_ATTACH phase=frame_recovery action=renderer_takeover")
+                    preserveFrameRecoveryState = true
+                    coordinator.recoverTakeOver()
+                    preserveFrameRecoveryState = false
+                    if (!coordinator.attached) frameRecoveryPolicy.onDetached()
+                }
+                CarplayFrameRecoveryAction.REBIND -> {
+                    recordError("FRAME_STALL", "frame_recovery")
+                    restartBindingForFrameStall()
+                }
+            }
+        }
+        scheduleFrameWatchdog()
+    }
+
+    private fun scheduleFrameWatchdog() {
+        hostHandler.removeCallbacks(frameWatchdogTask)
+        if (!disposed && coordinator.attached && sessionConnected == true) {
+            hostHandler.postDelayed(frameWatchdogTask, CarplayContract.FRAME_WATCHDOG_INTERVAL_MS)
         }
     }
 
-    // --- Watchdog (R3) ---
-
-    private var lastReportedAttached = false
+    private fun restartBindingForFrameStall() {
+        if (!bindingWanted) return
+        Log.w(TAG, "CARPLAY_CONNECT reason=frame_stall action=unbind_rebind generation=$serviceGeneration")
+        service = null // avoid another blocking call to the renderer already proven stale
+        coordinator.setServiceConnected(false)
+        unbindServiceOnly("frame_stall")
+        scheduleReconnect("frame_stall")
+        publishStatus()
+    }
 
     private fun onCoordinatorChanged() {
-        // Called from the coordinator under `lock` (the coordinator only runs
-        // inside a synchronized block in this class).
         val attached = coordinator.attached
+        val now = SystemClock.elapsedRealtime()
+        if (attached && hostError?.let(RENDER_ERRORS::contains) == true) hostError = null
         if (attached && !lastReportedAttached) {
+            attachedSinceMs = now
+            if (!preserveFrameRecoveryState) frameRecoveryPolicy.onAttached(now)
             scheduleRepairs()
+            scheduleFrameWatchdog()
         } else if (!attached && lastReportedAttached) {
             cancelRepairs()
+            if (!preserveFrameRecoveryState) frameRecoveryPolicy.onDetached()
         }
         lastReportedAttached = attached
-        publishStatusLocked()
+        val renderError = coordinator.lastError
+        if (renderError != null && hostError == null) recordError(renderError, "render")
+        publishStatus()
         Log.i(
             TAG,
             "CARPLAY_ATTACH result=${if (attached) "attached" else "detached"} " +
-                "attach_count=${coordinator.attachCount} error=${hostError ?: coordinator.lastError ?: "none"}",
+                "attach_count=${coordinator.attachCount} session=${sessionConnected?.let { if (it) "connected" else "disconnected" } ?: "unknown"} " +
+                "surface_generation=${surfaceGeneration.get()} error=${hostError ?: coordinator.lastError ?: "none"}",
         )
     }
 
@@ -501,9 +934,7 @@ class CarplaySurfaceHost(
         for (delay in CarplayContract.REFRESH_DELAYS_MS) {
             hostHandler.postDelayed(repairTask, delay)
         }
-        if (CarplayContract.HEARTBEAT_MS > 0) {
-            // Delayed, not immediate: posting with no delay fired a redundant
-            // re-attach microseconds after the takeover's own attach.
+        if (CarplayContract.HEARTBEAT_MS > 0L) {
             hostHandler.postDelayed(heartbeatTask, CarplayContract.HEARTBEAT_MS)
         }
     }
@@ -511,73 +942,182 @@ class CarplaySurfaceHost(
     private fun cancelRepairs() {
         hostHandler.removeCallbacks(repairTask)
         hostHandler.removeCallbacks(heartbeatTask)
+        hostHandler.removeCallbacks(frameWatchdogTask)
     }
 
-    // --- Status ---
+    // --- Status / logging ---
 
-    /**
-     * В capy здесь Flutter texture id. У нас его нет: UI не сэмплирует
-     * текстуру по id — TextureView уже стоит в иерархии. Поле сохранено для
-     * совместимости формата: 1L, когда Surface жив (эквивалент `canRender =
-     * attached && textureId != null` в Dart).
-     */
-    private fun buildStatusLocked(): CarplayStatus = CarplayStatus(
+    private fun buildStatus(): CarplayStatus = CarplayStatus(
         available = available,
         bound = service != null,
         attached = coordinator.attached,
         activityResumed = coordinator.inputs.activityResumed,
         dartActive = coordinator.inputs.dartActive,
         textureId = if (surface != null) 1L else null,
-        bufferWidth = bufferWidth,
-        bufferHeight = bufferHeight,
+        bufferWidth = bufferWidth(),
+        bufferHeight = bufferHeight(),
         attachCount = coordinator.attachCount,
         lastError = hostError ?: coordinator.lastError,
     )
 
-    private fun publishStatusLocked() {
-        onStatus(buildStatusLocked())
+    private fun publishStatus() {
+        val snapshot = buildStatus()
+        latestStatus = snapshot
+        runCatching { onStatus(snapshot) }
+            .onFailure { Log.w(TAG, "CARPLAY_ERROR code=STATUS_PUBLISH_FAILED phase=status", it) }
     }
 
-    // --- Helpers ---
+    private fun recordError(code: String, phase: String, throwable: Throwable? = null) {
+        hostError = code
+        if (throwable == null) {
+            Log.e(TAG, "CARPLAY_ERROR code=$code phase=$phase timestamp_ms=${SystemClock.elapsedRealtime()}")
+        } else {
+            Log.e(TAG, "CARPLAY_ERROR code=$code phase=$phase exception=${throwable.javaClass.simpleName}", throwable)
+        }
+    }
 
     private fun runOnHost(block: () -> Unit) {
         hostHandler.post {
-            synchronized(lock) {
-                if (!disposed) block()
-            }
+            if (!disposed) block()
         }
     }
 
-    private fun onRemoteFailure(t: Throwable) {
-        hostError = "REMOTE_EXCEPTION"
-        service = null
-        Log.w(TAG, "CARPLAY_CONNECT state=disconnected reason=remote_failure error=${t.javaClass.simpleName}")
-        coordinator.setServiceConnected(false)
+    private fun beginRpc(phase: String): RpcWatch {
+        val watch = RpcWatch(
+            id = rpcSequence.incrementAndGet(),
+            phase = phase,
+            startedAtMs = SystemClock.elapsedRealtime(),
+        )
+        activeRpc = watch
+        Log.i(TAG, "${rpcMarker(phase)} phase=rpc_start call_id=${watch.id} generation=$serviceGeneration")
+        mainHandler.postDelayed(watch.timeoutTask, CarplayContract.RPC_TIMEOUT_MS)
+        return watch
     }
 
-    /** R9: every binder call is wrapped; a dead remote never escapes. */
+    private fun endRpc(watch: RpcWatch, result: String) {
+        mainHandler.removeCallbacks(watch.timeoutTask)
+        if (activeRpc === watch) activeRpc = null
+        val elapsed = SystemClock.elapsedRealtime() - watch.startedAtMs
+        val timedOut = watch.timedOut || elapsed >= CarplayContract.RPC_TIMEOUT_MS
+        Log.i(
+            TAG,
+            "${rpcMarker(watch.phase)} phase=rpc_end call_id=${watch.id} result=$result " +
+                "duration_ms=$elapsed timed_out=$timedOut generation=$serviceGeneration",
+        )
+        if (timedOut && !watch.timedOut) {
+            Log.w(
+                TAG,
+                "CARPLAY_TIMEOUT phase=${watch.phase} call_id=${watch.id} elapsed_ms=$elapsed " +
+                    "threshold_ms=${CarplayContract.RPC_TIMEOUT_MS}",
+            )
+        }
+    }
+
+    private fun rpcMarker(phase: String): String =
+        if (phase == "detach") "CARPLAY_DISCONNECT" else "CARPLAY_ATTACH"
+
+    private fun onRemoteFailure(phase: String, throwable: Throwable) {
+        recordError("REMOTE_EXCEPTION", phase, throwable)
+        val failedGeneration = serviceGeneration
+        hostHandler.post {
+            if (disposed || failedGeneration != serviceGeneration) return@post
+            Log.w(TAG, "CARPLAY_DISCONNECT reason=remote_failure phase=$phase generation=$failedGeneration")
+            service = null
+            coordinator.setServiceConnected(false)
+            unbindServiceOnly("remote_failure")
+            scheduleReconnect("remote_failure")
+            publishStatus()
+        }
+    }
+
+    // --- Small helpers for platform-owned fields ---
+
+    private fun bufferWidth(): Int = synchronized(surfaceLock) { _bufferWidth }
+    private fun bufferHeight(): Int = synchronized(surfaceLock) { _bufferHeight }
+
+    private var _bufferWidth = 0
+    private var _bufferHeight = 0
+
+    private fun setBufferSize(width: Int, height: Int) {
+        _bufferWidth = width
+        _bufferHeight = height
+    }
+
+    /** The host-thread gateway is the only place allowed to call render AIDL. */
     private inner class BinderRenderGateway : CarplayRenderGateway {
         override fun attach(width: Int, height: Int): Boolean {
-            val manager = service ?: return false
-            val target = surface ?: return false
-            if (!target.isValid || width <= 0 || height <= 0) return false
-            return runCatching {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                recordError("MAIN_THREAD_RPC_REJECTED", "attach")
+                return false
+            }
+            val manager = service
+            val target = synchronized(surfaceLock) { surface }
+            if (manager == null) {
+                recordError("SERVICE_NOT_CONNECTED", "attach")
+                return false
+            }
+            if (!requestedDartActive || !requestedActivityResumed || !requestedSurfaceAvailable) {
+                Log.i(TAG, "CARPLAY_ATTACH result=skipped reason=lifecycle_gate_changed")
+                return false
+            }
+            if (target == null || !target.isValid || width <= 0 || height <= 0) {
+                recordError("SURFACE_INVALID", "attach")
+                return false
+            }
+            val watch = beginRpc("attach")
+            return try {
                 manager.notifyMainSurfaceAttached(target, width, height)
-                // R5: no updateViewArea call here, ever. It draws nothing until
-                // the next attach and it breaks the touch remap. The default
-                // view area is already the full remote screen.
-            }.onFailure { onRemoteFailure(it) }.isSuccess
+                endRpc(watch, "sent")
+                true
+            } catch (t: Throwable) {
+                endRpc(watch, "exception")
+                onRemoteFailure("attach", t)
+                false
+            }
         }
 
         override fun detach(): Boolean {
-            val manager = service ?: return false
-            return runCatching { manager.notifyMainSurfaceDetached() }
-                .onFailure { onRemoteFailure(it) }
-                .isSuccess
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                recordError("MAIN_THREAD_RPC_REJECTED", "detach")
+                return false
+            }
+            val manager = service
+            if (manager == null) {
+                Log.i(TAG, "CARPLAY_DISCONNECT phase=detach result=skipped reason=service_unavailable")
+                return false
+            }
+            val watch = beginRpc("detach")
+            return try {
+                manager.notifyMainSurfaceDetached()
+                endRpc(watch, "sent")
+                true
+            } catch (t: Throwable) {
+                endRpc(watch, "exception")
+                onRemoteFailure("detach", t)
+                false
+            }
         }
     }
 
     private companion object {
         const val TAG = "CarplaySurfaceHost"
+        val CONNECTION_ERRORS = setOf(
+            "BIND_FAILED",
+            "BIND_EXCEPTION",
+            "BIND_TIMEOUT",
+            "BINDING_DIED",
+            "NULL_BINDING",
+            "NULL_BINDER",
+            "SERVICE_DISCONNECTED",
+            "REMOTE_EXCEPTION",
+            "FRAME_STALL",
+        )
+        val RENDER_ERRORS = setOf(
+            "ATTACH_FAILED",
+            "DETACH_FAILED",
+            "SURFACE_INVALID",
+            "SERVICE_NOT_CONNECTED",
+            "FRAME_STALL",
+        )
     }
 }

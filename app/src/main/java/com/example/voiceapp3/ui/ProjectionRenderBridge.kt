@@ -41,9 +41,8 @@ import org.json.JSONObject
  *    [ProjectionTouchListener] маппит и отправляет через
  *    [ProjectionTouchController]; буфер касаний синхронизируется из того же
  *    рендер-статуса, что ушёл в notifyMainSurfaceAttached;
- *  - R4 (жизненный цикл): [onActivityPausedSynchronously] вызывается из
- *    MainActivity.onPause СИНХРОННО ДО super.onPause() — release CarPlay,
- *    release Android Auto, подъём активных жестов, в этом порядке;
+ *  - CarPlay lifecycle gate меняется до super.onPause(), но render IPC и
+ *    освобождение Surface сериализуются на CarplayHost без блокировки UI;
  *  - binding ≠ attach: bind/ensureBound не трогает render-синглтон OEM.
  */
 class ProjectionRenderBridge(
@@ -98,12 +97,12 @@ class ProjectionRenderBridge(
                 height: Int,
             ) = Unit // размер буфера задаёт хост, не размер View
 
-            override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean {
-                carplayHost.onSurfaceTextureDestroyed()
-                return true
-            }
+            override fun onSurfaceTextureDestroyed(st: android.graphics.SurfaceTexture): Boolean =
+                carplayHost.onSurfaceTextureDestroyed(st)
 
-            override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) = Unit
+            override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) {
+                carplayHost.onSurfaceFrame()
+            }
         }
         aautoView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(
@@ -156,24 +155,17 @@ class ProjectionRenderBridge(
     }
 
     /**
-     * Вкладка ушла (переключение, отключение телефона, выключение тумблера,
-     * пауза не отсюда — onPause идёт синхронно отдельно).
+     * Вкладка ушла (переключение, отключение телефона, выключение тумблера;
+     * Activity pause handled separately before super.onPause()).
      *
-     * Порядок как в capy: сначала поднять пальцы и снять binding касаний,
-     * затем синхронно на главном потоке освободить Surface (R8: detach раньше
-     * освобождения буферов), затем dartActive=false + unbind на потоке хоста.
+     * Touch events are lifted first. CarPlay's OEM detach and Surface retirement
+     * are then serialized on its host thread; neither waits on Binder from the
+     * platform thread. The view is hidden independently on the main looper.
      */
     fun deactivate(stack: ProjectionStack) {
         if (activeStack == stack) activeStack = null
         touchController.unbind(stack) // поднимает зависшие пальцы, затем unbind
-        mainHandler.post {
-            val view = viewFor(stack)
-            when (stack) {
-                ProjectionStack.CARPLAY -> carplayHost.releaseSurfaceSynchronously()
-                ProjectionStack.ANDROID_AUTO -> aautoHost.releaseSurfaceSynchronously()
-            }
-            view.visibility = View.GONE
-        }
+        mainHandler.post { viewFor(stack).visibility = View.GONE }
         when (stack) {
             ProjectionStack.CARPLAY -> carplayHost.deactivate { }
             ProjectionStack.ANDROID_AUTO -> aautoHost.deactivate { }
@@ -247,11 +239,24 @@ class ProjectionRenderBridge(
         aautoHost.onActivityResumed()
     }
 
+    /** Routes the independent OEM phone-session signal to CarPlay's frame watchdog. */
+    fun onCarplaySessionPresence(json: String) {
+        val state = runCatching { JSONObject(json).optString("carplay", "unknown") }.getOrNull()
+        carplayHost.onSessionStateChanged(
+            when (state) {
+                "connected" -> true
+                "disconnected" -> false
+                else -> null
+            },
+        )
+    }
+
     /**
-     * R4: синхронно, на главном потоке, ДО super.onPause() в MainActivity.
-     * Posted- detach мог бы прилететь после того, как OEM CarplayActivity
-     * построит свою поверхность, и разрушить её EGL-состояние.
-     * Порядок: CarPlay → Android Auto → подъём активных жестов касаний.
+     * Called before super.onPause(). CarPlay's requested gate flips immediately,
+     * while its potentially blocking OEM detach is serialized on CarplayHost;
+     * this avoids holding the Activity lifecycle behind a remote EGL call.
+     * Android Auto retains its existing synchronous lifecycle path. Active touch
+     * gestures are released through ProjectionTouch's worker thread.
      */
     fun onActivityPausedSynchronously() {
         carplayHost.onActivityPaused()
