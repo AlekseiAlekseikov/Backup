@@ -101,7 +101,7 @@ class ProjectionRenderBridge(
                 carplayHost.onSurfaceTextureDestroyed(st)
 
             override fun onSurfaceTextureUpdated(st: android.graphics.SurfaceTexture) {
-                carplayHost.onSurfaceFrame()
+                carplayHost.onSurfaceFrame(st)
             }
         }
         aautoView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {

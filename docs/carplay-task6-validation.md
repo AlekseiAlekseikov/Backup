@@ -18,26 +18,28 @@ Use `adb logcat -v threadtime -s CarplaySurfaceHost ProjectionPresence` and reta
 - `CARPLAY_ERROR`: bind, Binder, invalid surface/buffer, status-publication and render failures.
 - `CARPLAY_TIMEOUT`: connect/reconnect, slow AIDL call, pause reconciliation queue, and frame-stall detection.
 - `CARPLAY_SESSION`: OEM `isConnected()` / broadcast transitions, plus the render host's session view.
-- `CARPLAY_SURFACE`: SurfaceTexture availability, geometry, readiness, generation, destroy, detach retirement and release.
+- `CARPLAY_SURFACE`: SurfaceTexture availability, geometry, readiness, generation, destroy, detach retirement and release. After an automatic frame-watchdog or session-resume refresh, the first subsequent current-SurfaceTexture `onSurfaceTextureUpdated` callback emits exactly one `state=frame_resumed` record; stale-surface callbacks and ordinary frames are not logged. If recovery escalates before a frame arrives, the newest action replaces the earlier pending marker.
 
 Expected recovery sequence after a render stall is one of:
 
 ```text
 CARPLAY_TIMEOUT phase=frame_stall ... recovery=refresh
 CARPLAY_ATTACH phase=frame_recovery action=same_surface_refresh
+CARPLAY_SURFACE state=frame_resumed recovery=same_surface_refresh elapsed_ms=... recovery_surface_generation=... observed_surface_generation=... source=texture_updated
 ```
 
-then, if frames still do not resume:
+If frames still do not resume, recovery escalates:
 
 ```text
 CARPLAY_TIMEOUT phase=frame_stall ... recovery=take_over
 CARPLAY_ATTACH phase=frame_recovery action=renderer_takeover
+CARPLAY_SURFACE state=frame_resumed recovery=renderer_takeover elapsed_ms=... recovery_surface_generation=... observed_surface_generation=... source=texture_updated
 ```
 
-and finally a rate-limited binder rebind if the session remains connected but frames remain absent.
+A rate-limited binder rebind is the final escalation if the session remains connected but frames remain absent; its resumed-frame record has `recovery=binder_rebind`.
 
 ## Validation status
 
-- Added JVM tests for the frame-stall gates, escalation/cooldown/reset behavior, and detach-before-attach recovery. An isolated Kotlin/JVM harness compiled the CarPlay coordinator/host against minimal Android/AIDL stubs and passed all 12 targeted tests.
+- Added JVM tests for the frame-stall gates, escalation/cooldown/reset behavior, detach-before-attach recovery, and one-shot frame-resume marker semantics. An isolated Kotlin/JVM harness compiled the CarPlay coordinator/host against minimal Android/AIDL stubs and passed all 15 targeted tests.
 - `./gradlew :app:testDebugUnitTest --no-daemon` was also attempted, but Gradle stopped during Android project configuration: this workspace has no Android platform SDK (`local.properties` points to a missing SDK). No full Android build or head-unit runtime test was possible here.
 - Before calling the freeze resolved on-device, install the build on the head unit, verify pause/resume and phone disconnect/reconnect, then capture the markers above. In particular, confirm that `activity_paused` reconciliation does not wait for a slow OEM transaction and that a fresh `CARPLAY_SURFACE` frame follows any automatic recovery.

@@ -99,6 +99,7 @@ class CarplaySurfaceHost(
     private var sessionConnected: Boolean? = null
     private var preserveFrameRecoveryState = false
     private val frameRecoveryPolicy = CarplayFrameRecoveryPolicy()
+    private val frameRecoveryMarker = CarplayFrameRecoveryMarker()
 
     @Volatile
     private var activeRpc: RpcWatch? = null
@@ -321,6 +322,7 @@ class CarplaySurfaceHost(
 
     fun deactivate(onComplete: (CarplayStatus) -> Unit) {
         requestedDartActive = false
+        frameRecoveryMarker.clear()
         hostHandler.post {
             if (!disposed) {
                 coordinator.setDartActive(false)
@@ -434,6 +436,7 @@ class CarplaySurfaceHost(
                 "timestamp_ms=${SystemClock.elapsedRealtime()}",
         )
         if (currentTexture) {
+            frameRecoveryMarker.clear()
             hostHandler.postAtFrontOfQueue {
                 if (!disposed) {
                     coordinator.setSurfaceReady(false)
@@ -451,6 +454,7 @@ class CarplaySurfaceHost(
      */
     fun requestSurfaceRelease() {
         requestedSurfaceAvailable = false
+        frameRecoveryMarker.clear()
         val oldSurface: Surface?
         val generation: Long
         synchronized(surfaceLock) {
@@ -473,9 +477,18 @@ class CarplaySurfaceHost(
         }
     }
 
-    /** Main looper: SurfaceTexture has a new producer frame. */
-    fun onSurfaceFrame() {
-        lastFrameAtMs = SystemClock.elapsedRealtime()
+    /** Main looper: the current SurfaceTexture has a new producer frame. */
+    fun onSurfaceFrame(st: SurfaceTexture) {
+        if (disposed || surfaceTexture !== st) return
+        val frameAtMs = SystemClock.elapsedRealtime()
+        lastFrameAtMs = frameAtMs
+        val resumed = frameRecoveryMarker.onFrame(frameAtMs) ?: return
+        Log.i(
+            TAG,
+            "CARPLAY_SURFACE state=frame_resumed recovery=${resumed.recovery} " +
+                "elapsed_ms=${resumed.elapsedMs} recovery_surface_generation=${resumed.surfaceGeneration} " +
+                "observed_surface_generation=${surfaceGeneration.get()} source=texture_updated",
+        )
     }
 
     /** The session signal comes from the OEM's read-only `isConnected()` probe. */
@@ -496,8 +509,10 @@ class CarplaySurfaceHost(
                 Log.i(TAG, "CARPLAY_DISCONNECT reason=session_${if (connected == false) "disconnected" else "unknown"}")
             }
             frameRecoveryPolicy.onSessionChanged(connected == true, now)
+            if (connected != true) frameRecoveryMarker.clear()
             if (connected == true && coordinator.attached && CarplayAttachPolicy.shouldRender(coordinator.inputs)) {
                 Log.i(TAG, "CARPLAY_SESSION state=connected action=single_refresh reason=session_resumed")
+                armFrameRecoveryMarker("session_resume_refresh")
                 coordinator.refresh()
             }
             if (connected == true) scheduleFrameWatchdog() else hostHandler.removeCallbacks(frameWatchdogTask)
@@ -510,6 +525,7 @@ class CarplaySurfaceHost(
         requestedDartActive = false
         requestedActivityResumed = false
         requestedSurfaceAvailable = false
+        frameRecoveryMarker.clear()
         hostHandler.postAtFrontOfQueue {
             cancelRepairs()
             cancelReconnect()
@@ -869,22 +885,33 @@ class CarplaySurfaceHost(
                 CarplayFrameRecoveryAction.NONE -> Unit
                 CarplayFrameRecoveryAction.REFRESH -> {
                     Log.i(TAG, "CARPLAY_ATTACH phase=frame_recovery action=same_surface_refresh")
+                    armFrameRecoveryMarker("same_surface_refresh")
                     coordinator.refresh()
                 }
                 CarplayFrameRecoveryAction.TAKE_OVER -> {
                     Log.i(TAG, "CARPLAY_ATTACH phase=frame_recovery action=renderer_takeover")
+                    armFrameRecoveryMarker("renderer_takeover")
                     preserveFrameRecoveryState = true
                     coordinator.recoverTakeOver()
                     preserveFrameRecoveryState = false
                     if (!coordinator.attached) frameRecoveryPolicy.onDetached()
                 }
                 CarplayFrameRecoveryAction.REBIND -> {
+                    armFrameRecoveryMarker("binder_rebind")
                     recordError("FRAME_STALL", "frame_recovery")
                     restartBindingForFrameStall()
                 }
             }
         }
         scheduleFrameWatchdog()
+    }
+
+    private fun armFrameRecoveryMarker(recovery: String) {
+        frameRecoveryMarker.arm(
+            recovery = recovery,
+            startedAtMs = SystemClock.elapsedRealtime(),
+            surfaceGeneration = surfaceGeneration.get(),
+        )
     }
 
     private fun scheduleFrameWatchdog() {
