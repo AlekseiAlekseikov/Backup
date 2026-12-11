@@ -30,6 +30,17 @@ class Toggles45Test {
     }
 
     @Test
+    fun ttlStateLogPromotesPendingToTrueOnlyForVerifiedOn() {
+        val pending = Toggles45.appliedOutcome(want = true, applied = false)
+        val confirmed = Toggles45.appliedOutcome(want = true, applied = true)
+        assertEquals("pending", Toggles45.appliedLogValue(pending))
+        assertEquals("applied", confirmed)
+        assertEquals("true", Toggles45.appliedLogValue(confirmed))
+        assertEquals("OFF remains explicit", "off",
+            Toggles45.appliedLogValue(Toggles45.appliedOutcome(want = false, applied = true)))
+    }
+
+    @Test
     fun disablingThatFailedIsPendingNotOff() {
         // Владелец выключил, но снять правило не удалось: нельзя писать «off».
         assertEquals("pending", Toggles45.appliedOutcome(want = false, applied = false))

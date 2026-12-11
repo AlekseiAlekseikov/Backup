@@ -210,7 +210,12 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
      * разнородных значений склеивает «вердикт» и «пояснение» и легко читается наоборот; здесь у
      * полей есть имена, а конструктор один.
      */
-    internal data class VerifyResult(val status: ToolsStep.Status, val detail: String)
+    internal data class VerifyResult(
+        val status: ToolsStep.Status,
+        val detail: String,
+        val chain4: String,
+        val chain6: String
+    )
 
     private fun parseVerifyResult(expected: Boolean, out: String): VerifyResult {
         val p = TtlVerify.parse(expected, out)
@@ -220,7 +225,12 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
             TtlVerify.Verdict.FAILED -> ToolsStep.Status.FAILED
             TtlVerify.Verdict.BLOCKED -> ToolsStep.Status.BLOCKED
         }
-        return VerifyResult(status, p.detail)
+        return VerifyResult(
+            status = status,
+            detail = p.detail,
+            chain4 = p.facts["chain_v4"] ?: "?",
+            chain6 = p.facts["chain_v6"] ?: "?"
+        )
     }
 
     @Volatile private var ttlLastRunAtMs: Long = 0L
@@ -549,7 +559,8 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
         // этого «чужой/нечитаемый» файл давал вечный отказ без объяснения.
         val genFile = appCtxRef?.let { slotGenerationPath(it) } ?: GEN_SLOT_FILE_FALLBACK
         val genSeen = TtlGenDiag.marker(output, genFile)
-        AppLog.i(TAG, "TTL_APPLY_RESULT source=$source want=$want rc=$exitCode ok=$ok " +
+        AppLog.i(TAG, "TTL_APPLY_RESULT source=$source want=$want " +
+            "chain4=${verify.chain4} chain6=${verify.chain6} rc=$exitCode ok=$ok " +
             "own_off_reached=$ownOffReached ms=${ttlLastRunAtMs - t0} reason=«${reason ?: ""}» " +
             "gen_file=«$genFile» gen_seen=«${genSeen.ifEmpty { "none" }}»")
         return TtlRunner.Outcome(
@@ -773,7 +784,9 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
             Prefs2.putLong(context, PREF_TTL_65_APPLIED_BOOT, bootCount(context).toLong())
             Prefs2.putLong(context, PREF_TTL_65_APPLIED_GEN, gen)
         }
-        AppLog.i(TAG, "TTL_STATE desired=${desired(context)} applied=${appliedState(context)} " +
+        val verifiedState = appliedState(context)
+        AppLog.i(TAG, "TTL_STATE desired=${desired(context)} " +
+            "applied=${Toggles45.appliedLogValue(verifiedState)} state=$verifiedState " +
             "gen=$gen reason=«${pendingReason(context)}» save=«${save.wire()}» " +
             "(намерение владельца не меняется автоматикой)")
     }

@@ -19,6 +19,13 @@ object Toggles45 {
         if (applied) (if (want) "applied" else "off") else "pending"
 
     /**
+     * Для TTL_STATE: в журнале подтверждённое ON пишется как `applied=true`, сохраняя enum
+     * (`off`/`pending`/`unknown`) во всех остальных случаях. Само durable-состояние остаётся
+     * `applied` и проверяется по boot/generation перед тем, как попасть сюда.
+     */
+    fun appliedLogValue(state: String): String = if (state == "applied") "true" else state
+
+    /**
      * iter55 §9: СОСТОЯНИЕ ПРИМЕНЕНИЯ НЕ УСТАНОВЛЕНО.
      *
      * Отдельное значение, а не «pending»/«off»: `pending` значит «ждёт готовности, применится
