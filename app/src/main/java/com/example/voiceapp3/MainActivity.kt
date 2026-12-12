@@ -60,7 +60,9 @@ class MainActivity : AppCompatActivity() {
             helper.disconnect()
             quickPanelVehiclePropertyHelper = null
         }
-        HvacPanelStateReader(helper)
+        HvacPanelStateReader(helper) { diagnostic ->
+            Log.i("QuickPanelHvac", diagnostic.toLogLine())
+        }
     }
 
     // Stage CPv2: рендер-мост CarPlay/AA (capy CarplayBridge+AndroidAutoBridge+

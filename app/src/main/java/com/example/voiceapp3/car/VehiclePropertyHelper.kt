@@ -3,8 +3,11 @@ package com.example.voiceapp3.car
 import android.car.Car
 import android.car.hardware.property.CarPropertyManager
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
+import com.timhss.capyenergy.telemetry.vhalStatusIsAvailable
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.jvm.javaObjectType
 
 /**
  * Доступ к VHAL на EX2 / IHU629G, Android 9 (API 28).
@@ -80,6 +83,44 @@ class VehiclePropertyHelper(context: Context) {
         } catch (t: Throwable) {
             logNullableReadFailure(key, "getInt $propertyId area=$areaId", t)
             null
+        }
+    }
+
+    /** Read a heater status with its VHAL sample timestamp and availability status. */
+    fun getIntPropertyReadback(propertyId: Int, areaId: Int): HvacIntReadback {
+        val pm = propertyManager
+        if (pm == null) {
+            return HvacIntReadback(
+                rawValue = null,
+                readTimestampNanos = SystemClock.elapsedRealtimeNanos(),
+                errorCode = "manager_unavailable",
+            )
+        }
+        return try {
+            val value = pm.getProperty(Int::class.javaObjectType, propertyId, areaId)
+            val readNanos = SystemClock.elapsedRealtimeNanos()
+            when {
+                value == null -> HvacIntReadback(
+                    rawValue = null,
+                    readTimestampNanos = readNanos,
+                    errorCode = "no_value",
+                )
+                !vhalStatusIsAvailable(value.status) -> HvacIntReadback(
+                    rawValue = value.value,
+                    sampleTimestampNanos = value.timestamp,
+                    readTimestampNanos = readNanos,
+                    errorCode = "vhal_status_${value.status}",
+                )
+                else -> HvacIntReadback(
+                    rawValue = value.value,
+                    sampleTimestampNanos = value.timestamp,
+                    readTimestampNanos = readNanos,
+                )
+            }
+        } catch (error: Throwable) {
+            val readNanos = SystemClock.elapsedRealtimeNanos()
+            val reason = "get_failed_${error.javaClass.simpleName}"
+            HvacIntReadback(rawValue = null, readTimestampNanos = readNanos, errorCode = reason)
         }
     }
 

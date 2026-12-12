@@ -35,10 +35,9 @@ import kotlin.math.roundToInt
  *
  * Каждое нажатие отправляет действие через JS-мост. Режим движения и
  * рекуперация показывают сохранённые подтверждённые значения и обновляются из prefs,
- * пока панель видима; HVAC-плитки отображают только readback VHAL/props. При временной
- * недоступности readback лобового показывается
- * последнее подтверждённое VHAL-значение с пометкой stale; prefs, намерение и default
- * не подменяют факт. Панель перечитывает состояние, пока вкладка видима.
+ * пока панель видима; HVAC-плитки отображают только readback VHAL/props. Если readback
+ * лобового отсутствует, нечитаем или конфликтует, статус неизвестен (поведение v69);
+ * prefs, намерение и default не подменяют факт. Панель перечитывает состояние, пока вкладка видима.
  *
  * Геометрию накрытия задаёт JS (`quick.frame`) по прямоугольнику #content.
  */
@@ -77,7 +76,7 @@ class QuickPanel(
     // null означает, что ещё нет подтверждённого сохранённого режима; UI не придумывает default.
     private var modeSel: String? = null
     private var recupSel: String? = null
-    // Нативная панель не хранит намерение HVAC; null = факта нет, stale = последнее подтверждённое.
+    // Нативная панель не хранит намерение HVAC; null = достоверного текущего readback-факта нет.
     private var hvacState = HvacPanelState()
 
     init {
@@ -136,12 +135,8 @@ class QuickPanel(
         visible = false
         hvacPolling?.cancel(false)
         hvacPolling = null
-        // Остальные HVAC-поля сбрасываем, но для лобового удерживаем последний факт
-        // только как stale: повторный заход в панель не показывает default до нового readback.
-        hvacState = HvacPanelState(
-            windshieldHeatOn = hvacState.windshieldHeatOn,
-            windshieldHeatIsStale = hvacState.windshieldHeatOn != null,
-        )
+        // Как в v69, скрытие панели очищает readback: следующая сессия начнётся с «нет данных».
+        hvacState = HvacPanelState()
         view.visibility = View.GONE
     }
 
@@ -178,8 +173,8 @@ class QuickPanel(
         }.getOrNull()
         val snapshot = try {
             readHvacState()
-        } catch (t: Throwable) {
-            Log.w(TAG, "HVAC readback failed; retaining last confirmed windshield fact as stale", t)
+        } catch (_: Throwable) {
+            // v69 cleared failed readback to no-data instead of showing a stale fact.
             null
         }
         activity.runOnUiThread {
@@ -192,10 +187,7 @@ class QuickPanel(
                     buildRecup()
                 }
             }
-            val next = snapshot ?: HvacPanelState(
-                windshieldHeatOn = hvacState.windshieldHeatOn,
-                windshieldHeatIsStale = hvacState.windshieldHeatOn != null,
-            )
+            val next = snapshot ?: HvacPanelState()
             if (next == hvacState) return@runOnUiThread
             hvacState = next
             buildAir()
@@ -349,10 +341,8 @@ class QuickPanel(
         val cells = HEAT_ITEMS.map { (name, label, icon) ->
             val current = heaterState(name)
             val on = current == true
-            val windshieldReadbackStale =
-                name == "Лобовое стекло" && hvacState.windshieldHeatIsStale
             val stroke = when {
-                current == null || windshieldReadbackStale -> palette.muted
+                current == null -> palette.muted
                 on -> HOT
                 else -> null
             }
@@ -363,9 +353,8 @@ class QuickPanel(
                 bg = if (on) HOT else palette.card2,
                 strokeColor = stroke,
             ) {
-                // Не выводим выключение из stale/unknown факта: «выкл.» допустим только
-                // после свежего подтверждённого readback, иначе запрашиваем «вкл.».
-                val requested = windshieldReadbackStale || current != true
+                // Не выводим подтверждённое «выкл.» из unknown: без readback просим «вкл.».
+                val requested = current != true
                 toast("Запрос: $name " + if (requested) "вкл" else "выкл")
                 dispatch("climate.heat", JsonObject().apply {
                     addProperty("name", name)
@@ -399,10 +388,7 @@ class QuickPanel(
             }
         }
         addGrid(heatBox, cells, cols = 3)
-        val windshieldStaleNote = if (hvacState.windshieldHeatIsStale) {
-            " (последний подтверждённый факт; readback временно недоступен)"
-        } else ""
-        val windshieldStateLabel = HvacPanelState.onOffLabel(hvacState.windshieldHeatOn) + windshieldStaleNote
+        val windshieldStateLabel = HvacPanelState.onOffLabel(hvacState.windshieldHeatOn)
         heatStatus.text = "Состояние HVAC: лобовое — $windshieldStateLabel; " +
             "заднее — ${HvacPanelState.onOffLabel(hvacState.rearGlassHeatOn)}; руль — " +
             "${HvacPanelState.levelLabel(hvacState.steeringWheelHeatLevel)}\n" +

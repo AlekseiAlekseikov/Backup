@@ -3,15 +3,12 @@ package com.example.voiceapp3.car
 /**
  * Фактический снимок климата для QuickPanel. null означает, что VHAL не дал
  * достоверного readback; null намеренно не подменяется prefs, последней командой
- * или значением «выключено». Для лобового stale=true явно помечает последнее
- * подтверждённое VHAL-значение, сохранённое при временной недоступности чтения.
+ * или значением «выключено».
  */
 data class HvacPanelState(
     val airflowDirection: Int? = null,
     val recirculationOn: Boolean? = null,
     val windshieldHeatOn: Boolean? = null,
-    /** true, если сохранён последний подтверждённый факт VHAL из-за недоступности текущего readback. */
-    val windshieldHeatIsStale: Boolean = false,
     val rearGlassHeatOn: Boolean? = null,
     val maxDefrostOn: Boolean? = null,
     val steeringWheelHeatLevel: Int? = null,
@@ -49,13 +46,85 @@ data class HvacPanelState(
     }
 }
 
-/** Узкий read-only интерфейс, чтобы тестировать выбор фактических VHAL-значений. */
+/** Timestamp-bearing readback for the two windshield status properties. */
+data class HvacIntReadback(
+    val rawValue: Int?,
+    /** VHAL sample time, in elapsed-realtime nanoseconds. */
+    val sampleTimestampNanos: Long? = null,
+    /** Time the app read the sample, in the same monotonic clock domain. */
+    val readTimestampNanos: Long? = null,
+    /** Stable error/status code; exception messages are intentionally not logged. */
+    val errorCode: String? = null,
+) {
+    val usable: Boolean
+        get() = rawValue != null && errorCode == null
+
+    val ageMillis: Long?
+        get() {
+            val sample = sampleTimestampNanos ?: return null
+            val read = readTimestampNanos ?: return null
+            if (sample <= 0L || read < sample) return null
+            return (read - sample) / NANOS_PER_MILLI
+        }
+
+    companion object {
+        private const val NANOS_PER_MILLI = 1_000_000L
+    }
+}
+
+/** Narrow read-only surface so status policy stays JVM-testable. */
 interface HvacPanelPropertySource {
     fun readInt(propertyId: Int, areaId: Int): Int?
     fun readBoolean(propertyId: Int, areaId: Int): Boolean?
+
+    /** Legacy/test sources may omit timestamps; production overrides this with CarPropertyValue data. */
+    fun readIntReadback(propertyId: Int, areaId: Int): HvacIntReadback =
+        HvacIntReadback(rawValue = readInt(propertyId, areaId))
 }
 
-/** Идентификаторы инжектируются для unit-тестов; рабочая конфигурация — [forEx2]. */
+data class HvacGlassFlagEvidence(
+    val propertyId: Int,
+    val areaId: Int,
+    val rawValue: Int?,
+    val decodedOn: Boolean?,
+    val sampleTimestampNanos: Long?,
+    val readTimestampNanos: Long?,
+    val ageMillis: Long?,
+    val errorCode: String?,
+)
+
+data class HvacGlassHeatDiagnostic(
+    val source: String,
+    val enable: HvacGlassFlagEvidence,
+    val scene: HvacGlassFlagEvidence,
+    val decodedOn: Boolean?,
+    val reason: String,
+) {
+    /** One structured, non-personal line; caller logs it only when the evidence changes. */
+    fun toLogLine(): String =
+        "HVAC_WINDSHIELD_READBACK source=$source " +
+            "enable_id=${enable.propertyId.toHexId()} enable_area=${enable.areaId} " +
+            "enable_raw=${enable.rawValue ?: "none"} enable_decoded=${enable.decodedOn.asToken()} " +
+            "enable_timestamp_ns=${enable.sampleTimestampNanos ?: "none"} " +
+            "enable_read_ns=${enable.readTimestampNanos ?: "none"} " +
+            "enable_age_ms=${enable.ageMillis ?: "unknown"} enable_error=${enable.errorCode ?: "none"} " +
+            "scene_id=${scene.propertyId.toHexId()} scene_area=${scene.areaId} " +
+            "scene_raw=${scene.rawValue ?: "none"} scene_decoded=${scene.decodedOn.asToken()} " +
+            "scene_timestamp_ns=${scene.sampleTimestampNanos ?: "none"} " +
+            "scene_read_ns=${scene.readTimestampNanos ?: "none"} " +
+            "scene_age_ms=${scene.ageMillis ?: "unknown"} scene_error=${scene.errorCode ?: "none"} " +
+            "decoded=${decodedOn.asToken()} reason=$reason"
+
+    private fun Int.toHexId(): String = "0x" + toUInt().toString(16).uppercase().padStart(8, '0')
+
+    private fun Boolean?.asToken(): String = when (this) {
+        true -> "on"
+        false -> "off"
+        null -> "unknown"
+    }
+}
+
+/** Identifiers for facts used by the native QuickPanel. */
 data class HvacPanelPropertyIds(
     val fanDirection: Int,
     val vendorFanDirection: Int,
@@ -64,8 +133,6 @@ data class HvacPanelPropertyIds(
     val seatTemperature: Int,
     val vendorSeatHeat: Int,
     val steeringWheelHeat: Int,
-    /** Optional direct readback; null when a property is command-only/unverified on this vehicle. */
-    val windshieldHeat: Int?,
     val glassHeatEnable: Int,
     val glassHeatScene: Int,
     val rearGlassHeat: Int,
@@ -80,9 +147,7 @@ data class HvacPanelPropertyIds(
             seatTemperature = Ex2Vehicle.HVAC_SEAT_TEMPERATURE,
             vendorSeatHeat = Ex2Vehicle.HVAC_SEAT_HEAT_VENDOR,
             steeringWheelHeat = Ex2Vehicle.STEERING_WHEEL_HEAT,
-            // 270535680 is a Sapo SET alias absent from the captured VHAL dump.
-            // Its GET contract is unverified, so it is not a UI readback source.
-            windshieldHeat = null,
+            // WINDSHIELD_HEAT (0x10200C00) remains a command alias, not a verified GET source.
             glassHeatEnable = Ex2Vehicle.GLASS_HEAT_ENABLE,
             glassHeatScene = Ex2Vehicle.GLASS_HEAT_SCENE,
             rearGlassHeat = Ex2Vehicle.REAR_DEFROST,
@@ -92,49 +157,39 @@ data class HvacPanelPropertyIds(
 }
 
 /**
- * Собирает фактический снимок из readback-свойств; неизвестное состояние не заменяется
- * prefs, намерением команды или default. Для обогрева не используется 557884758 (его значение 2 не означает «вкл.»),
- * HVAC_DEFROSTER (он также меняется режимом максимального обдува) или
- * WINDSHIELD_HEAT (270535680) в EX2: Sapo SET-id отсутствует в захваченном
- * VHAL-дампе, а его GET-контракт не подтверждён. Если фактический readback лобового
- * временно недоступен/противоречив, сохраняется только последнее подтверждённое VHAL-значение
- * и явно помечается stale; новое подтверждённое значение (включая false) сразу заменяет его.
+ * Read-only HVAC snapshot. Windshield status follows the confirmed v69 policy:
+ * use the global GLASS_HEAT_ENABLE / GLASS_HEAT_SCENE readbacks, resolve a
+ * single valid source, report conflicts/missing data as unknown, and never
+ * retain a previous value as current. The unverified Sapo SET alias is excluded.
  */
 class HvacPanelStateReader(
     private val properties: HvacPanelPropertySource,
     private val ids: HvacPanelPropertyIds,
+    private val onGlassHeatDiagnostic: (HvacGlassHeatDiagnostic) -> Unit = {},
 ) {
-    constructor(helper: VehiclePropertyHelper) : this(
+    constructor(
+        helper: VehiclePropertyHelper,
+        onGlassHeatDiagnostic: (HvacGlassHeatDiagnostic) -> Unit = {},
+    ) : this(
         properties = object : HvacPanelPropertySource {
             override fun readInt(propertyId: Int, areaId: Int): Int? =
                 helper.getIntPropertyOrNull(propertyId, areaId)
 
             override fun readBoolean(propertyId: Int, areaId: Int): Boolean? =
                 helper.getBooleanPropertyOrNull(propertyId, areaId)
+
+            override fun readIntReadback(propertyId: Int, areaId: Int): HvacIntReadback =
+                helper.getIntPropertyReadback(propertyId, areaId)
         },
         ids = HvacPanelPropertyIds.forEx2(),
+        onGlassHeatDiagnostic = onGlassHeatDiagnostic,
     )
 
-    private var lastConfirmedWindshieldHeat: Boolean? = null
+    private var lastDiagnosticSignature: String? = null
 
     @Synchronized
     fun read(): HvacPanelState {
-        val glassFlag = readGlobalGlassHeatFlag()
-        val windshieldDirect = ids.windshieldHeat?.let { propertyId ->
-            firstBoolean(
-                propertyId to Ex2Vehicle.HVAC_AREA,
-                propertyId to AREA_GLOBAL,
-            )
-        }
-        val freshWindshieldHeat = when {
-            windshieldDirect != null && glassFlag != null && windshieldDirect != glassFlag -> null
-            windshieldDirect != null -> windshieldDirect
-            else -> glassFlag
-        }
-        if (freshWindshieldHeat != null) lastConfirmedWindshieldHeat = freshWindshieldHeat
-        val windshieldHeatIsStale = freshWindshieldHeat == null && lastConfirmedWindshieldHeat != null
-        val windshieldHeat = freshWindshieldHeat ?: lastConfirmedWindshieldHeat
-
+        val windshieldHeat = readGlobalGlassHeatFlag()
         return HvacPanelState(
             airflowDirection = firstInt(
                 { it in FAN_DIRECTION_MIN..FAN_DIRECTION_MAX },
@@ -149,7 +204,6 @@ class HvacPanelStateReader(
                 ids.vendorRecirculation to AREA_GLOBAL,
             ),
             windshieldHeatOn = windshieldHeat,
-            windshieldHeatIsStale = windshieldHeatIsStale,
             // REAR_DEFROST — отдельное окно/зона 2. AOSP ELECTRIC_DEFROSTER
             // на этом ГУ читался постоянно false, поэтому не используем его как fallback.
             rearGlassHeatOn = firstBoolean(ids.rearGlassHeat to Ex2Vehicle.WINDSHIELD_REAR),
@@ -172,15 +226,75 @@ class HvacPanelStateReader(
         ids.vendorSeatHeat to area,
     )
 
-    /** Вендорный флаг 1/0 и сцена ГУ 1/4 — независимые readback-источники. */
+    /** EX2 status flags are independent readbacks: enable uses 1/0; scene uses 1/4. */
     private fun readGlobalGlassHeatFlag(): Boolean? {
-        val enabled = properties.readInt(ids.glassHeatEnable, AREA_GLOBAL).toBooleanFlag(1, 0)
-        val scene = properties.readInt(ids.glassHeatScene, AREA_GLOBAL).toBooleanFlag(1, 4)
-        return when {
+        val enableRead = properties.readIntReadback(ids.glassHeatEnable, AREA_GLOBAL)
+        val sceneRead = properties.readIntReadback(ids.glassHeatScene, AREA_GLOBAL)
+        val enabled = enableRead.rawValue.toBooleanFlag(1, 0).takeIf { enableRead.usable }
+        val scene = sceneRead.rawValue.toBooleanFlag(1, 4).takeIf { sceneRead.usable }
+        val state = when {
             enabled != null && scene != null && enabled != scene -> null
             enabled != null -> enabled
             else -> scene
         }
+        val reason = when {
+            enabled != null && scene != null && enabled != scene -> "conflicting_readbacks"
+            enabled != null && scene != null -> "sources_agree"
+            enabled != null -> "enable_only"
+            scene != null -> "scene_only"
+            else -> listOfNotNull(
+                unknownReason("enable", enableRead),
+                unknownReason("scene", sceneRead),
+            ).joinToString("+").ifEmpty { "no_valid_readback" }
+        }
+        val diagnostic = HvacGlassHeatDiagnostic(
+            source = "vhal_readback",
+            enable = enableRead.toEvidence(ids.glassHeatEnable, AREA_GLOBAL, enabled),
+            scene = sceneRead.toEvidence(ids.glassHeatScene, AREA_GLOBAL, scene),
+            decodedOn = state,
+            reason = reason,
+        )
+        emitDiagnosticIfChanged(diagnostic)
+        return state
+    }
+
+    private fun HvacIntReadback.toEvidence(
+        propertyId: Int,
+        areaId: Int,
+        decodedOn: Boolean?,
+    ) = HvacGlassFlagEvidence(
+        propertyId = propertyId,
+        areaId = areaId,
+        rawValue = rawValue,
+        decodedOn = decodedOn,
+        sampleTimestampNanos = sampleTimestampNanos,
+        readTimestampNanos = readTimestampNanos,
+        ageMillis = ageMillis,
+        errorCode = errorCode,
+    )
+
+    private fun unknownReason(name: String, read: HvacIntReadback): String? {
+        if (read.usable && read.rawValue != null) return null
+        val reason = read.errorCode ?: if (read.rawValue == null) "missing" else "invalid_${read.rawValue}"
+        return "${name}_$reason"
+    }
+
+    private fun emitDiagnosticIfChanged(diagnostic: HvacGlassHeatDiagnostic) {
+        // Timestamps age on every poll; they are deliberately excluded so a stable
+        // value does not generate a log line every 1.5 seconds.
+        val signature = listOf(
+            diagnostic.enable.rawValue,
+            diagnostic.enable.decodedOn,
+            diagnostic.enable.errorCode,
+            diagnostic.scene.rawValue,
+            diagnostic.scene.decodedOn,
+            diagnostic.scene.errorCode,
+            diagnostic.decodedOn,
+            diagnostic.reason,
+        ).joinToString("|")
+        if (signature == lastDiagnosticSignature) return
+        lastDiagnosticSignature = signature
+        runCatching { onGlassHeatDiagnostic(diagnostic) }
     }
 
     private fun Int?.toBooleanFlag(on: Int, off: Int): Boolean? = when (this) {

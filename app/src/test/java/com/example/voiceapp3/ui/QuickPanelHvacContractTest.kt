@@ -20,7 +20,7 @@ class QuickPanelHvacContractTest {
 
         assertTrue(source.contains("private val readHvacState: () -> HvacPanelState"))
         assertTrue(source.contains("val snapshot = try {\n            readHvacState()"))
-        assertTrue(source.contains("hvacState = snapshot"))
+        assertTrue(source.contains("hvacState = next"))
         assertTrue(source.contains("scheduleWithFixedDelay"))
         assertTrue(source.contains("Текущее состояние:"))
 
@@ -28,6 +28,16 @@ class QuickPanelHvacContractTest {
         assertFalse(source.contains("private var recircOn"))
         assertFalse(source.contains("private val heatOn"))
         assertFalse(source.contains("private val seatLevel"))
+    }
+
+    @Test
+    fun windshieldUnknownIsNotRetainedAcrossHideOrFailedRead() {
+        val source = quickPanelSource()
+        assertTrue(source.contains("hvacState = HvacPanelState()"))
+        assertTrue(source.contains("val next = snapshot ?: HvacPanelState()"))
+        assertTrue(source.contains("HvacPanelState.onOffLabel(hvacState.windshieldHeatOn)"))
+        assertFalse(source.contains("windshieldHeatIsStale"))
+        assertFalse(source.contains("last confirmed VHAL fact as stale"))
     }
 
     @Test
