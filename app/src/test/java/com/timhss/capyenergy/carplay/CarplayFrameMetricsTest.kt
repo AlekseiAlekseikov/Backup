@@ -42,13 +42,13 @@ class CarplayFrameMetricsTest {
     @Test
     fun geometryLatencyWindowBucketsQueueDelayAndIgnoredGeometryEvents() {
         val window = CarplayGeometryLatencyWindow(
-            windowNanos = 100L,
+            windowNanos = 100_000_000L,
             frameBudgetNanos = 20L,
         )
 
-        assertNull(window.record(10L, 20L, 25L))
-        assertNull(window.record(30L, 80L, 95L, applied = false))
-        val summary = window.record(100L, 120L, 140L)
+        assertNull(window.record(1_000_000_000L, 1_000_000_010L, 1_000_000_015L))
+        assertNull(window.record(1_000_000_030L, 1_050_000_030L, 1_050_000_045L, applied = false))
+        val summary = window.record(1_100_000_010L, 1_100_000_030L, 1_100_000_050L)
 
         requireNotNull(summary)
         assertEquals(3, summary.events)
@@ -56,10 +56,10 @@ class CarplayFrameMetricsTest {
         assertEquals(2, summary.queueOverFrameBudget)
         assertEquals(1, summary.queueOver50Ms)
         assertEquals(0, summary.queueOver100Ms)
-        assertEquals(50L, summary.maxQueueDelayNanos)
-        assertEquals(26L, summary.averageQueueDelayNanos)
+        assertEquals(50_000_000L, summary.maxQueueDelayNanos)
+        assertEquals(16_666_676L, summary.averageQueueDelayNanos)
         assertEquals(20L, summary.maxProcessNanos)
-        assertNull(window.record(140L, 150L, 150L))
+        assertNull(window.record(1_100_000_030L, 1_100_000_040L, 1_100_000_040L))
     }
 
     @Test

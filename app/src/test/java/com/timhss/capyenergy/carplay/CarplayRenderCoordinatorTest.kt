@@ -28,7 +28,7 @@ class CarplayRenderCoordinatorTest {
         val gateway = RecordingGateway()
         val coordinator = CarplayRenderCoordinator(gateway)
         makeReady(coordinator)
-        assertEquals(listOf("attach:1920x1080"), gateway.calls)
+        assertEquals(listOf("detach", "attach:1920x1080"), gateway.calls)
         gateway.calls.clear()
 
         coordinator.setServiceConnected(true) // duplicate connected callback is idempotent
@@ -43,12 +43,12 @@ class CarplayRenderCoordinatorTest {
 
         assertEquals(
             listOf(
-                "detach",
-                "attach:1920x1080",
-                "detach",
-                "attach:1920x1080",
-                "detach",
-                "attach:1920x1080",
+                "detach", // background RELEASE
+                "detach", "attach:1920x1080", // foreground TAKE_OVER
+                "detach", // Surface release
+                "detach", "attach:1920x1080", // Surface recreation TAKE_OVER
+                "detach", // service disconnected
+                "detach", "attach:1920x1080", // Binder reconnect TAKE_OVER
             ),
             gateway.calls,
         )
