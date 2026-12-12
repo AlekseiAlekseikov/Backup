@@ -1,46 +1,45 @@
-# Agent handoff — Task 3 (LOCK_SOUND)
+# Agent handoff — Task 5 (CarPlay responsiveness)
 
 ## Current state
 
-- Task 3 source/test work is complete within the available offline environment. Changes remain **uncommitted** on `/home/user/voiceapp3_v73_fixv2`, branch `fix/v2`.
-- Local `HEAD` and `origin/fix/v2` are both `ae6a54a218ae37c269669eedec6312a8f8b65bab`; 13 tracked files are modified. No commit or push was made.
-- Do not start Task 4 or later tasks. No app was installed on a device. Android/ADB/toybox behavior is **NOT VERIFIED**; a valid Android SDK was unavailable.
-- If continuing, keep scope to Task 3 and run Android compilation/device checks only when the required SDK/device and authorization are available.
+- Task 5 remains **in progress / not accepted**. Work is limited to CarPlay diagnostics and the one confirmed main-thread lookup described below; there is no claim that reported animation jank is fixed.
+- Checkout: branch `fix/v2`, `HEAD` and `origin/fix/v2` both `757c6b957bbb9bc0bcd1c196abd971bdff01d911`. Changes are uncommitted. No commit, push, release, install, or head-unit action was performed.
+- v72 logs searched earlier contain no `CARPLAY`/`CarPlay` events. They do not establish a runtime cause or provide a before/after frame rate.
 
-## V72 evidence and `recovery_linked` / `repair_path=none`
+## Comparison with capy
 
-- Inputs: `/home/user/uploads/prompt_v72_fixes_v73.md` and `/home/user/uploads/voiceapp3-11.12.2026.log`, run `6d295ea6`.
-- The log's line 20378 records `action=recovery_linked ... repair_path=none`; line 20383 shortly after reports `ops=12 unresolved=10 broken=0`.
-- Root cause of this combination: `recovery_linked` only means the durable recovery-bind ID was linked to the validated archive marker; it does **not** mean the older unresolved operations are terminal or resolved. On the subsequent clean-journal validation path, old code retained the default `selectedRepairPath="none"` because no active journal rewrite was needed, then returned success. `none` therefore described “no rewrite on this pass,” not a failed archive repair. The result now names this verified no-write path `verified_no_rewrite`, with marker/archive/active identities, hashes, format, backup name, byte sizes, reason and applicable offset in diagnostics. Legacy append-boundary repair telemetry includes the boundary byte offset and sizes. The archive and old evidence remain preserved.
-- V72 also shows why the observer never produced a trustworthy readback: at lines 19383–19474, ADB rejected the ~7.3 KB inline command with `ERR_ADB_TOO_LONG` (limit 4096); LOCK_SOUND consequently reported `rc=1`, `missing=5`, `unproven`.
+Reference clone: `/home/user/.cache/capy-reference`, `Timoteohss/capy` commit `e39777c11c8eed28d1fd4af108d725525e270300`.
 
-## Implemented changes
+- **Lifecycle/attach policy:** both implementations use the `CarplayRenderCoordinator` gates for activity, service, surface, and active projection; the local implementation adds a frame-stall-gated recovery/takeover path. Do not change those gates without runtime evidence.
+- **Surface ownership:** capy uses Flutter `TextureRegistry.SurfaceTextureEntry`; this app uses a native `TextureView` overlay above the WebView. In this app, `TextureView` callbacks and `Surface`/`SurfaceTexture` bookkeeping are main-looper-owned, and retirement remains ordered after remote detach. Flutter texture creation/release code is not mechanically compatible.
+- **Threads/callbacks:** both route ordinary render/binder work through `HandlerThread("CarplayHost")`; OEM AIDL calls are synchronous but must stay off the Activity main thread. Both source trees also had `available = serviceAvailable()` during host property initialization; in this app construction occurs from `MainActivity.onCreate`, so the main-thread PackageManager query is confirmed. Capy's constructor call is also before its host-thread work starts, so do not assume its ordinary-work threading comment moves that property initializer. This app now defers its query to `CarplayHost`. The local bridge dispatches framework callbacks onto its host thread and logs enqueue/dispatch delay.
+- **Pause difference/risk:** capy's `CarplaySurfaceHost.onActivityPaused()` reconciles synchronously on its caller (main) thread; its comments cite an OEM `CarplayActivity` surface/EGL ordering hazard. This app deliberately changes its requested lifecycle gate immediately and queues reconcile/detach at the front of `CarplayHost` so a slow Binder/EGL call cannot block `Activity.onPause()`. This compatibility trade-off is **not verified on the Geely head unit**; do not make detach synchronous without hardware evidence and explicit approval.
+- **Refresh/reconnect/frame pacing:** both contracts use bounded startup re-refresh delays of 600/1800 ms. capy relies on framework rebind for `onServiceDisconnected` and calls `bindLocked()` immediately for `onBindingDied`; this app adds explicit bind/reconnect timeouts, backoff 1/2/5/10/30 s, and a 2 s live-session/frame-progress watchdog. capy has `HEARTBEAT_MS=10_000`; this app has `HEARTBEAT_MS=0`. Neither CarPlay path contains an explicit Choreographer/setFrameRate pacing implementation. Do not re-enable capy's heartbeat or alter recovery cadence without device validation.
+- **Compatibility:** build uses `minSdk=28`, `compileSdk=36`; `Window.FrameMetrics` is available from API 24. This meets the declared app API floor, but target head-unit API behavior and real OEM lifecycle ordering remain a manual check.
 
-- `LockOp.kt`
-  - Evidence parsing now distinguishes positive active-process proof, complete quiescence proof, and unknown/incomplete scans. Only a positive `.started` marker plus a complete zero-active `/proc` scan can prove quiescence; an active-process match contradicts durable “not sent” evidence.
-  - Bind/restore reconciliation requires terminal or sufficient quiescence plus independent readback. Unknown outcomes remain unresolved; restore completion is bounded/one-shot, and durable reason/attempt identity is retained.
-  - Current owned-layer observation (`OWN_PROOF source=observe`) is distinct from intermediate restore-script proofs; every expected target must have an unambiguous result.
-  - Corrupt archive validation and legacy append-boundary repair remain fail-closed. Successful no-write validation reports `verified_no_rewrite`; repair diagnostics carry expected/found identity, format, sizes, backup, offset where relevant, reason and repair path.
-- `LockSound.kt`
-  - Unresolved late-shell/corrupt-history conflicts no longer authorize a competing separate bind or stacked old stages. Conflict returns before side effects.
-  - Long observer scripts use `executeScriptDetailed`; partial, lost, or nonterminal output is never parsed as a mount readback.
-  - Durable reconciliation reason is preserved when writing the final journal record.
-- `ScriptDelivery.kt`
-  - Read-only delivery evidence now includes a bounded process scan for the exact script path, with explicit active/complete/incomplete summary; journal paths are shell-quoted.
-- Tests changed/added in `Iter53SoundTest.kt`, `Iter58SoundTest.kt`, `Iter60SoundAttemptTest.kt`, `Iter61SoundEvidenceTest.kt`, `Iter62SoundRecoveryTest.kt`, `V68LateBindJitUiTest.kt`, `V69CorruptJournalSeparateBindTest.kt`, `V70CorruptJournalSeparateBindTest.kt`, and `V71LegacyLockJournalRepairTest.kt`.
+## Code evidence and changes now present
 
-## Verification actually run
+- Confirmed baseline issue: `CarplaySurfaceHost` had `private var available = serviceAvailable()`. `ProjectionRenderBridge` is constructed during `MainActivity.onCreate`, so its `PackageManager.queryIntentServices()` ran synchronously during Activity creation. This is a confirmed main-thread lookup, **not proof it caused the reported animation jank**.
+- The eager lookup is removed. Availability is queried/measured by `bindOnHost()` on `CarplayHost` (including repeated activation/ensureBound checks); the initial snapshot is pending/false until that query. A main-thread guard log protects against accidental future calls.
+- Added monotonically increasing render-session IDs, connection generations, transition/callback timestamps, thread names, queue delays, surface generation logs, and RPC start/end/timeout timing. Logs are state/edge based, not per-frame.
+- Added fixed-memory five-second aggregation for TextureView update intervals (50/100 ms gaps), projection-geometry enqueue→main-dispatch and processing latency, and `Window.FrameMetrics` (total/long frames, listener drops and input/layout/draw/GPU stage maxima). The Window listener is started only while CarPlay is active and Activity-resumed, uses a dedicated HandlerThread, and is stopped on deactivate/pause/destroy. No device measurement exists yet; instrumentation overhead is not measured.
+- Added pure JVM tests for metric aggregation/thresholds/reset/partial flush and coordinator attach/detach order across duplicate connect, reconnect, background/foreground, and surface-ready edges. They were **not run**.
+- Geometry comes from `ShellGeometry.refresh()` on layout/size/tab changes, not proven to occur each animation frame. Geometry-processing duration is the bridge handler body, not the full Android layout traversal; Activity `FrameMetrics` separately reports layout/draw stages.
 
-- Offline pure-JVM LOCK_SOUND-focused harness, using `/tmp/voiceapp3-lock-tests`: **147 tests passed, 0 failed**. This includes journal/archive/boundary repair, evidence parsing, bounded process scan, observer transport sizing, generation-change, restore and gate regressions.
-- Full pure-JVM harness: **149 tests, 148 passed, 1 failed**. Sole failure is `V68LateBindJitUiTest.jitUiUsesRuntimeStateAndPublishesItWithoutPreferenceFallback` at line 159. The unchanged JIT test expects `addProperty("perfJitState", AppPerformance.jitConfirmedState(appContext))`; unchanged `ToolsBackend.kt` currently uses `JitRef.confirmedState(jitFact)`. No JIT production code was modified; this is outside Task 3 and was not changed.
-- Generated observer payload: **5774 chars / 7013 UTF-8 bytes**, over the 3500-byte direct threshold and 4096-byte ADB limit; selected upload plan is **4 chunks**. This size/plan is a local harness result, not an on-device delivery test.
-- `git diff --check`: passed.
-- `./gradlew :app:compileDebugKotlin --offline --no-daemon` was attempted earlier and stopped during Android SDK configuration: `local.properties` points to a missing SDK directory and `ANDROID_HOME` is unset. Android build, Android/toybox process scan, real ADB delivery and vehicle behavior remain **NOT VERIFIED**.
+## Verification status / constraints
 
-## Modified files / repository state
+Commands attempted after the current edits:
 
-- `AGENT_HANDOFF.md`
-- Production: `app/src/main/java/com/example/voiceapp3/tools/LockOp.kt`, `LockSound.kt`, `ScriptDelivery.kt`
-- Tests: `Iter53SoundTest.kt`, `Iter58SoundTest.kt`, `Iter60SoundAttemptTest.kt`, `Iter61SoundEvidenceTest.kt`, `Iter62SoundRecoveryTest.kt`, `V68LateBindJitUiTest.kt`, `V69CorruptJournalSeparateBindTest.kt`, `V70CorruptJournalSeparateBindTest.kt`, `V71LegacyLockJournalRepairTest.kt`
-- Current diff: 13 files, 663 insertions / 505 deletions. No commit/push.
-- Harness reports: `/tmp/voiceapp3-lock-tests/build/reports/tests/test/index.html`; the full-run JUnit XML is under `/tmp/voiceapp3-lock-tests/build/test-results/test/`.
+- `./gradlew :app:testDebugUnitTest` — failed before tests start: Gradle 9.1 requires JVM 17+, environment runs OpenJDK 11.
+- `./gradlew :app:assembleDebug` — same JVM 11 failure; no build result.
+- `./gradlew :app:lintDebug` — same JVM 11 failure; no lint result.
+- `git diff --check` — passed at the last check; rerun after any further edit.
+
+`ANDROID_HOME` is unset and `local.properties` points to `/Users/aleks/Library/Android/sdk`, unavailable in this workspace. Only `/usr/lib/jvm/jdk-11` is installed. No emulator/head-unit is connected; animation, reconnect, pause/resume, surface recreation, slow Binder, and instrumentation-overhead acceptance remain **NOT VERIFIED**.
+
+## Exact next steps
+
+1. Re-run `git diff --check`, inspect the complete diff/status, and confirm only the Task 5 files listed there are modified.
+2. With JDK 17+ and an Android SDK matching `compileSdk=36`, run `./gradlew :app:testDebugUnitTest`, `./gradlew :app:lintDebug`, and `./gradlew :app:assembleDebug` separately; record real output.
+3. On the Geely head unit, capture baseline and instrumented logs; exercise connect, first frame, duplicate connect, reconnect, surface replacement, background/foreground, pause detach ordering, and repeated UI transitions. Compare frame/queue/RPC aggregates and check for regression/freeze. Do not claim success before this.
+4. Keep changes uncommitted/unpushed and stop for user review; no unrelated HVAC, prefs backup, status-bar controls, or secret changes are in scope.

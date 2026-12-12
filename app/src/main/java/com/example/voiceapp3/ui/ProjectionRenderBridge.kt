@@ -2,6 +2,7 @@ package com.example.voiceapp3.ui
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.TextureView
@@ -11,6 +12,8 @@ import com.example.voiceapp3.MainActivity
 import com.example.voiceapp3.R
 import com.timhss.capyenergy.androidauto.AndroidAutoStatus
 import com.timhss.capyenergy.androidauto.AndroidAutoSurfaceHost
+import com.timhss.capyenergy.carplay.CarplayGeometryLatencyWindow
+import com.timhss.capyenergy.carplay.CarplayGeometryWindowSummary
 import com.timhss.capyenergy.carplay.CarplaySurfaceHost
 import com.timhss.capyenergy.projection.ProjectionStack
 import com.timhss.capyenergy.projection.ProjectionTouchController
@@ -60,6 +63,39 @@ class ProjectionRenderBridge(
     /** Какой стек сейчас активен на вкладке (null — никакого). */
     @Volatile
     private var activeStack: ProjectionStack? = null
+
+    @Volatile
+    private var carplaySessionId = 0L
+
+    @Volatile
+    private var activityResumed = false
+
+    private val carplayGeometryLatencyWindow = CarplayGeometryLatencyWindow()
+    private var carplayGeometryWindowSessionId = 0L // Main looper only.
+
+    private val carplayFrameMetricsDelegate = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        CarplayUiFrameMetricsMonitor(activity.window) { sessionId, startNanos, endNanos, summary, budgetNanos ->
+            val averageMs = summary.averageFrameNanos / 1_000_000.0
+            val maxMs = summary.maxFrameNanos / 1_000_000.0
+            val budgetMs = budgetNanos / 1_000_000.0
+            Log.i(
+                TAG,
+                "CARPLAY_UI_FRAME_WINDOW session_id=$sessionId start_ms=${startNanos / 1_000_000.0} " +
+                    "end_ms=${endNanos / 1_000_000.0} elapsed_ms=${(endNanos - startNanos) / 1_000_000.0} " +
+                    "frames=${summary.frames} long_frames=${summary.longFrames} " +
+                    "listener_dropped=${summary.listenerDroppedFrames} avg_frame_ms=$averageMs " +
+                    "max_frame_ms=$maxMs frame_budget_ms=$budgetMs long_threshold_ms=${budgetMs * 2.0} " +
+                    "input_max_ms=${summary.maxInputNanos / 1_000_000.0} " +
+                    "layout_max_ms=${summary.maxLayoutNanos / 1_000_000.0} " +
+                    "draw_max_ms=${summary.maxDrawNanos / 1_000_000.0} " +
+                    "gpu_max_ms=${summary.maxGpuNanos / 1_000_000.0} " +
+                    "timestamp_ms=${SystemClock.elapsedRealtime()} thread=${Thread.currentThread().name}",
+            )
+        }
+    }
+
+    private val carplayFrameMetrics: CarplayUiFrameMetricsMonitor
+        get() = carplayFrameMetricsDelegate.value
 
     private val carplayHost: CarplaySurfaceHost
     private val aautoHost: AndroidAutoSurfaceHost
@@ -138,13 +174,46 @@ class ProjectionRenderBridge(
      * `ProjectionTouchSurface._sync` при enabled=true, — и просим рендер.
      */
     fun activate(stack: ProjectionStack) {
+        val previousStack = activeStack
         activeStack = stack
         touchController.bind(stack)
-        mainHandler.post { viewFor(stack).visibility = View.VISIBLE }
+        val requestAtNs = SystemClock.elapsedRealtimeNanos()
+        mainHandler.post {
+            viewFor(stack).visibility = View.VISIBLE
+            if (stack == ProjectionStack.CARPLAY) {
+                Log.i(
+                    TAG,
+                    "CARPLAY_TRANSITION event=overlay_visible session_id=$carplaySessionId " +
+                        "elapsed_ms=${(SystemClock.elapsedRealtimeNanos() - requestAtNs) / 1_000_000.0} " +
+                        "timestamp_ms=${SystemClock.elapsedRealtime()} thread=${Thread.currentThread().name}",
+                )
+            }
+        }
+        if (previousStack == ProjectionStack.CARPLAY && stack != ProjectionStack.CARPLAY) {
+            stopCarplayFrameMetrics(carplaySessionId)
+            finishCarplayGeometryWindow("stack_switch")
+        }
         when (stack) {
             ProjectionStack.CARPLAY -> {
-                carplayHost.activate(width = null, height = null) { /* статус придёт пушем */ }
-                carplayHost.ensureBound { }
+                val previousCarplaySessionId = carplaySessionId
+                val sessionId = carplayHost.activate(width = null, height = null) { callbackSessionId, status ->
+                    Log.i(
+                        TAG,
+                        "CARPLAY_TRANSITION event=activate_callback session_id=$callbackSessionId " +
+                            "elapsed_ms=${(SystemClock.elapsedRealtimeNanos() - requestAtNs) / 1_000_000.0} " +
+                            "attached=${status.attached} bound=${status.bound} " +
+                            "timestamp_ms=${SystemClock.elapsedRealtime()} thread=${Thread.currentThread().name}",
+                    )
+                }
+                carplaySessionId = sessionId
+                if (previousCarplaySessionId != sessionId) finishCarplayGeometryWindow("new_session")
+                Log.i(
+                    TAG,
+                    "CARPLAY_TRANSITION event=bridge_activate session_id=$sessionId " +
+                        "previous_stack=${previousStack?.wireName ?: "none"} " +
+                        "timestamp_ms=${SystemClock.elapsedRealtime()} thread=${Thread.currentThread().name}",
+                )
+                if (activityResumed) startCarplayFrameMetrics(sessionId)
             }
 
             ProjectionStack.ANDROID_AUTO -> {
@@ -152,6 +221,34 @@ class ProjectionRenderBridge(
                 aautoHost.ensureBound { }
             }
         }
+    }
+
+    private fun finishCarplayGeometryWindow(reason: String) {
+        val finish = Runnable {
+            val sessionId = carplayGeometryWindowSessionId
+            val summary = carplayGeometryLatencyWindow.flush(SystemClock.elapsedRealtimeNanos())
+            if (sessionId > 0L && summary != null) logCarplayGeometryWindow(sessionId, summary, reason)
+            carplayGeometryLatencyWindow.reset()
+            carplayGeometryWindowSessionId = 0L
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) finish.run() else mainHandler.post(finish)
+    }
+
+    private fun startCarplayFrameMetrics(sessionId: Long) {
+        mainHandler.post {
+            if (activityResumed && activeStack == ProjectionStack.CARPLAY && carplaySessionId == sessionId) {
+                carplayFrameMetrics.start(sessionId)
+            }
+        }
+    }
+
+    private fun stopCarplayFrameMetrics(sessionId: Long) {
+        if (sessionId <= 0L) return
+        val stop = Runnable {
+            if (carplayFrameMetricsDelegate.isInitialized()) carplayFrameMetrics.stop(sessionId)
+        }
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) stop.run()
+        else mainHandler.post(stop)
     }
 
     /**
@@ -164,6 +261,10 @@ class ProjectionRenderBridge(
      */
     fun deactivate(stack: ProjectionStack) {
         if (activeStack == stack) activeStack = null
+        if (stack == ProjectionStack.CARPLAY) {
+            stopCarplayFrameMetrics(carplaySessionId)
+            finishCarplayGeometryWindow("deactivate")
+        }
         touchController.unbind(stack) // поднимает зависшие пальцы, затем unbind
         mainHandler.post { viewFor(stack).visibility = View.GONE }
         when (stack) {
@@ -186,35 +287,93 @@ class ProjectionRenderBridge(
      */
     fun frame(stackName: String, x: Float, y: Float, w: Float, h: Float) {
         val stack = stackFromWire(stackName) ?: return
+        val measureCarplay = stack == ProjectionStack.CARPLAY
+        val enqueuedAtNanos = if (measureCarplay) SystemClock.elapsedRealtimeNanos() else 0L
+        val sessionId = if (measureCarplay) carplaySessionId else 0L
         mainHandler.post {
-            if (stack != activeStack) return@post
+            val dispatchedAtNanos = if (measureCarplay) SystemClock.elapsedRealtimeNanos() else 0L
             val view = viewFor(stack)
-            if (!x.isFinite() || !y.isFinite() || !w.isFinite() || !h.isFinite() ||
-                w <= 0f || h <= 0f
-            ) {
-                view.visibility = View.GONE
-                return@post
+            var applied = false
+            if (stack == activeStack) {
+                if (!x.isFinite() || !y.isFinite() || !w.isFinite() || !h.isFinite() ||
+                    w <= 0f || h <= 0f
+                ) {
+                    view.visibility = View.GONE
+                } else {
+                    val left = x.roundToInt()
+                    val top = y.roundToInt()
+                    val right = (x + w).roundToInt()
+                    val bottom = (y + h).roundToInt()
+                    val width = (right - left).coerceAtLeast(0)
+                    val height = (bottom - top).coerceAtLeast(0)
+                    if (width == 0 || height == 0) {
+                        view.visibility = View.GONE
+                    } else {
+                        val lp = view.layoutParams as? FrameLayout.LayoutParams
+                            ?: FrameLayout.LayoutParams(width, height)
+                        lp.width = width
+                        lp.height = height
+                        lp.gravity = Gravity.TOP or Gravity.LEFT
+                        lp.leftMargin = left
+                        lp.topMargin = top
+                        view.layoutParams = lp
+                        view.visibility = View.VISIBLE
+                        applied = true
+                    }
+                }
             }
-            val left = x.roundToInt()
-            val top = y.roundToInt()
-            val right = (x + w).roundToInt()
-            val bottom = (y + h).roundToInt()
-            val width = (right - left).coerceAtLeast(0)
-            val height = (bottom - top).coerceAtLeast(0)
-            if (width == 0 || height == 0) {
-                view.visibility = View.GONE
-                return@post
+            val processedAtNanos = if (measureCarplay) SystemClock.elapsedRealtimeNanos() else 0L
+            if (measureCarplay && sessionId > 0L) {
+                recordCarplayGeometryLatency(
+                    sessionId = sessionId,
+                    enqueuedAtNanos = enqueuedAtNanos,
+                    dispatchedAtNanos = dispatchedAtNanos,
+                    processedAtNanos = processedAtNanos,
+                    applied = applied,
+                )
             }
-            val lp = view.layoutParams as? FrameLayout.LayoutParams
-                ?: FrameLayout.LayoutParams(width, height)
-            lp.width = width
-            lp.height = height
-            lp.gravity = Gravity.TOP or Gravity.LEFT
-            lp.leftMargin = left
-            lp.topMargin = top
-            view.layoutParams = lp
-            view.visibility = View.VISIBLE
         }
+    }
+
+    /** Main looper; only emits one bounded summary per five-second window. */
+    private fun recordCarplayGeometryLatency(
+        sessionId: Long,
+        enqueuedAtNanos: Long,
+        dispatchedAtNanos: Long,
+        processedAtNanos: Long,
+        applied: Boolean,
+    ) {
+        if (carplayGeometryWindowSessionId != sessionId) {
+            carplayGeometryLatencyWindow.reset()
+            carplayGeometryWindowSessionId = sessionId
+        }
+        val summary = carplayGeometryLatencyWindow.record(
+            enqueuedAtNanos = enqueuedAtNanos,
+            dispatchedAtNanos = dispatchedAtNanos,
+            processedAtNanos = processedAtNanos,
+            applied = applied,
+        ) ?: return
+        logCarplayGeometryWindow(sessionId, summary, "five_second_window")
+    }
+
+    private fun logCarplayGeometryWindow(
+        sessionId: Long,
+        summary: CarplayGeometryWindowSummary,
+        reason: String,
+    ) {
+        Log.i(
+            TAG,
+            "CARPLAY_GEOMETRY_WINDOW session_id=$sessionId reason=$reason " +
+                "start_ms=${summary.startNanos / 1_000_000.0} end_ms=${summary.endNanos / 1_000_000.0} " +
+                "events=${summary.events} ignored=${summary.ignoredEvents} " +
+                "queue_avg_ms=${summary.averageQueueDelayNanos / 1_000_000.0} " +
+                "queue_max_ms=${summary.maxQueueDelayNanos / 1_000_000.0} " +
+                "queue_ge_frame_budget=${summary.queueOverFrameBudget} queue_ge_50ms=${summary.queueOver50Ms} " +
+                "queue_ge_100ms=${summary.queueOver100Ms} " +
+                "process_max_ms=${summary.maxProcessNanos / 1_000_000.0} " +
+                "frame_budget_ms=${CarplayGeometryLatencyWindow.DEFAULT_FRAME_BUDGET_NANOS / 1_000_000.0} " +
+                "timestamp_ms=${SystemClock.elapsedRealtime()} thread=${Thread.currentThread().name}",
+        )
     }
 
     /**
@@ -235,8 +394,16 @@ class ProjectionRenderBridge(
     // --- Жизненный цикл активности (как в MainActivity capy) ---
 
     fun onActivityResumed() {
+        activityResumed = true
+        val sessionId = carplaySessionId
+        Log.i(
+            TAG,
+            "CARPLAY_LIFECYCLE state=bridge_resumed session_id=$sessionId " +
+                "timestamp_ms=${SystemClock.elapsedRealtime()} thread=${Thread.currentThread().name}",
+        )
         carplayHost.onActivityResumed()
         aautoHost.onActivityResumed()
+        if (activeStack == ProjectionStack.CARPLAY && sessionId > 0L) startCarplayFrameMetrics(sessionId)
     }
 
     /** Routes the independent OEM phone-session signal to CarPlay's frame watchdog. */
@@ -259,6 +426,14 @@ class ProjectionRenderBridge(
      * gestures are released through ProjectionTouch's worker thread.
      */
     fun onActivityPausedSynchronously() {
+        activityResumed = false
+        Log.i(
+            TAG,
+            "CARPLAY_LIFECYCLE state=bridge_paused session_id=$carplaySessionId " +
+                "timestamp_ms=${SystemClock.elapsedRealtime()} thread=${Thread.currentThread().name}",
+        )
+        stopCarplayFrameMetrics(carplaySessionId)
+        finishCarplayGeometryWindow("activity_paused")
         carplayHost.onActivityPaused()
         aautoHost.onActivityPaused()
         touchController.releaseGestures()
@@ -269,6 +444,9 @@ class ProjectionRenderBridge(
     /** Эквивалент cleanUpFlutterEngine: dispose мостов. */
     fun dispose() {
         activeStack = null
+        activityResumed = false
+        finishCarplayGeometryWindow("dispose")
+        if (carplayFrameMetricsDelegate.isInitialized()) carplayFrameMetrics.dispose()
         carplayHost.dispose()
         aautoHost.dispose()
         touchController.dispose()

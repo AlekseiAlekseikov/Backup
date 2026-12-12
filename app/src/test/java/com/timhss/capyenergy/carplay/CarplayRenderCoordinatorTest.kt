@@ -24,6 +24,39 @@ class CarplayRenderCoordinatorTest {
     }
 
     @Test
+    fun reconnectAndScreenSurfaceEdgesDetachBeforeEachReattach() {
+        val gateway = RecordingGateway()
+        val coordinator = CarplayRenderCoordinator(gateway)
+        makeReady(coordinator)
+        assertEquals(listOf("attach:1920x1080"), gateway.calls)
+        gateway.calls.clear()
+
+        coordinator.setServiceConnected(true) // duplicate connected callback is idempotent
+        coordinator.setActivityResumed(false) // background: detach
+        coordinator.setServiceConnected(false)
+        coordinator.setServiceConnected(true) // rebind while background: still detached
+        coordinator.setActivityResumed(true) // foreground: attach
+        coordinator.setSurfaceReady(false) // Surface destruction/recreation: detach first
+        coordinator.setSurfaceReady(true)
+        coordinator.setServiceConnected(false) // reconnect edge: detach
+        coordinator.setServiceConnected(true)
+
+        assertEquals(
+            listOf(
+                "detach",
+                "attach:1920x1080",
+                "detach",
+                "attach:1920x1080",
+                "detach",
+                "attach:1920x1080",
+            ),
+            gateway.calls,
+        )
+        assertTrue(coordinator.attached)
+        assertEquals(4, coordinator.attachCount)
+    }
+
+    @Test
     fun recoveryDoesNotAttachWhenRenderGateIsClosed() {
         val gateway = RecordingGateway()
         val coordinator = CarplayRenderCoordinator(gateway)

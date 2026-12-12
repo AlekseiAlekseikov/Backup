@@ -1,0 +1,132 @@
+package com.timhss.capyenergy.carplay
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class CarplayFrameMetricsTest {
+    @Test
+    fun textureFramesProduceOnlyOneBoundedWindowSummaryAndCountLongGaps() {
+        val window = CarplayTextureFrameWindow(windowNanos = 200_000_000L)
+
+        assertNull(window.onFrame(1_000_000_000L))
+        assertNull(window.onFrame(1_016_000_000L))
+        assertNull(window.onFrame(1_116_000_000L)) // 100 ms visible update gap
+        val summary = window.onFrame(1_216_000_000L)
+
+        requireNotNull(summary)
+        assertEquals(4, summary.frames)
+        assertEquals(3, summary.intervals)
+        assertEquals(2, summary.gapsOver50Ms)
+        assertEquals(2, summary.gapsOver100Ms)
+        assertEquals(100_000_000L, summary.maxIntervalNanos)
+        assertEquals(72_000_000L, summary.averageIntervalNanos)
+        assertNull(window.onFrame(1_232_000_000L))
+    }
+
+    @Test
+    fun textureWindowResetDropsThePreviousSessionTimestamp() {
+        val window = CarplayTextureFrameWindow(windowNanos = 10L)
+        window.onFrame(100L)
+        window.onFrame(105L)
+        window.reset()
+
+        assertNull(window.onFrame(1_000L))
+        val summary = window.onFrame(1_010L)
+        requireNotNull(summary)
+        assertEquals(2, summary.frames)
+        assertEquals(1, summary.intervals)
+        assertEquals(10L, summary.maxIntervalNanos)
+    }
+
+    @Test
+    fun geometryLatencyWindowBucketsQueueDelayAndIgnoredGeometryEvents() {
+        val window = CarplayGeometryLatencyWindow(
+            windowNanos = 100L,
+            frameBudgetNanos = 20L,
+        )
+
+        assertNull(window.record(10L, 20L, 25L))
+        assertNull(window.record(30L, 80L, 95L, applied = false))
+        val summary = window.record(100L, 120L, 140L)
+
+        requireNotNull(summary)
+        assertEquals(3, summary.events)
+        assertEquals(1, summary.ignoredEvents)
+        assertEquals(2, summary.queueOverFrameBudget)
+        assertEquals(1, summary.queueOver50Ms)
+        assertEquals(0, summary.queueOver100Ms)
+        assertEquals(50L, summary.maxQueueDelayNanos)
+        assertEquals(26L, summary.averageQueueDelayNanos)
+        assertEquals(20L, summary.maxProcessNanos)
+        assertNull(window.record(140L, 150L, 150L))
+    }
+
+    @Test
+    fun geometryLatencyWindowFlushesPartialLifecycleWindowAndResets() {
+        val window = CarplayGeometryLatencyWindow(windowNanos = 5_000L)
+        window.record(100L, 110L, 115L)
+        window.record(200L, 220L, 230L, applied = false)
+
+        val summary = window.flush(1_000L)
+        requireNotNull(summary)
+        assertEquals(2, summary.events)
+        assertEquals(1, summary.ignoredEvents)
+        assertEquals(20L, summary.maxQueueDelayNanos)
+        assertNull(window.flush(1_100L))
+    }
+
+    @Test
+    fun geometryLatencyWindowRejectsNegativeAndOutOfOrderTimes() {
+        val window = CarplayGeometryLatencyWindow(windowNanos = 10L)
+        assertNull(window.record(20L, 19L, 21L))
+        assertNull(window.record(20L, 21L, 20L))
+        assertNull(window.record(20L, 21L, 22L))
+        val summary = window.record(25L, 31L, 33L)
+        requireNotNull(summary)
+        assertEquals(2, summary.events)
+        assertEquals(6L, summary.maxQueueDelayNanos)
+    }
+
+    @Test
+    fun uiFrameAccumulatorSeparatesLongFramesAndReportsStageMaxima() {
+        val frameBudget = 16_666_667L
+        val accumulator = CarplayUiFrameAccumulator(frameBudget)
+        accumulator.record(
+            frameNanos = 16_000_000L,
+            inputNanos = 1_000_000L,
+            layoutNanos = 2_000_000L,
+            drawNanos = 3_000_000L,
+            gpuNanos = 4_000_000L,
+            listenerDrops = 0,
+        )
+        accumulator.record(
+            frameNanos = 40_000_000L,
+            inputNanos = 5_000_000L,
+            layoutNanos = 7_000_000L,
+            drawNanos = 8_000_000L,
+            gpuNanos = 10_000_000L,
+            listenerDrops = 2,
+        )
+        accumulator.record(
+            frameNanos = 0L,
+            inputNanos = 0L,
+            layoutNanos = 0L,
+            drawNanos = 0L,
+            gpuNanos = 0L,
+            listenerDrops = 50,
+        )
+
+        val summary = accumulator.snapshotAndReset()
+        assertEquals(2, summary.frames)
+        assertEquals(1, summary.longFrames)
+        assertEquals(2, summary.listenerDroppedFrames)
+        assertEquals(28_000_000L, summary.averageFrameNanos)
+        assertEquals(40_000_000L, summary.maxFrameNanos)
+        assertEquals(5_000_000L, summary.maxInputNanos)
+        assertEquals(7_000_000L, summary.maxLayoutNanos)
+        assertEquals(8_000_000L, summary.maxDrawNanos)
+        assertEquals(10_000_000L, summary.maxGpuNanos)
+        assertEquals(0, accumulator.snapshotAndReset().frames)
+    }
+}
