@@ -101,23 +101,40 @@ object JitMechAndroid {
         }
     }
 
-    /** `/proc/self/maps` этого процесса (`w0/bb`). Ошибка чтения ⇒ `null`. */
-    fun selfMaps(): String? = runCatching { java.io.File("/proc/self/maps").readText() }.getOrNull()
+    /** Bounded read of this app process's maps. A partial/read failure remains unknown. */
+    internal fun selfMapsRead(): JitArtifactDiagnostics.MapsRead =
+        JitArtifactDiagnostics.readMaps(java.io.File("/proc/${android.os.Process.myPid()}/maps"))
+
+    /** Compatibility view of the bounded maps excerpt; callers must not infer global JIT OFF. */
+    fun selfMaps(): String? = selfMapsRead().content
+
+    internal fun selfMapsEvidence(): JitArtifactDiagnostics.MapsEvidence =
+        JitArtifactDiagnostics.inspectMaps(selfMapsRead())
 
     // ─────────────────────────── входы ───────────────────────────
 
     /** Клик тумблера (`w0.j9.onClick` + `w0/la.run`). Только из фонового потока. */
     fun click(app: Context, want: Boolean): JitMech.Click {
-        val prefs = DualPrefs(app)
-        // iter66: pid zygote ДО клика — чтобы после рестарта доказать, что zygote сменился.
-        // Пишется только если клик не будет отклонён `busy` (иначе он перетёр бы pid идущего клика).
-        if (!JitMech.busy()) {
-            val pid = zygotePid()
-            if (pid != null) prefs.putString(JitMech.KEY_ZYGOTE_ANTES, pid.toString())
-            log("JIT_ZYGOTE before pid=${pid ?: "unknown"} want=$want " +
-                "(родитель процесса приложения = zygote64; его перезапускает ctl.restart zygote)")
+        if (!JitEvidenceGate.tryAcquire()) {
+            val reason = if (JitMech.busy()) "busy" else "evidence_busy"
+            log("JIT_CLICK refused=$reason want=$want read=none write=none " +
+                "(read-only evidence probe in flight; no JIT property command sent)")
+            return JitMech.Click(false, reason, null, false, null, null)
         }
-        return JitMech.click(prefs, AndroidWifi(app), AndroidShell, want, log)
+        return try {
+            val prefs = DualPrefs(app)
+            // iter66: pid zygote ДО клика — чтобы после рестарта доказать, что zygote сменился.
+            // Пишется только после получения gate: property/maps diagnostics не могут race-click.
+            if (!JitMech.busy()) {
+                val pid = zygotePid()
+                if (pid != null) prefs.putString(JitMech.KEY_ZYGOTE_ANTES, pid.toString())
+                log("JIT_ZYGOTE before pid=${pid ?: "unknown"} want=$want " +
+                    "(родитель процесса приложения = zygote64; его перезапускает ctl.restart zygote)")
+            }
+            JitMech.click(prefs, AndroidWifi(app), AndroidShell, want, log)
+        } finally {
+            JitEvidenceGate.release()
+        }
     }
 
     /** `CentralWatchdogService.onCreate` → 15 с → `w0/e2`. Возвращается сразу. */
@@ -146,9 +163,29 @@ object JitMechAndroid {
     /** iter66: pid zygote, из которого запущен этот процесс (`getppid`, без shell). */
     fun zygotePid(): Int? = runCatching { android.system.Os.getppid() }.getOrNull()?.takeIf { it > 1 }
 
-    /** Сверка `w0/bb` + `w0/r7`. Только из фонового потока (getprop до 8 с). */
-    fun verify(app: Context): JitMech.Verify =
-        JitMech.verify(DualPrefs(app), AndroidShell, ::selfMaps, log)
+    /** Read-only confirmation of an explicit click; the bounded property probe is single-flight. */
+    fun verify(app: Context): JitMech.Verify {
+        val prefs = DualPrefs(app)
+        if (!prefs.contains(JitMech.KEY_PEDIDO)) return JitMech.verify(prefs, AndroidShell, log)
+        if (!JitEvidenceGate.tryAcquire()) {
+            val pedido = prefs.getBool(JitMech.KEY_PEDIDO)
+            log("JIT_VERIFY skipped reason=evidence_busy read=none pedido=${pedido ?: "unknown"} " +
+                "($JitMech.KEY_PEDIDO не трогаем)")
+            return JitMech.Verify(
+                getprop = null,
+                pedido = pedido,
+                ok = null,
+                notApplied = false,
+                pedidoRemoved = false,
+                skipped = "evidence_busy",
+            )
+        }
+        return try {
+            JitMech.verify(prefs, AndroidShell, log)
+        } finally {
+            JitEvidenceGate.release()
+        }
+    }
 
     /** Есть ли `jit_pedido` — локально, без shell. */
     fun hasPedido(app: Context): Boolean = DualPrefs(app).contains(JitMech.KEY_PEDIDO)

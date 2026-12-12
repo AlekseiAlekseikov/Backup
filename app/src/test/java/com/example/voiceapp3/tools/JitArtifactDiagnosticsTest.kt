@@ -1,6 +1,7 @@
 package com.example.voiceapp3.tools
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -43,21 +44,105 @@ class JitArtifactDiagnosticsTest {
     }
 
     @Test
-    fun unreadableMapsRemainUnknown() {
+    fun jitMapSamplesKeepPermissionsAndNameButDropAddressesAndParentPaths() {
+        val evidence = JitArtifactDiagnostics.inspectMaps(
+            "7f123400-7f124000 r-xp 00000000 fd:01 42 " +
+                "/data/app/private-install-token/oat/arm64/dalvik-jit-code-cache",
+        )
+        val sample = evidence.jitCacheMapSamples.single()
+        assertTrue(sample.contains("r-xp:dalvik-jit-code-cache"))
+        assertFalse(sample.contains("7f123400"))
+        assertFalse(sample.contains("private-install-token"))
+        assertFalse(sample.contains("/data/app/"))
+    }
+
+    @Test
+    fun unreadableOrEmptyMapsRemainUnknown() {
         val evidence = JitArtifactDiagnostics.inspectMaps(null)
         assertEquals("unreadable", evidence.status)
         assertNull(evidence.ashmemMappings)
         assertNull(evidence.jitCacheExecutable)
+        assertEquals("insufficient_evidence", JitArtifactDiagnostics.runtimeActivity(evidence))
+
+        val emptyRead = JitArtifactDiagnostics.readMaps { java.io.ByteArrayInputStream(byteArrayOf()) }
+        val empty = JitArtifactDiagnostics.inspectMaps(emptyRead)
+        assertEquals("readable", empty.status)
+        assertNull(empty.jitCacheMappings)
+        assertEquals("insufficient_evidence", JitArtifactDiagnostics.runtimeActivity(empty))
     }
 
     @Test
-    fun namedButNonExecutableJitMappingIsNegativeEvidence() {
+    fun namedButNonExecutableMapOnlyDescribesThisCompleteSample() {
         val evidence = JitArtifactDiagnostics.inspectMaps(
             "1000-2000 rw-p 0 0:0 1 /dev/ashmem/dalvik-jit-code-cache",
         )
         assertEquals(1, evidence.jitCacheMappings)
         assertEquals(0, evidence.jitCacheExecutableMappings)
         assertEquals(false, evidence.jitCacheExecutable)
+        assertEquals("no_executable_jit_mapping_observed_at_sample", JitArtifactDiagnostics.runtimeActivity(evidence))
+    }
+
+    @Test
+    fun mapsReadIsBoundedAndTruncatedAbsenceIsInsufficientEvidence() {
+        val file = Files.createTempFile("jit-maps-bound", ".txt").toFile()
+        try {
+            val first = "1000-2000 rw-p 0 0:0 1 /dev/ashmem/dalvik-jit-code-cache\n"
+            val afterLimit = "2000-3000 r-xp 0 0:0 1 /memfd:jit-cache\n"
+            file.writeText(first + "x".repeat(JitArtifactDiagnostics.MAX_MAP_BYTES) + afterLimit)
+
+            val read = JitArtifactDiagnostics.readMaps(file)
+            val evidence = JitArtifactDiagnostics.inspectMaps(read)
+
+            assertEquals("truncated", read.status)
+            assertTrue(read.bytesRead <= JitArtifactDiagnostics.MAX_MAP_BYTES)
+            assertEquals("truncated", evidence.status)
+            assertNull("the executable mapping may be beyond the sampled prefix", evidence.jitCacheExecutable)
+            assertEquals("insufficient_evidence", JitArtifactDiagnostics.runtimeActivity(evidence))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun permissionFailureAndPartialIoDoNotBecomeNegativeRuntimeEvidence() {
+        val deniedRead = JitArtifactDiagnostics.readMaps { throw SecurityException("private path") }
+        val denied = JitArtifactDiagnostics.inspectMaps(deniedRead)
+        assertEquals("unreadable", denied.status)
+        assertEquals("permission_denied", denied.reason)
+        assertNull(denied.jitCacheExecutable)
+        assertEquals("insufficient_evidence", JitArtifactDiagnostics.runtimeActivity(denied))
+
+        val partialRead = JitArtifactDiagnostics.readMaps {
+            object : java.io.InputStream() {
+                private var done = false
+                override fun read(): Int {
+                    if (done) throw java.io.IOException("read failed")
+                    done = true
+                    return '1'.code
+                }
+            }
+        }
+        val partial = JitArtifactDiagnostics.inspectMaps(partialRead)
+        assertEquals("partial_error", partial.status)
+        assertEquals("insufficient_evidence", JitArtifactDiagnostics.runtimeActivity(partial))
+        assertNull(partial.jitCacheExecutable)
+    }
+
+    @Test
+    fun oatScanStopsAtEntryLimitAndDoesNotClaimCompleteCounts() {
+        val dir = Files.createTempDirectory("jit-oat-bound").toFile()
+        try {
+            repeat(JitArtifactDiagnostics.MAX_OAT_DIRECTORY_ENTRIES + 1) { i ->
+                File(dir, "entry-$i.odex").writeText("x")
+            }
+            val evidence = JitArtifactDiagnostics.inspectOatArm64(dir)
+            assertEquals("truncated", evidence.status)
+            assertEquals(JitArtifactDiagnostics.MAX_OAT_DIRECTORY_ENTRIES, evidence.entriesScanned)
+            assertTrue(evidence.truncated)
+            assertNull("truncated scan does not publish a complete byte total", evidence.totalBytes)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test

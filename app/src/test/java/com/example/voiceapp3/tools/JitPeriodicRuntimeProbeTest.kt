@@ -115,10 +115,13 @@ class JitPeriodicRuntimeProbeTest {
             "fun refreshJitRuntimeAsync(",
         )
         for (evidence in listOf(
-            "maps_path=/proc/self/maps",
+            "maps_path=/proc/",
+            "maps_status=",
             "dalvik_cache_path=/data/dalvik-cache/",
             "oat_arm64_path=",
-            "jit_cache_exec=",
+            "jit_cache_exec_sample=",
+            "jit_cache_map_samples=",
+            "runtime_activity=",
             "ashmem_path=/dev/ashmem",
             "jit_cache_ashmem_maps=",
             "jit_cache_memfd_maps=",

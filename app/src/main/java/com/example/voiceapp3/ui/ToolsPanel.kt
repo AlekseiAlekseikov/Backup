@@ -113,10 +113,7 @@ class ToolsPanel(
      * программно переставить положение тумблера, НЕ запуская обработчик пользовательского клика:
      * на время установки слушатель снимается, затем возвращается.
      */
-    private var jitSwitch: Switch? = null
-    private var jitSwitchListener: ((Boolean) -> Unit)? = null
-    private var jitTitleView: TextView? = null
-    private var jitTitleText: String = ""
+    private var jitRuntimeView: TextView? = null
     /** Строка «Цифровая наружная температура» — пересчитывается при клике по «Проценту заряда». */
     private var battDependentRow: android.view.View? = null
 
@@ -760,8 +757,8 @@ class ToolsPanel(
         addVideoRuntimeLine()
         addDiv()
         addToggle("perfJit", "Учиться и оптимизировать самостоятельно (JIT)", "desc.perfJit", def = false)
-        // iter33p-review2 §0.1(3): факт отдельно от запроса. Тумблер показывает намерение,
-        // эта строка — что реально отвечает `getprop dalvik.vm.usejit` (или `unknown`).
+        // Saved intent stays on the switch; this read-only line reports the property fact and
+        // process-local maps activity separately (a missing executable map is not global OFF).
         addJitRuntimeLine()
         addDiv()
         // Как в JS: длина списка либо 4 (если список пуст)
@@ -1159,15 +1156,15 @@ class ToolsPanel(
     }
 
     private fun addToggle(key: String, title: String, descKey: String?, def: Boolean): android.view.View? {
-        // JIT switch position is runtime-only: perfJitState is on/off/unknown from getprop,
-        // never the saved preference or a last-known/default substitute.
-        val jitConfirmed = if (key == "perfJit") strState("perfJitState") else null
+        // JIT toggle is the saved user intent; property and process activity are shown separately.
+        // An unknown/conflicted preference stays neutral and is never replaced by runtime readback.
+        val jitIntent = if (key == "perfJit") strState("perfJitPreferenceState") else null
         val jitPosition = if (key == "perfJit")
-            JitRef.switchPositionOrNull(jitConfirmed ?: "unknown") else null
+            JitRef.intentPositionOrNull(jitIntent ?: "unknown") else null
         // §4 iter45: `null` for other toggles means «not read yet» (no snapshot/key), not OFF.
         val raw = boolState(key)
-        // For ordinary toggles, `<key>State` is the saved-preference tri-state. JIT's preference
-        // certainty is separate; its `<key>State` key is reserved for the runtime getprop fact.
+        // For JIT, `<key>State` remains the direct property-readback compatibility key;
+        // `perfJitPreferenceState` is the tri-state saved intent that positions this switch.
         val prefsState = if (key == "perfJit") strState("perfJitPreferenceState")
             else strState(key + "State")
         val prefsUnknownByBackend = prefsState == "unknown"
@@ -1176,7 +1173,7 @@ class ToolsPanel(
         // подменялся дефолтом (у 17 из 19 тумблеров это false) — ложное «выключено».
         val unknownToggle = raw == null || prefsUnknownByBackend
         // Для остальных тумблеров остаётся трёхзначная модель и last-known fallback.
-        // JIT намеренно не участвует: его позиция берётся только из `perfJitState` выше.
+        // JIT позиционируется только по сохранённому намерению, не по property readback.
         val triState = prefsState?.takeIf { it.isNotEmpty() }
             ?: when (raw) { true -> "on"; false -> "off"; null -> "unknown" }
         val pend = pendingClicks[key]
@@ -1209,7 +1206,7 @@ class ToolsPanel(
             // без красного и без превращения в «выключено».
             pend == null && applyNotes[key] == "pending" -> "$title · сохранено, ждёт применения"
             pend == null && applyNotes[key] == "apply_failed" -> "$title · сохранено, применение не удалось"
-            key == "perfJit" && jitPosition == null -> "$title · состояние неизвестно"
+            key == "perfJit" && jitPosition == null -> "$title · намерение неизвестно"
             key != "perfJit" && prefsUnknownByBackend -> "$title · состояние не подтверждено"
             key != "perfJit" && unknownToggle -> "$title · состояние ещё не прочитано"
             else -> title
@@ -1250,17 +1247,11 @@ class ToolsPanel(
         }
         val sw = Switch(activity).apply {
             isChecked = on
-            // Unknown JIT renders neutral (unchecked) and is not clickable until a runtime fact
-            // exists; an already-pending explicit user click remains visible and enabled.
+            // Unknown saved JIT intent renders neutral and is not clickable until prefs are resolved;
+            // an already-pending explicit user click remains visible and enabled.
             isEnabled = key != "perfJit" || jitPosition != null || pend != null
             // Слушатель ставим после начального значения: программная установка не шлёт запись.
             setOnCheckedChangeListener { _, checked -> userClick(checked) }
-        }
-        if (key == "perfJit") {
-            jitSwitch = sw
-            jitSwitchListener = userClick
-            jitTitleView = titleView
-            jitTitleText = title
         }
         row.addView(sw, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         page.addView(row, matchWrap())
@@ -1553,98 +1544,71 @@ class ToolsPanel(
         else -> reason
     }
 
-    /**
-     * Read-only строка фактического состояния JIT (не кнопка, не тумблер).
-     *
-     * Обновление виджета после ответа (REVIEW 3-го захода, п.5): строка создаётся с кэшем, затем
-     * фоновое чтение по готовности ПЕРЕПИСЫВАЕТ текст на главном потоке. Если прочитать нельзя —
-     * остаётся `unknown`, ложного «выключено» нет.
-     */
+    /** Read-only diagnostics line: direct property fact and process-local activity are explicit. */
     private fun addJitRuntimeLine() {
-        // Поколение фиксируется на момент постройки строки. Любой ответ, посчитанный для другого
-        // поколения (в т.ч. после клика), не переписывает текст, не показывает предупреждение и не
-        // переставляет тумблер: поколение растёт синхронно с самим событием клика.
         val gen0 = AppPerformance.jitGeneration()
         val fact = runCatching { AppPerformance.jitRuntimeFactCached() }.getOrNull()
         val view = text(jitRuntimeLineText(fact, gen0), 11.5f, palette.muted, bold = false)
+        jitRuntimeView = view
         page.addView(view, matchWrap())
-        // 1. Сверка `w0/bb`+`w0/r7` — то же, что делает открытие настроек в референсе (`S0`→`bb`).
-        //    Она снимает `jit_pedido`, если намерение было; без намерения — ничего и не шлёт.
-        //    Подтверждённый не-успех доходит до ЭТОЙ ЖЕ строки (без новой кнопки, без красного
-        //    текста): `JIT_NOT_APPLIED` больше не остаётся только в логе.
+
+        // Verification is gated by a saved `jit_pedido`. With no request it emits `no_pedido` and
+        // sends no property command; process activity remains a separate read-only sample.
         runCatching {
             BgWorker.post("ToolsPanel.jitVerify") {
                 runCatching { AppPerformance.verifyJitOnly(activity) }
                 handler.post {
-                    runCatching {
-                        if (AppPerformance.jitGeneration() == gen0) {
-                            view.text = jitRuntimeLineText(AppPerformance.jitRuntimeFactCached(), gen0)
-                        }
+                    if (AppPerformance.jitGeneration() == gen0) {
+                        jitRuntimeView?.text = jitRuntimeLineText(
+                            AppPerformance.jitRuntimeFactCached(), gen0,
+                        )
                     }
-                    Unit
                 }
             }
         }
-        // 2. Факт `getprop` (read-only) и обновление И строки, И тумблера на главном потоке.
-        //    Поколение клика фиксируется ДО запроса: если пользователь успел кликнуть, устаревший
-        //    ответ не переставит тумблер и не покажет «успех нового клика».
+        // Refresh only the diagnostic line. A property readback must never reposition the saved-intent toggle.
         runCatching {
             AppPerformance.refreshJitRuntimeAsync(activity) { fresh ->
                 handler.post {
-                    runCatching {
-                        // Устаревший относительно клика ответ не применяется вообще: ни текст, ни
-                        // предупреждение, ни положение тумблера.
-                        if (AppPerformance.jitGeneration() != gen0) {
-                            com.example.voiceapp3.tools.AppLog.i(
-                                "CENTRAL_Tools", "JIT_UI stale_fact skipped generation_changed"
-                            )
-                            return@runCatching
-                        }
-                        view.text = jitRuntimeLineText(fresh, gen0)
-                        applyJitFact(fresh)
+                    if (AppPerformance.jitGeneration() != gen0) {
+                        com.example.voiceapp3.tools.AppLog.i(
+                            "CENTRAL_Tools", "JIT_UI stale_diagnostic skipped generation_changed"
+                        )
+                    } else {
+                        jitRuntimeView?.text = jitRuntimeLineText(fresh, gen0)
                     }
-                    Unit
                 }
             }
         }
     }
 
-    /**
-     * Программно приводит тумблер JIT к свежему runtime-факту — БЕЗ вызова обработчика клика.
-     *
-     * При unknown позиция нейтральная и выключена для взаимодействия; preference/default/last-known
-     * не используются. Только уже ожидающий явный клик сохраняет выбранную пользователем позицию.
-     */
-    private fun applyJitFact(fact: JitRef.PropFact?) {
-        val sw = jitSwitch ?: return
-        val stateNow = JitRef.confirmedState(fact)
-        val position = JitRef.switchPositionOrNull(stateNow)
-        val pending = pendingClicks["perfJit"]
-
-        // Keep the runtime fact in the same key used by the snapshot-driven first render.
-        state.addProperty("perfJitState", stateNow)
-        snapshotKeys.add("perfJitState")
-        jitTitleView?.text = if (position == null) "$jitTitleText · состояние неизвестно"
-                            else jitTitleText
-        val listener = jitSwitchListener
-        sw.setOnCheckedChangeListener(null)   // программное обновление не пишет настройку
-        sw.isChecked = pending?.value ?: (position ?: false)
-        sw.isEnabled = position != null
-        if (pending != null) sw.isEnabled = true
-        if (listener != null) sw.setOnCheckedChangeListener { _, checked -> listener(checked) }
-    }
-
     private fun jitRuntimeLineText(fact: JitRef.PropFact?, generation: Int): String {
-        val shown = when {
-            fact == null -> "ещё не прочитано — значение появится после фоновой проверки"
-            fact.value == JitRef.Prop.TRUE -> "включён (getprop dalvik.vm.usejit = true)"
-            fact.value == JitRef.Prop.FALSE -> "выключен (getprop dalvik.vm.usejit = false)"
-            else -> "неизвестно (getprop не прочитан: ${fact.reason})"
+        val property = when {
+            fact == null -> "unknown (not read yet)"
+            fact.value == JitRef.Prop.TRUE -> "true"
+            fact.value == JitRef.Prop.FALSE -> "false"
+            else -> "unknown (${fact.reason})"
         }
-        // Предупреждение показывается только для того поколения, для которого его посчитали.
+        val evidence = runCatching { AppPerformance.jitProcessEvidenceCached() }.getOrNull()
+        val activity = when (evidence?.activity) {
+            "executable_jit_mapping_observed_in_process" ->
+                "исполняемая JIT-карта наблюдалась в этом процессе"
+            "no_executable_jit_mapping_observed_at_sample" ->
+                "в этом снимке нет исполняемой JIT-карты; это не доказывает глобальный OFF"
+            "no_jit_cache_mapping_observed_at_sample" ->
+                "в этом снимке не найдено имя JIT-карты; это не доказывает глобальный OFF"
+            else -> "недостаточно данных о runtime-активности"
+        }
+        val evidenceMeta = evidence?.let {
+            val ageMs = (System.currentTimeMillis() - it.timestampMs).coerceAtLeast(0L)
+            " (pid=${it.pid}, maps=${it.maps.status}/${it.maps.reason}, age_ms=$ageMs)"
+        } ?: " (maps ещё не прочитаны)"
         val hint = runCatching { AppPerformance.jitVerifyHintCached(generation) }.getOrNull()
-        return if (hint.isNullOrBlank()) "Сейчас на устройстве: $shown"
-               else "Сейчас на устройстве: $shown · $hint"
+        return buildString {
+            append("getprop dalvik.vm.usejit: ").append(property)
+            append(" · runtime activity: ").append(activity).append(evidenceMeta)
+            if (!hint.isNullOrBlank()) append(" · ").append(hint)
+        }
     }
 
     private fun addText(title: String, body: String) {

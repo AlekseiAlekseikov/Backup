@@ -48,9 +48,15 @@ class JitArtifactDiagnosticsWiringTest {
             "private fun logJitArtifactDiagnostics(",
             "fun refreshJitRuntimeAsync(",
         )
-        assertTrue(snapshot.contains("JitMechAndroid.selfMaps()"))
+        assertTrue(snapshot.contains("JitMechAndroid.selfMapsEvidence()"))
         assertTrue(snapshot.contains("context.applicationInfo.sourceDir"))
         assertTrue(snapshot.contains("inspectOatArm64"))
+        assertTrue(snapshot.contains("JitEvidenceGate.tryAcquire()"))
+        assertTrue(snapshot.contains("/proc/${evidence.pid}/maps"))
+        assertTrue(snapshot.contains("runtime_activity=${evidence.activity}"))
+        assertTrue(snapshot.contains("jit_cache_map_samples="))
+        assertTrue(snapshot.contains("read_ms=$readMs"))
+        assertFalse("property false is not logged as runtime=false", snapshot.contains("runtime=$runtime"))
         for (forbidden in listOf(
             "AndroidShell.exec",
             "AdbClient.execute",

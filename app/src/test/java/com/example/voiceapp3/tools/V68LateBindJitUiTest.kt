@@ -133,30 +133,34 @@ class V68LateBindJitUiTest {
     }
 
     @Test
-    fun jitUiUsesRuntimeStateAndPublishesItWithoutPreferenceFallback() {
+    fun jitUiUsesSavedIntentAndPublishesPropertyAndActivitySeparately() {
         val panel = source("src/main/java/com/example/voiceapp3/ui/ToolsPanel.kt")
         val start = panel.indexOf("private fun addToggle(")
         val end = panel.indexOf("private fun addAppliedNote(", start)
         assertTrue("addToggle body found", start >= 0 && end > start)
         val toggle = panel.substring(start, end)
-        assertTrue("the JIT fact is read from the runtime state key",
-            toggle.contains("strState(\"perfJitState\")"))
-        assertTrue("unknown is represented by a nullable runtime position",
-            toggle.contains("JitRef.switchPositionOrNull"))
-        assertFalse("JIT never falls back to prefs/last-known/default",
-            toggle.contains("lastKnown ?: raw ?: def") || toggle.contains("jitConfirmed ?: \"unknown\", lastKnown"))
-        assertTrue("unknown position is visually neutral and disabled unless a user click is pending",
+        assertTrue("the saved intent is the JIT switch source",
+            toggle.contains("strState(\"perfJitPreferenceState\")"))
+        assertTrue("unknown intent is a nullable position",
+            toggle.contains("JitRef.intentPositionOrNull"))
+        assertFalse("runtime property is not used to reposition the intent toggle",
+            toggle.contains("strState(\"perfJitState\")") || toggle.contains("switchPositionOrNull"))
+        assertTrue("unknown intent is neutral and disabled unless a user click is pending",
             toggle.contains("jitPosition ?: false") && toggle.contains("jitPosition != null || pend != null"))
 
-        val applyStart = panel.indexOf("private fun applyJitFact(")
-        val applyEnd = panel.indexOf("private fun jitRuntimeLineText(", applyStart)
-        assertTrue("applyJitFact body found", applyStart >= 0 && applyEnd > applyStart)
-        val apply = panel.substring(applyStart, applyEnd)
-        assertTrue("async unknown also renders neutral and disabled",
-            apply.contains("sw.isEnabled = position != null") && apply.contains("position ?: false"))
+        val lineStart = panel.indexOf("private fun addJitRuntimeLine(")
+        val lineEnd = panel.indexOf("private fun addText(", lineStart)
+        assertTrue("runtime diagnostics body found", lineStart >= 0 && lineEnd > lineStart)
+        val line = panel.substring(lineStart, lineEnd)
+        assertTrue("the line reports process-local activity", line.contains("runtime activity:"))
+        assertFalse("the readback path does not change Switch.isChecked", line.contains("isChecked"))
 
         val backend = source("src/main/java/com/example/voiceapp3/tools/ToolsBackend.kt")
-        assertTrue("state exposes runtime getprop fact as perfJitState",
-            backend.contains("addProperty(\"perfJitState\", AppPerformance.jitConfirmedState(appContext))"))
+        assertTrue("compatibility runtime property state remains available",
+            backend.contains("addProperty(\"perfJitState\", JitRef.confirmedState(jitFact))"))
+        assertTrue("the saved intent state remains separate",
+            backend.contains("perfJitPreferenceState") && backend.contains("perfJitIntentState"))
+        assertTrue("process runtime evidence is a separate snapshot field",
+            backend.contains("perfJitRuntimeActivity"))
     }
 }

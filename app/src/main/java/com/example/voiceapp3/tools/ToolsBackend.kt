@@ -156,11 +156,9 @@ enum class Choice(
      * источника истины.
      */
     fun state(): JsonObject {
-        // `getprop dalvik.vm.usejit` is the runtime source of truth for the UI toggle.
-        // This snapshot is built by UiBridge on a background worker, so the read-only shell probe
-        // completes before `perfJitState` is serialized without blocking the main thread.
-        // Keep this request's result locally: a concurrent UI/runtime probe may overwrite the
-        // shared AppPerformance cache before this snapshot reaches the panel.
+        // Keep the three JIT facts separate: saved intent positions the switch, this read-only
+        // getprop result populates property fields, and a cached process-local maps sample is added
+        // below. UiBridge builds this snapshot on a background worker, never on the UI thread.
         val jitFact = AppPerformance.jitRuntimeFact(appContext)
         val o = JsonObject().apply {
         // §Г iter48: неизвестность доходит до UI. Раньше конфликт/нечитаемое значение молча
@@ -244,8 +242,9 @@ enum class Choice(
         val videoFact = AppPerformance.videoRuntimeFactCached()
         addProperty("perfVideoApplied", videoFact?.state ?: "unknown")
         addProperty("perfVideoReason", videoFact?.reason ?: "not_read_yet")
-        /* `perfJit` remains the saved user intent; it is not runtime evidence. */
+        /* Intent, direct property readback, and process-local activity are distinct facts. */
         addProperty("perfJit", AppPerformance.isAutoOptimizeEnabled(appContext))
+        addProperty("perfJitIntentState", get("perfJitPreferenceState")?.asString ?: "unknown")
         addProperty("perfJitRuntime", when (jitFact.value) {
             JitRef.Prop.TRUE -> "true"
             JitRef.Prop.FALSE -> "false"
@@ -253,11 +252,16 @@ enum class Choice(
         })
         addProperty("perfJitRuntimeRaw", jitFact.raw)
         addProperty("perfJitRuntimeReason", jitFact.reason)
-        // Runtime-only state consumed by the UI: serialize this snapshot's exact getprop result,
-        // not a shared cache that another concurrent probe can replace.
+        // Compatibility runtime-property state; the UI toggle is driven by saved user intent above.
         addProperty("perfJitState", JitRef.confirmedState(jitFact))
-        // Compatibility alias for existing diagnostics/consumers.
         addProperty("perfJitConfirmed", JitRef.confirmedState(jitFact))
+        val jitEvidence = AppPerformance.jitProcessEvidenceCached()
+        addProperty("perfJitRuntimeActivity", jitEvidence?.activity ?: "insufficient_evidence")
+        addProperty("perfJitMapsStatus", jitEvidence?.maps?.status ?: "not_read")
+        addProperty("perfJitMapsReason", jitEvidence?.maps?.reason ?: "not_read")
+        addProperty("perfJitEvidencePid", jitEvidence?.pid?.toString() ?: "unknown")
+        addProperty("perfJitEvidenceTimestampMs", jitEvidence?.timestampMs?.toString() ?: "unknown")
+        addProperty("perfJitEvidenceElapsedMs", jitEvidence?.elapsedMs?.toString() ?: "unknown")
         addProperty("unlockSound", LockSound.isUnlockSoundEnabled(appContext))
         addProperty("unlockSoundPath", LockSound.getUnlockSelectedPath(appContext))
         val selectedKeepAlive = AppPerformance.getKeepAliveApps(appContext).distinct()

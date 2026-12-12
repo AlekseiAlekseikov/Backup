@@ -2,7 +2,6 @@ package com.example.voiceapp3.tools
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -39,36 +38,23 @@ class Iter67JitPolicyTest {
     }
 
     @Test
-    fun enabledRequestNeedsAnExecutableJitMapBeforeItIsConfirmed() {
-        assertNull("missing map is unknown, not success or confirmed failure", JitMech.verdictOk(true, true, null))
-        assertEquals(false, JitMech.verdictOk(true, true, false))
-        assertEquals(true, JitMech.verdictOk(true, true, true))
+    fun propertyMatchConfirmsRequestIndependentOfProcessMapSample() {
+        assertEquals(true, JitMech.verdictOk(true, true))
+        assertEquals(false, JitMech.verdictOk(true, false))
+        assertEquals(false, JitMech.verdictOk(false, true))
+        assertEquals(true, JitMech.verdictOk(false, false))
     }
 
     @Test
-    fun pedidoStaysUntilDelayedFactAndMapBothConfirm() {
+    fun matchingPropertyRemovesPedidoEvenWhenNoExecutableMapWasObserved() {
         val prefs = MemoryPrefs().apply { putBool(JitMech.KEY_PEDIDO, true) }
-        val execMaps = "1-2 r-xp 0 0:0 1 /dev/ashmem/dalvik-jit-code-cache"
-        val rwMaps = "1-2 rw-p 0 0:0 1 /dev/ashmem/dalvik-jit-code-cache"
-
-        val noMap = JitMech.verify(prefs, object : JitMech.Shell {
+        val shell = object : JitMech.Shell {
             override fun exec(command: String, timeoutMs: Int) = 0 to "true"
-        }, { null }, {})
-        assertNull("unknown map cannot confirm the request", noMap.ok)
-        assertFalse(noMap.pedidoRemoved)
-        assertTrue(prefs.contains(JitMech.KEY_PEDIDO))
+        }
 
-        val notExecutable = JitMech.verify(prefs, object : JitMech.Shell {
-            override fun exec(command: String, timeoutMs: Int) = 0 to "true"
-        }, { rwMaps }, {})
-        assertFalse(notExecutable.ok == true)
-        assertFalse(notExecutable.pedidoRemoved)
-        assertTrue(prefs.contains(JitMech.KEY_PEDIDO))
-
-        val confirmed = JitMech.verify(prefs, object : JitMech.Shell {
-            override fun exec(command: String, timeoutMs: Int) = 0 to "true"
-        }, { execMaps }, {})
+        val confirmed = JitMech.verify(prefs, shell, {})
         assertEquals(true, confirmed.ok)
+        assertEquals(JitRef.Prop.TRUE, confirmed.propertyFact?.value)
         assertTrue(confirmed.pedidoRemoved)
         assertFalse(prefs.contains(JitMech.KEY_PEDIDO))
     }
@@ -78,7 +64,7 @@ class Iter67JitPolicyTest {
         val prefs = MemoryPrefs().apply { putBool(JitMech.KEY_PEDIDO, false) }
         val result = JitMech.verify(prefs, object : JitMech.Shell {
             override fun exec(command: String, timeoutMs: Int) = 0 to "true"
-        }, { null }, {})
+        }, {})
         assertFalse(result.ok == true)
         assertFalse(result.pedidoRemoved)
         assertTrue(prefs.contains(JitMech.KEY_PEDIDO))

@@ -63,6 +63,7 @@ class JitBootBoundaryTest {
         val ap = code("src/main/java/com/example/voiceapp3/tools/AppPerformance.kt")
         // iter65: persist-свойства JIT больше не читаются (проба — только dalvik.vm.usejit).
         assertFalse("остатки не читаются", ap.contains("PROP_PERSIST_USEJIT"))
-        assertTrue("проба явно read-only", ap.contains("write=none (только чтение: JIT на старте не применяется)"))
+        assertTrue("проба явно read-only", ap.contains("write=none") &&
+            ap.contains("сохранённое намерение не применяется на старте"))
     }
 }

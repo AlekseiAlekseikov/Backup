@@ -10,9 +10,10 @@ import java.io.File
 /** iter65 — сверка `w0/bb` + `w0/r7` проведена через [JitMech.verify]; подсказка «не применилось». */
 class Iter65JitVerifyWiringTest {
 
+    @Suppress("UNUSED_PARAMETER")
     private fun v(pedido: Boolean?, getprop: Boolean?, maps: Boolean?): JitMech.Verify {
-        val ok = if (pedido != null && getprop != null) JitMech.verdictOk(pedido, getprop, maps) else null
-        return JitMech.Verify(getprop, maps, pedido, ok, ok == false && pedido == true, true, null)
+        val ok = if (pedido != null && getprop != null) JitMech.verdictOk(pedido, getprop) else null
+        return JitMech.Verify(getprop, pedido, ok, ok == false && pedido == true, true, null)
     }
 
     @Test
@@ -23,7 +24,8 @@ class Iter65JitVerifyWiringTest {
         assertNull(JitMech.notAppliedHint(v(false, false, null)))
         assertEquals("JIT не применился: dalvik.vm.usejit=false, запрошено true",
             JitMech.notAppliedHint(v(true, false, null)))
-        assertTrue(JitMech.notAppliedHint(v(true, true, false))!!.contains("JIT-кэша"))
+        assertNull("one non-executable map sample is not a global JIT failure",
+            JitMech.notAppliedHint(v(true, true, false)))
     }
 
     private fun code(rel: String): String =
@@ -39,7 +41,8 @@ class Iter65JitVerifyWiringTest {
         assertEquals(1, Regex("JitMechAndroid\\.verify\\(").findAll(b).count())
         assertTrue(b.contains("JitMech.notAppliedHint(v)"))
         assertTrue(ap.contains("JitMech.GETPROP_CMD, JitMech.GETPROP_TIMEOUT_MS"))
-        assertTrue(ap.contains("JitMech.cacheExecutable(JitMechAndroid.selfMaps())"))
+        assertTrue("verification and process-map evidence are separate",
+            b.contains("maps_verdict=not_used") && ap.contains("JitMechAndroid.selfMapsEvidence()"))
         for (old in listOf("JitNet.", "JitOp.", "JitUi.")) assertFalse(old, ap.contains(old))
     }
 

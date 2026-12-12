@@ -5,8 +5,8 @@ package com.example.voiceapp3.tools
  *
  * iter65: механизм клика/возврата/сверки референса CentralEXAuto 3.3.9 вынесен в [JitMech]
  * (Android-адаптеры — [JitMechAndroid]). Здесь остались только:
- *  • факт `getprop dalvik.vm.usejit` для панели ([Prop], [PropFact], [parseProp]) и положение
- *    тумблера по факту ([confirmedState], [switchPosition], [switchUpdate]);
+ *  • tri-state сохранённого намерения ([intentPositionOrNull]) и отдельный факт
+ *    `getprop dalvik.vm.usejit` ([Prop], [PropFact], [parseProp], [confirmedState]);
  *  • интерфейс shell для диагностики ([JitShell]) и read-only диагностика сети/монтирований,
  *    событийные и TTL-снимки ([EventSnapshots], [DiagReport], [DiagRunner], [DiagRequestGate],
  *    [TtlSnapshotFlow], [DiagOnce]) — они ничего не пишут и в клике JIT не участвуют.
@@ -65,17 +65,21 @@ object JitRef {
         }
     }
 
-    /** Состояние для тумблера: `on`/`off` по факту `getprop`, `unknown` — если прочитать нельзя. */
+    /** Read-only system-property fact: `on`/`off`, or `unknown` when it was not proven. */
     fun confirmedState(fact: PropFact?): String = when (fact?.value) {
         Prop.TRUE -> "on"
         Prop.FALSE -> "off"
         null, Prop.UNKNOWN -> "unknown"
     }
 
-    /**
-     * Runtime-only положение тумблера: `on` → true, `off` → false, unknown/неожиданное → null.
-     * `null` специально не подменяется preference, default или last-known значением.
-     */
+    /** Position from persisted user intent, keeping a missing/conflicted preference neutral. */
+    fun intentPositionOrNull(intentState: String?): Boolean? = when (intentState) {
+        "on" -> true
+        "off" -> false
+        else -> null
+    }
+
+    /** Runtime system-property position for legacy/read-only displays; unknown remains null. */
     fun switchPositionOrNull(runtimeState: String?): Boolean? = when (runtimeState) {
         "on" -> true
         "off" -> false

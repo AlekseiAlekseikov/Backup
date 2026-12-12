@@ -198,15 +198,17 @@ class Iter65JitMechTest {
 
     @Test
     fun verdictTable() {
-        // (pedido, getprop, maps) → ok; enabled+unknown maps остаётся неподтверждённым.
+        // Only a direct property match decides the explicit click request.
         val t = listOf(
-            Triple(true, true, true) to true, Triple(true, true, null) to null,
-            Triple(true, true, false) to false, Triple(true, false, true) to false,
-            Triple(true, false, null) to false, Triple(true, false, false) to false,
-            Triple(false, false, true) to true, Triple(false, false, null) to true,
-            Triple(false, false, false) to true, Triple(false, true, true) to false,
-            Triple(false, true, null) to false, Triple(false, true, false) to false)
-        for ((k, ok) in t) assertEquals("$k", ok, JitMech.verdictOk(k.first, k.second, k.third))
+            (true to true) to true,
+            (true to false) to false,
+            (false to false) to true,
+            (false to true) to false,
+        )
+        for ((requestAndProperty, expected) in t) {
+            assertEquals("$requestAndProperty", expected,
+                JitMech.verdictOk(requestAndProperty.first, requestAndProperty.second))
+        }
     }
 
     @Test
@@ -247,6 +249,7 @@ class Iter65JitMechTest {
         JitMech.click(prefs, FakeWifi(null), FakeShell { 0 to "" }, want = false, log = ::log)
         assertEquals("wifi=0", prefs.m["jit_restaurar"])
         assertEquals(false, prefs.m["jit_pedido"])
+        assertEquals(false, prefs.m["perf_auto_otimizar"])
         assertFalse(prefs.contains(JitLearningPolicy.NEXT_ROUND_PREF))
         assertTrue(lines.contains("dalvik.vm.usejit -> false; reiniciando o framework"))
     }
@@ -348,48 +351,53 @@ class Iter65JitMechTest {
     @Test
     fun verifyOkRemovesPedido() {
         val prefs = MemPrefs().apply { m["jit_pedido"] = true }
-        val v = JitMech.verify(prefs, FakeShell { 0 to "true\n" }, { execMaps }, ::log)
+        val v = JitMech.verify(prefs, FakeShell { 0 to "true\n" }, ::log)
         assertEquals(true, v.ok); assertFalse(v.notApplied)
         assertFalse(prefs.contains("jit_pedido"))
-        assertTrue(lines.contains("JIT pedido=true getprop=true code-cache-executavel=true"))
+        assertTrue(lines.any { it.contains("JIT_VERIFY pedido=true property=dalvik.vm.usejit:true") })
     }
 
     @Test
-    fun verifyCacheWithoutExecIsNotApplied() {
+    fun matchingPropertyConfirmsRequestWithoutMapEvidence() {
         val prefs = MemPrefs().apply { m["jit_pedido"] = true }
-        val v = JitMech.verify(prefs, FakeShell { 0 to "true" }, { rwMaps }, ::log)
-        assertEquals(false, v.ok); assertTrue(v.notApplied)
-        assertTrue("negative evidence does not erase the owner's request", prefs.contains("jit_pedido"))
+        val v = JitMech.verify(prefs, FakeShell { 0 to "true" }, ::log)
+        assertEquals(true, v.ok); assertFalse(v.notApplied)
+        assertFalse("the property match clears the click request", prefs.contains("jit_pedido"))
+        assertEquals("true", v.propertyFact?.raw)
     }
 
     @Test
     fun verifyPropNotSetIsNotApplied_offRequestHasNoToast() {
         val on = MemPrefs().apply { m["jit_pedido"] = true }
-        assertTrue(JitMech.verify(on, FakeShell { 0 to "false" }, { null }, ::log).notApplied)
+        assertTrue(JitMech.verify(on, FakeShell { 0 to "false" }, ::log).notApplied)
         val off = MemPrefs().apply { m["jit_pedido"] = false }
-        val v = JitMech.verify(off, FakeShell { 0 to "true" }, { execMaps }, ::log)
+        val v = JitMech.verify(off, FakeShell { 0 to "true" }, ::log)
         assertEquals(false, v.ok); assertFalse("тост только для pedido=true", v.notApplied)
     }
 
     @Test
     fun verifyKeepsPedidoWhenGetpropUnreadOrClickInFlight() {
         val prefs = MemPrefs().apply { m["jit_pedido"] = true }
-        val v = JitMech.verify(prefs, FakeShell { 1 to "ERR_ADB_TIMEOUT" }, { execMaps }, ::log)
+        val v = JitMech.verify(prefs, FakeShell { 1 to "ERR_ADB_TIMEOUT" }, ::log)
         assertEquals("getprop_unread", v.skipped); assertTrue(prefs.contains("jit_pedido"))
 
         val entered = CountDownLatch(1); val release = CountDownLatch(1)
         val slow = FakeShell { entered.countDown(); release.await(5, TimeUnit.SECONDS); 0 to "" }
         val t = Thread { JitMech.click(MemPrefs(), FakeWifi(true), slow, true, ::log) }.apply { start() }
         assertTrue(entered.await(5, TimeUnit.SECONDS))
-        val v2 = JitMech.verify(prefs, FakeShell { 0 to "false" }, { null }, ::log)
+        val v2 = JitMech.verify(prefs, FakeShell { 0 to "false" }, ::log)
         release.countDown(); t.join(5_000)
         assertEquals("click_in_flight", v2.skipped); assertTrue(prefs.contains("jit_pedido"))
     }
 
     @Test
-    fun verifyWithoutPedidoOnlyReportsFact() {
+    fun noPedidoSkipsPropertyCommandAndMapRead() {
         val prefs = MemPrefs()
-        val v = JitMech.verify(prefs, FakeShell { 0 to "true" }, { execMaps }, ::log)
-        assertEquals(true, v.getprop); assertEquals("no_pedido", v.skipped); assertTrue(lines.isEmpty())
+        val shell = FakeShell { 0 to "true" }
+        val v = JitMech.verify(prefs, shell, ::log)
+        assertNull(v.getprop)
+        assertEquals("no_pedido", v.skipped)
+        assertTrue("no property command is sent without a click request", shell.calls.isEmpty())
+        assertTrue(lines.any { it.contains("JIT_VERIFY skipped reason=no_pedido") })
     }
 }

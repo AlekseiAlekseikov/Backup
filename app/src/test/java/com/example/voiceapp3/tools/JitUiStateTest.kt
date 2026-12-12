@@ -8,48 +8,45 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
-/**
- * Настоящий тумблер JIT и его связывание с фактом `getprop`.
- *
- * Референс (`w0/r7`): `toggle.setActive(getprop)` — положение берётся из ФАКТА, а не из preference;
- * текст — `master_perf_jit_on/off`. ОТЛИЧИЕ (по требованию владельца): при нечитаемом `getprop`
- * показывается «состояние неизвестно», а не ложное «выключено».
- *
- * Логика фактического положения вынесена в трёхзначный [JitRef.switchPositionOrNull], поэтому
- * `unknown` остаётся нейтральным, а не превращается в preference/default. В самой панели отдельно
- * проверяется, что программное обновление НЕ вызывает обработчик пользовательского клика.
- */
+/** Regression coverage for the JIT user-intent toggle and separate read-only property/activity facts. */
 class JitUiStateTest {
 
     private fun code(rel: String): String =
         listOf(File(rel), File("app/$rel")).first { it.isFile }.readText()
 
-    private fun runtimePosition(confirmed: String): Boolean? {
+    private fun intentPosition(intent: String): Boolean? {
+        val method = JitRef::class.java.methods.firstOrNull {
+            it.name == "intentPositionOrNull" && it.parameterCount == 1
+        }
+        assertNotNull("saved JIT intent is explicitly three-valued", method)
+        return method!!.invoke(JitRef, intent) as Boolean?
+    }
+
+    private fun runtimePosition(propertyState: String): Boolean? {
         val method = JitRef::class.java.methods.firstOrNull {
             it.name == "switchPositionOrNull" && it.parameterCount == 1
         }
-        assertNotNull("JIT runtime position is explicitly three-valued", method)
-        return method!!.invoke(JitRef, confirmed) as Boolean?
+        assertNotNull("property state is explicitly three-valued", method)
+        return method!!.invoke(JitRef, propertyState) as Boolean?
     }
 
     @Test
-    fun confirmedOnWinsOverPreferenceOff() {
-        // `getprop=true`, preference=false ⇒ тумблер включён (раньше был выключен — это и был баг).
-        assertEquals(true, runtimePosition("on"))
-        assertEquals("программное обновление переставляет тумблер",
-            true, JitRef.switchUpdate(false, "on"))
-    }
-
-    @Test
-    fun confirmedOffWinsOverPreferenceOn() {
+    fun savedOnIntentStaysOnWhenReadOnlyPropertyIsFalse() {
+        assertEquals(true, intentPosition("on"))
+        assertEquals("actual property can disagree without moving the toggle", true, intentPosition("on"))
         assertEquals(false, runtimePosition("off"))
-        assertEquals(false, JitRef.switchUpdate(true, "off"))
+    }
+
+    @Test
+    fun savedOffIntentStaysOffWhenReadOnlyPropertyIsTrue() {
+        assertEquals(false, intentPosition("off"))
+        assertEquals(true, runtimePosition("on"))
     }
 
     @Test
     fun unknownHasNoPositionAndSaysUnknown() {
-        assertNull("неизвестное — нейтральное состояние, не preference/default",
-            runtimePosition("unknown"))
+        assertNull("unknown saved intent stays neutral", intentPosition("unknown"))
+        assertNull("unknown property readback stays neutral", runtimePosition("unknown"))
         assertNull("неизвестное не переставляется программно", JitRef.switchUpdate(true, "unknown"))
         assertNull(JitRef.switchUpdate(false, "unknown"))
         assertEquals("unknown", JitRef.confirmedState(null))
@@ -64,38 +61,38 @@ class JitUiStateTest {
     }
 
     @Test
-    fun panelProgrammaticUpdateDoesNotFireClickListener() {
+    fun panelPositionsToggleFromSavedIntentAndNeverFromPropertyReadback() {
         val panel = code("src/main/java/com/example/voiceapp3/ui/ToolsPanel.kt")
-        val fn = panel.substring(panel.indexOf("private fun applyJitFact"), panel.indexOf("private fun jitRuntimeLineText"))
-        assertTrue("слушатель снимается перед программной установкой",
-            fn.contains("setOnCheckedChangeListener(null)"))
-        assertTrue("и возвращается после", fn.contains("setOnCheckedChangeListener { _, checked -> listener(checked) }"))
-        assertFalse("программное обновление не пишет настройку", fn.contains("addProperty(key"))
-        assertFalse(fn.contains("send(\"settings.change\""))
-        // Положение JIT строится только из runtime getprop-факта. При `unknown` оно `null`:
-        // UI показывает нейтральное выключенное/disabled-положение, без preference/default/last-known.
-        assertTrue("позиция строится только из runtime-факта",
-            panel.contains("JitRef.switchPositionOrNull(jitConfirmed ?: \"unknown\")"))
-        assertFalse("unknown не падает обратно на preference/last-known/default",
-            panel.contains("JitRef.switchPosition(jitConfirmed ?: \"unknown\", lastKnown ?: raw ?: def)"))
-        assertTrue("unknown не выдаётся за активное бинарное положение",
-            panel.contains("jitPosition != null || pend != null"))
-        assertTrue(panel.contains("val raw = boolState(key)"))
-        assertTrue(panel.contains("состояние ещё не прочитано"))
-        assertTrue("подпись про неизвестное состояние есть",
-            panel.contains("состояние неизвестно"))
+        val start = panel.indexOf("private fun addToggle(")
+        val end = panel.indexOf("private fun addAppliedNote(", start)
+        assertTrue("addToggle body found", start >= 0 && end > start)
+        val toggle = panel.substring(start, end)
+        assertTrue(toggle.contains("strState(\"perfJitPreferenceState\")"))
+        assertTrue(toggle.contains("JitRef.intentPositionOrNull(jitIntent ?: \"unknown\")"))
+        assertFalse(toggle.contains("JitRef.switchPositionOrNull"))
+        assertTrue("unknown intent stays neutral and disabled unless click is pending",
+            toggle.contains("jitPosition ?: false") && toggle.contains("jitPosition != null || pend != null"))
+        assertTrue(toggle.contains("val raw = boolState(key)"))
+        assertTrue(toggle.contains("намерение неизвестно"))
+
+        val line = panel.substring(panel.indexOf("private fun addJitRuntimeLine"),
+            panel.indexOf("private fun addText(", panel.indexOf("private fun addJitRuntimeLine")))
+        assertTrue("property response refreshes diagnostics only", line.contains("jitRuntimeView?.text = jitRuntimeLineText(fresh, gen0)"))
+        assertFalse("property response never moves the saved-intent toggle", line.contains("isChecked"))
+        assertFalse("property response never posts a preference write", line.contains("settings.change"))
     }
 
     @Test
-    fun panelRunsVerificationOnOpenAndUpdatesBothWidgets() {
+    fun panelRunsVerificationOnOpenAndUpdatesDiagnosticLineOnly() {
         val panel = code("src/main/java/com/example/voiceapp3/ui/ToolsPanel.kt")
-        assertTrue("сверка при открытии панели", panel.contains("AppPerformance.verifyJitOnly(activity)"))
-        assertTrue("после ответа обновляется строка",
-            panel.contains("view.text = jitRuntimeLineText(fresh, gen0)"))
-        assertTrue("устаревший ответ (поколение сменилось) не применяется",
-            panel.contains("JIT_UI stale_fact skipped generation_changed"))
-        assertTrue("и тумблер", panel.contains("applyJitFact(fresh)"))
-        assertFalse("новых кнопок JIT нет",
+        assertTrue("verification is invoked from the panel", panel.contains("AppPerformance.verifyJitOnly(activity)"))
+        assertTrue("property refresh updates the read-only line",
+            panel.contains("jitRuntimeView?.text = jitRuntimeLineText(fresh, gen0)"))
+        assertTrue("late property data is discarded after an explicit click",
+            panel.contains("JIT_UI stale_diagnostic skipped generation_changed"))
+        assertFalse("readback does not reposition the user-intent toggle", panel.contains("applyJitFact(fresh)"))
+        assertTrue("runtime evidence text is explicit", panel.contains("runtime activity:"))
+        assertFalse("new JIT buttons are not introduced",
             panel.contains("addButton(\"JIT") || panel.contains("text = \"JIT"))
     }
 
@@ -120,6 +117,12 @@ class JitUiStateTest {
             runtimeRead >= 0 && runtimeState > runtimeRead)
         assertTrue("saved intent remains a separate compatibility property",
             backend.contains("addProperty(\"perfJit\", AppPerformance.isAutoOptimizeEnabled(appContext))"))
+        assertTrue("saved intent certainty is exported separately",
+            backend.contains("addProperty(\"perfJitIntentState\""))
+        assertTrue("process-local runtime activity is exported separately",
+            backend.contains("addProperty(\"perfJitRuntimeActivity\""))
+        assertTrue("maps/OAT evidence carries its own sample identity",
+            backend.contains("perfJitEvidencePid") && backend.contains("perfJitEvidenceTimestampMs"))
         assertTrue("snapshot keeps the exact fact returned by its own getprop read",
             backend.contains("val jitFact = AppPerformance.jitRuntimeFact(appContext)"))
         assertTrue("runtime state is derived from that local fact, not the shared cache",

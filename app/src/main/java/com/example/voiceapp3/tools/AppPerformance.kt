@@ -74,6 +74,15 @@ object AppPerformance {
         return Prefs2.getBoolean(context, PREF_PERF_AUTO_OPTIMIZE, false)
     }
 
+    /** Saved user intent as a tri-state; preference read errors/conflicts are not silently OFF. */
+    fun jitIntentState(context: Context): String = when (
+        val resolved = Prefs2.readBoolean(context.applicationContext, PREF_PERF_AUTO_OPTIMIZE)
+    ) {
+        is Toggles45.Resolved.Value -> if (resolved.v) "on" else "off"
+        Toggles45.Resolved.Deleted -> "off"
+        Toggles45.Resolved.Conflict, Toggles45.Resolved.Unknown -> "unknown"
+    }
+
     fun isVideo60FpsEnabled(context: Context): Boolean {
         return Prefs2.getBoolean(context, PREF_PERF_VIDEO, false)
     }
@@ -894,18 +903,36 @@ object AppPerformance {
     }
 
     private fun readJitLearningRuntime(): JitLearningPolicy.RuntimeState? {
-        val command = "echo JIT=\$(getprop dalvik.vm.usejit); " +
-            "echo PROFILES=\$(getprop dalvik.vm.usejitprofiles)"
-        val (rc, output) = runCatching { AdbClient.execute(command, 5_000) }
-            .getOrElse { -1 to "" }
-        if (rc != 0) {
-            AppLog.w(TAG, "JIT_AUTO_ROUND runtime_read_failed rc=$rc")
+        if (JitMech.busy()) {
+            AppLog.i(TAG, "JIT_AUTO_ROUND runtime_read_skipped reason=click_in_flight write=none")
             return null
         }
-        val state = JitLearningPolicy.parseRuntimeState(output)
-        AppLog.i(TAG, "JIT_AUTO_ROUND runtime usejit=${state?.useJit ?: "unknown"} " +
-            "profiles=${state?.useJitProfiles ?: "unknown"}")
-        return state
+        if (!JitEvidenceGate.tryAcquire()) {
+            AppLog.i(TAG, "JIT_AUTO_ROUND runtime_read_skipped reason=read_in_flight write=none")
+            return null
+        }
+        val readStarted = android.os.SystemClock.elapsedRealtime()
+        return try {
+            if (JitMech.busy()) {
+                AppLog.i(TAG, "JIT_AUTO_ROUND runtime_read_skipped reason=click_in_flight write=none")
+                return null
+            }
+            val command = "echo JIT=\$(getprop dalvik.vm.usejit); " +
+                "echo PROFILES=\$(getprop dalvik.vm.usejitprofiles)"
+            val (rc, output) = runCatching { AdbClient.execute(command, 5_000) }
+                .getOrElse { -1 to "" }
+            val readMs = android.os.SystemClock.elapsedRealtime() - readStarted
+            if (rc != 0) {
+                AppLog.w(TAG, "JIT_AUTO_ROUND runtime_read_failed rc=$rc read_ms=$readMs write=none")
+                return null
+            }
+            val state = JitLearningPolicy.parseRuntimeState(output)
+            AppLog.i(TAG, "JIT_AUTO_ROUND runtime usejit=${state?.useJit ?: "unknown"} " +
+                "profiles=${state?.useJitProfiles ?: "unknown"} read_ms=$readMs write=none")
+            state
+        } finally {
+            JitEvidenceGate.release()
+        }
     }
 
     private fun readMemAvailableKb(): Long? {
@@ -1091,10 +1118,12 @@ object AppPerformance {
             elapsedMs = sampledElapsedMs,
             readMs = sampledElapsedMs - readStartedAt,
         )
-        val pref = if (isAutoOptimizeEnabled(context)) "on" else "off"
-        AppLog.i(TAG, "JIT_BOOT runtime=${fact.raw.ifEmpty { "empty" }} rc=${fact.rc} " +
-            "value=${jitRuntimeValue(fact.value)} reason=${fact.reason} timestamp_ms=$sampledAtMs pref=$pref " +
-            "write=none (только чтение: JIT на старте не применяется)")
+        val intent = jitIntentState(context)
+        AppLog.i(TAG, "JIT_BOOT desired=$intent property=dalvik.vm.usejit " +
+            "property_raw=${fact.raw.ifEmpty { "empty" }} rc=${fact.rc} " +
+            "property_value=${jitRuntimeValue(fact.value)} reason=${fact.reason} timestamp_ms=$sampledAtMs " +
+            "pid=${android.os.Process.myPid()} write=none " +
+            "(только чтение: сохранённое намерение не применяется на старте)")
         // iter66: одно неудачное чтение (таймаут канала ADB при загрузке/после рестарта фреймворка)
         // больше не оставляет тумблер в «состояние неизвестно» до следующего открытия панели.
         if (fact.value == JitRef.Prop.UNKNOWN) scheduleJitFactRetry(context.applicationContext)
@@ -1106,7 +1135,7 @@ object AppPerformance {
         // только ФИКСИРУЕТСЯ строкой: не применяем, не удаляем, значений на устройстве не меняем.
         runCatching { reportLegacyAvasSnapshot(context.applicationContext) }
         runCatching {
-            logJitArtifactDiagnostics(context.applicationContext, source = "boot", runtimeRaw = fact.raw)
+            logJitArtifactDiagnostics(context.applicationContext, source = "boot")
         }
     }
 
@@ -1167,7 +1196,7 @@ object AppPerformance {
                 startedFrom = startedFrom,
             )
             runCatching {
-                logJitArtifactDiagnostics(app, source = "periodic", runtimeRaw = fact.raw, cycle = cycle)
+                logJitArtifactDiagnostics(app, source = "periodic", cycle = cycle)
             }.onFailure { t ->
                 AppLog.w(TAG, "JIT_ARTIFACTS source=periodic cycle=$cycle reason=diagnostic_exception " +
                     "error=${t.javaClass.simpleName}")
@@ -1234,9 +1263,11 @@ object AppPerformance {
 /** Одна проба за процесс: строка ровно одна, без спама на каждый тик. */
     private val jitProbeDone = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    /** Кэш факта `getprop dalvik.vm.usejit` для UI (обновляется только в фоне). */
+    /** Read-only system-property fact cache; it is never the saved user intent. */
     @Volatile private var LAST_JIT_FACT: JitRef.PropFact? = null
     @Volatile private var lastJitFactAt: Long = 0L
+    private val LAST_JIT_PROCESS_EVIDENCE =
+        java.util.concurrent.atomic.AtomicReference<JitArtifactDiagnostics.ProcessEvidence?>(null)
 
     /** После click-chain ждём возврата Wi-Fi/ADB: Wi-Fi restore выполняется примерно через 15 с. */
     internal const val JIT_VERIFY_INITIAL_DELAY_MS = 20_000L
@@ -1314,48 +1345,73 @@ object AppPerformance {
     }
 
     /**
-     * Факт `getprop dalvik.vm.usejit` (блокирующее чтение — только из фонового потока!).
-     * Результат кэшируется в [LAST_JIT_FACT] для UI: панель не должна ходить в shell из main.
+     * Read-only `getprop dalvik.vm.usejit` (background callers only). The shell call is time-bounded
+     * and single-flight with other JIT property/maps evidence reads; contention is `unknown`, not OFF.
      */
     fun jitRuntimeFact(context: Context): JitRef.PropFact {
-        // iter65: `H1(8000, "getprop dalvik.vm.usejit")` референса — одна команда, без ожиданий.
-        val fact = runCatching {
-            val (rc, out) = JitMechAndroid.AndroidShell.exec(JitMech.GETPROP_CMD, JitMech.GETPROP_TIMEOUT_MS)
-            JitRef.parseProp(rc, out)
-        }.getOrDefault(JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "exception"))
+        val readStartedElapsed = android.os.SystemClock.elapsedRealtime()
+        val fact = when {
+            JitMech.busy() -> JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "click_in_flight")
+            !JitEvidenceGate.tryAcquire() -> JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "read_in_flight")
+            else -> try {
+                if (JitMech.busy()) {
+                    JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "click_in_flight")
+                } else {
+                    val (rc, out) = JitMechAndroid.AndroidShell.exec(
+                        JitMech.GETPROP_CMD,
+                        JitMech.GETPROP_TIMEOUT_MS,
+                    )
+                    JitRef.parseProp(rc, out)
+                }
+            } catch (t: Throwable) {
+                JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "exception_${t.javaClass.simpleName}")
+            } finally {
+                JitEvidenceGate.release()
+            }
+        }
         LAST_JIT_FACT = fact
         lastJitFactAt = System.currentTimeMillis()
+        if (fact.value == JitRef.Prop.UNKNOWN) {
+            AppLog.i(TAG, "JIT_RUNTIME_READ property=dalvik.vm.usejit pid=${android.os.Process.myPid()} " +
+                "read_ms=${android.os.SystemClock.elapsedRealtime() - readStartedElapsed} " +
+                "rc=${fact.rc} value=unknown reason=${fact.reason} write=none")
+        }
         return fact
     }
 
-    /** Последний прочитанный факт (или `null`, если ещё не читали). Для UI — без shell-вызовов. */
+    /** Latest read-only system-property fact (or `null` before the first read). */
     fun jitRuntimeFactCached(): JitRef.PropFact? = LAST_JIT_FACT
 
-    /**
-     * Подтверждённое состояние для ТУМБЛЕРА: `on` / `off` / `unknown`.
-     *
-     * ЧЕСТНОЕ ПРАВИЛО (REVIEW 3-го захода, п.5): `off` нельзя показывать по одному preference и
-     * нельзя выводить из «не прочитали». Поэтому:
-     *  • `getprop` прочитан и `true` ⇒ `on` (как `toggle.setActive(getprop)` в `w0/r7`);
-     *  • `getprop` прочитан и `false` ⇒ `off`;
-     *  • прочитать нельзя или ещё не читали ⇒ `unknown` («состояние неизвестно»).
-     *
-     * Референс в последнем случае показывает «выключено» (любая строка кроме `true` — `false`).
-     * Это отличие сделано по требованию владельца: неизвестное не выдаётся за факт.
-     *
-     * Значение читается из кэша: shell из UI-потока не вызывается.
-     */
+    /** Latest process-local maps/OAT evidence; it is not a global JIT on/off verdict. */
+    internal fun jitProcessEvidenceCached(): JitArtifactDiagnostics.ProcessEvidence? = LAST_JIT_PROCESS_EVIDENCE.get()
+
+    /** Read-only property fact (`on`/`off`/`unknown`), explicitly not the saved-intent toggle state. */
     fun jitConfirmedState(context: Context): String = JitRef.confirmedState(LAST_JIT_FACT)
 
-    /**
-     * iter67 §D — исполняемый JIT-кэш в карте ЭТОГО процесса (как `w0/j5.d`).
-     *
-     * Читается только из фонового потока: `/proc/self/maps` — файл, а панель не должна ходить в
-     * файловую систему с main-потока. `null` — прочитать/разобрать не удалось (это НЕ «кэша нет»).
-     */
-    fun jitCodeCacheExecutable(): Boolean? = runCatching {
-        JitMech.cacheExecutable(JitMechAndroid.selfMaps())
-    }.getOrNull()
+    /** Bounded single-flight maps sample for this process; unknown/partial evidence stays unknown. */
+    fun jitCodeCacheExecutable(): Boolean? {
+        if (JitMech.busy()) {
+            AppLog.i(TAG, "JIT_MAPS skipped reason=click_in_flight write=none")
+            return null
+        }
+        if (!JitEvidenceGate.tryAcquire()) {
+            AppLog.i(TAG, "JIT_MAPS skipped reason=read_in_flight write=none")
+            return null
+        }
+        return try {
+            val maps = JitMechAndroid.selfMapsEvidence()
+            AppLog.i(TAG, "JIT_MAPS pid=${android.os.Process.myPid()} status=${maps.status} " +
+                "reason=${maps.reason} exec_sample=${maps.jitCacheExecutable ?: "unknown"} " +
+                "runtime_activity=${JitArtifactDiagnostics.runtimeActivity(maps)} write=none")
+            maps.jitCacheExecutable
+        } catch (t: Exception) {
+            AppLog.i(TAG, "JIT_MAPS pid=${android.os.Process.myPid()} status=unreadable " +
+                "reason=${t.javaClass.simpleName} runtime_activity=insufficient_evidence write=none")
+            null
+        } finally {
+            JitEvidenceGate.release()
+        }
+    }
 
     private fun jitRuntimeValue(value: JitRef.Prop): String = when (value) {
         JitRef.Prop.TRUE -> "true"
@@ -1382,56 +1438,90 @@ object AppPerformance {
             .replace("\"", "\\\"")
         AppLog.i(
             TAG,
-            "JIT_RUNTIME_FACT source=$source$cycleField$startedFromField timestamp_ms=$timestampMs " +
-                "elapsed_ms=$elapsedMs read_ms=$readMs rc=${fact.rc} raw=\"$raw\" " +
-                "value=${jitRuntimeValue(fact.value)} reason=${fact.reason} write=none",
+            "JIT_RUNTIME_FACT source=$source$cycleField$startedFromField property=dalvik.vm.usejit " +
+                "pid=${android.os.Process.myPid()} timestamp_ms=$timestampMs elapsed_ms=$elapsedMs " +
+                "read_ms=$readMs rc=${fact.rc} raw=\"$raw\" " +
+                "property_value=${jitRuntimeValue(fact.value)} reason=${fact.reason} write=none",
         )
     }
 
-    /** Read-only snapshot; AOT files are deliberately reported separately from runtime JIT maps. */
+    /** Bounded, serialized, read-only maps/OAT sample; AOT and process activity stay separate. */
     private fun logJitArtifactDiagnostics(
         context: Context,
         source: String,
-        runtimeRaw: String?,
         cycle: Long? = null,
     ) {
-        val maps = runCatching {
-            JitArtifactDiagnostics.inspectMaps(JitMechAndroid.selfMaps())
-        }.getOrElse { JitArtifactDiagnostics.inspectMaps(null) }
-        val oatDirectory = runCatching {
-            JitArtifactDiagnostics.oatArm64Directory(context.applicationInfo.sourceDir)
-        }.getOrNull()
-        val oat = runCatching { JitArtifactDiagnostics.inspectOatArm64(oatDirectory) }
-            .getOrElse { JitArtifactDiagnostics.inspectOatArm64(null) }
-        val rawRuntime = runtimeRaw?.trim()?.lowercase()
-        val runtime = when (rawRuntime) {
-            null -> "unknown"
-            "" -> "empty"
-            "true" -> "true"
-            "false" -> "false"
-            "unknown" -> "unknown"
-            else -> "unexpected"
-        }
-        fun count(value: Int?): String = value?.toString() ?: "unknown"
-        val bytes = oat.totalBytes?.toString() ?: "unknown"
+        val pid = android.os.Process.myPid()
         val cycleField = cycle?.let { " cycle=$it" }.orEmpty()
-        val oatPath = oatDirectory?.absolutePath ?: "unknown"
+        val timestampMs = System.currentTimeMillis()
+        if (JitMech.busy()) {
+            AppLog.i(TAG, "JIT_ARTIFACTS source=$source$cycleField pid=$pid timestamp_ms=$timestampMs " +
+                "status=skipped reason=click_in_flight write=none")
+            return
+        }
+        if (!JitEvidenceGate.tryAcquire()) {
+            AppLog.i(TAG, "JIT_ARTIFACTS source=$source$cycleField pid=$pid timestamp_ms=$timestampMs " +
+                "status=skipped reason=read_in_flight write=none")
+            return
+        }
+
+        val readStartedElapsed = android.os.SystemClock.elapsedRealtime()
+        val evidence = try {
+            val maps = runCatching { JitMechAndroid.selfMapsEvidence() }
+                .getOrElse { t ->
+                    JitArtifactDiagnostics.inspectMaps(
+                        rawMaps = null,
+                        readStatus = "unreadable",
+                        readReason = "read_error_${t.javaClass.simpleName}",
+                    )
+                }
+            val oatDirectory = runCatching {
+                JitArtifactDiagnostics.oatArm64Directory(context.applicationInfo.sourceDir)
+            }.getOrNull()
+            val oat = runCatching { JitArtifactDiagnostics.inspectOatArm64(oatDirectory) }
+                .getOrElse { JitArtifactDiagnostics.inspectOatArm64(null) }
+            val sampledElapsedMs = android.os.SystemClock.elapsedRealtime()
+            JitArtifactDiagnostics.ProcessEvidence(
+                pid = pid,
+                timestampMs = System.currentTimeMillis(),
+                elapsedMs = sampledElapsedMs,
+                maps = maps,
+                oat = oat,
+            ).also { LAST_JIT_PROCESS_EVIDENCE.set(it) }
+        } finally {
+            JitEvidenceGate.release()
+        }
+        val readMs = evidence.elapsedMs - readStartedElapsed
+        val maps = evidence.maps
+        val oat = evidence.oat
+        fun count(value: Int?): String = value?.toString() ?: "unknown"
+        val oatBytes = oat.totalBytes?.toString() ?: "unknown"
+        val oatPath = runCatching {
+            JitArtifactDiagnostics.oatArm64Directory(context.applicationInfo.sourceDir)?.absolutePath
+        }.getOrNull() ?: "unknown"
+        val mapSamples = maps.jitCacheMapSamples.joinToString(";").ifEmpty { "none" }
 
         AppLog.i(
             TAG,
-            "JIT_ARTIFACTS source=$source$cycleField timestamp_ms=${System.currentTimeMillis()} runtime=$runtime " +
-                "maps_path=/proc/self/maps maps=${maps.status} " +
+            "JIT_ARTIFACTS source=$source$cycleField pid=${evidence.pid} " +
+                "timestamp_ms=${evidence.timestampMs} elapsed_ms=${evidence.elapsedMs} read_ms=$readMs " +
+                "maps_path=/proc/${evidence.pid}/maps maps_status=${maps.status} " +
+                "maps_reason=${maps.reason} maps_bytes=${count(maps.bytesRead)} " +
+                "maps_truncated=${maps.truncated} " +
                 "dalvik_cache_path=/data/dalvik-cache/ dalvik_cache_maps=${count(maps.dalvikCacheMappings)} " +
                 "oat_arm64_path=$oatPath oat_arm64_maps=${count(maps.oatArm64Mappings)} " +
                 "ashmem_path=/dev/ashmem ashmem_maps=${count(maps.ashmemMappings)} " +
                 "jit_cache_maps=${count(maps.jitCacheMappings)} " +
-                "jit_cache_exec_maps=${count(maps.jitCacheExecutableMappings)} " +
-                "jit_cache_exec=${maps.jitCacheExecutable?.toString() ?: "unknown"} " +
-                "jit_cache_ashmem_maps=${count(maps.jitCacheAshmemMappings)} " +
+                "jit_cache_exec_maps_observed=${count(maps.jitCacheExecutableMappings)} " +
+                "jit_cache_exec_sample=${maps.jitCacheExecutable?.toString() ?: "unknown"} " +
+                "jit_cache_map_samples=$mapSamples jit_cache_ashmem_maps=${count(maps.jitCacheAshmemMappings)} " +
                 "jit_cache_memfd_maps=${count(maps.jitCacheMemfdMappings)} " +
-                "oat_arm64_status=${oat.status} odex=${count(oat.odexFiles)} " +
-                "vdex=${count(oat.vdexFiles)} oat=${count(oat.oatFiles)} art=${count(oat.artFiles)} " +
-                "oat_bytes=$bytes note=aot_artifacts_do_not_prove_runtime_jit",
+                "runtime_activity=${evidence.activity} " +
+                "oat_arm64_status=${oat.status} oat_reason=${oat.reason} " +
+                "oat_entries=${count(oat.entriesScanned)} oat_truncated=${oat.truncated} " +
+                "odex=${count(oat.odexFiles)} vdex=${count(oat.vdexFiles)} " +
+                "oat=${count(oat.oatFiles)} art=${count(oat.artFiles)} oat_bytes=$oatBytes " +
+                "property_verdict_from_maps=no write=none note=aot_artifacts_do_not_prove_runtime_jit",
         )
     }
 
@@ -1553,7 +1643,7 @@ object AppPerformance {
                 expected = "рестарт фреймворка; после него JIT pedido=… getprop=… (w0/bb + w0/r7)",
                 actual = when {
                     click == null -> "клик не выполнен (исключение, см. лог)"
-                    !sent -> "предыдущий клик ещё выполняется → вторая цепочка не запущена"
+                    !sent -> "цепочка не отправлена: ${click.refused ?: "unknown"}"
                     else -> "цепочка вернулась rc=${click.rc}: рестарт фреймворка не произошёл " +
                         "(или ещё не дошёл); restaurar=${click.restaurar} prefs=${if (click.prefsOk) "ok" else "partial"}"
                 },
@@ -1568,21 +1658,9 @@ object AppPerformance {
     // ═══════════ JIT_ZYGOTE_END ═══════════
 
     /**
-     * Сверка `w0/bb` + `w0/r7` (getprop + права JIT-кэша в `/proc/self/maps` + `jit_pedido`).
-     *
-     * Это **НЕ read-only**, когда намерение есть: как и `r7`, сверка УДАЛЯЕТ `jit_pedido`
-     * (`remove(...).apply()`) при подтверждённом `true/false`. Честный лог пишет
-     * `write=remove(...)`/`write=none` по факту.
-     *
-     * Результат-предупреждение теперь доходит до существующей строки панели: [jitVerifyHintCached]
-     * (без новой кнопки и без красного текста). Неизвестность предупреждением НЕ считается.
-     *
-     * Вызывается: (а) при открытии панели инструментов — как настройки в референсе (`S0` → `bb`);
-     * (б) в watchdog раз в 5 тиков, и только если в префах есть `jit_pedido`
-     * ([JitMechAndroid.hasPedido], локальная проверка без shell). Пока наш клик в полёте, сверка
-     * ядром пропускается (`click_in_flight`) — иначе она удалила бы только что записанное намерение.
-     *
-     * @return `true`, если сверка действительно выполнялась (было что сверять).
+     * Read-only confirmation of an explicit `jit_pedido`, plus a separate process-local maps/OAT
+     * sample. With no pedido it sends no getprop command. A single absent/non-executable map cannot
+     * mark system JIT OFF or override the direct property fact.
      */
     fun verifyJitOnly(context: Context): Boolean {
         val app = context.applicationContext
@@ -1592,21 +1670,18 @@ object AppPerformance {
             return false
         }
         val v = runCatching { JitMechAndroid.verify(app) }.getOrNull() ?: return false
-        // Прочитанный факт сразу идёт в кэш тумблера (`setActive(getprop)` в `w0/r7`).
-        v.getprop?.let { on ->
-            LAST_JIT_FACT = JitRef.PropFact(if (on) JitRef.Prop.TRUE else JitRef.Prop.FALSE, on.toString(), 0, "ok")
+        v.propertyFact?.let { fact ->
+            LAST_JIT_FACT = fact
             lastJitFactAt = System.currentTimeMillis()
         }
-        runCatching {
-            logJitArtifactDiagnostics(app, source = "verify", runtimeRaw = v.getprop?.toString())
-        }
+        runCatching { logJitArtifactDiagnostics(app, source = "verify") }
         if (v.skipped != null) return false
         val gen = jitGeneration.get()
         val hint = JitMech.notAppliedHint(v)
         LAST_JIT_HINT.set(Hint(hint, gen))
         AppLog.i(TAG, "JIT_PROBE ok=${v.ok} not_applied=${v.notApplied} pedido=${v.pedido} " +
-            "getprop=${v.getprop} maps=${v.maps} pedido_removed=${v.pedidoRemoved} " +
-            "generation=$gen ui_hint=${hint ?: "none"}")
+            "property=dalvik.vm.usejit:${v.getprop ?: "unknown"} maps_verdict=not_used " +
+            "pedido_removed=${v.pedidoRemoved} generation=$gen ui_hint=${hint ?: "none"}")
         return true
     }
 
