@@ -342,7 +342,7 @@ object JitMech {
             }
             val restartRequested = output.contains("JIT_RESTART_REQUEST target=zygote status=sent")
             val restartSkipped = output.contains("JIT_RESTART_REQUEST target=zygote status=skipped")
-            val restartMatch = Regex("(?m)^JIT_RESTART_RESULT rc=(-?\d+) output=(.*)$")
+            val restartMatch = Regex("(?m)^JIT_RESTART_RESULT rc=(-?\\d+) output=(.*)$")
                 .find(output.lineSequence().map { it.trim() }.joinToString("\n"))
             val restartRc = restartMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
             val restartOutput = restartMatch?.groupValues?.getOrNull(2)

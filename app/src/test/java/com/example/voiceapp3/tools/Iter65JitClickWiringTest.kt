@@ -36,7 +36,10 @@ class Iter65JitClickWiringTest {
     fun setAutoOptimizeAppliesOnceAndWritesNoPrefsItself() {
         val b = body(ap, "setAutoOptimize")
         assertEquals(1, Regex("jitApplyWithZygote\\(").findAll(b).count())
-        assertFalse("префы пишет JitMech.click", b.contains("edit()") || b.contains("Prefs2."))
+        assertFalse("AppPerformance setter must not write preferences directly",
+            b.contains("edit()") || b.contains("Prefs2.put"))
+        assertTrue("saved intent may be read back before the explicit click chain",
+            b.contains("jitIntentState(app)"))
         assertFalse("нет persist-свойств", b.contains("persist."))
     }
 

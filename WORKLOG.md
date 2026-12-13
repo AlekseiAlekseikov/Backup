@@ -6,8 +6,11 @@
 (`Implement guarded JIT apply and profile rounds`), отправленный в `fix/v2`.
 Добавлены explicit JIT ON re-apply, gated click-chain readbacks и guarded/serialized auto/manual
 `speed-profile` runner. `git diff --check` и описанные shell/source harness проверки прошли.
-Kotlin/Gradle-тесты заблокированы Java 11 (Gradle 9.1.0 требует JVM 17+) и недоступным Android SDK;
-APK/device acceptance/CI status не заявляются. Задача ограничена Task 1.
+Изолированный ручной Kotlin/JUnit-прогон выбранных JIT-тестов — `OK (37 tests)` (три класса,
+Kotlin 2.0.21/JUnit 4.13.2, временные JVM-stubs); подготовительные исправления regex и ложного
+срабатывания static wiring assertion включены в обновление ветки. Полный `:app:testDebugUnitTest`
+по-прежнему заблокирован: Gradle 9.1.0 требует JVM 17+, доступна Java 11, Android SDK отсутствует.
+APK/device acceptance и CI status не заявляются. Задача ограничена Task 1.
 
 ## iter67c — claim слишком длинный (1.0.64)
 

@@ -10,7 +10,7 @@
 
 Реализовано разделение сохранённого пользовательского намерения JIT, runtime-свойств и process-local свидетельств. Runtime `usejit`/`usejitprofiles` меняются только через явное пользовательское действие. Добавлены подтверждаемое повторное применение ON и подтверждение для ручного `speed-profile` sweep. Автоматический профильный runner сохранён и усилен проверками готовности, ресурсов, пакетов и конкуренции.
 
-**Ограничение:** реализация проверена только статически и отдельными shell-harness проверками. Kotlin/Gradle-тесты, сборка APK и проверка на целевом устройстве не выполнены; см. таблицу проверок.
+**Ограничение:** полный Gradle-тестовый набор, сборка APK и проверка на целевом устройстве не выполнены. Для доступного в sandbox покрытия выполнен отдельный изолированный Kotlin/JUnit-прогон выбранных JIT-тестов; он не заменяет Android/Gradle-компиляцию. Точные результаты и границы — в таблице проверок.
 
 ## Что изменено
 
@@ -47,11 +47,12 @@
 | Shell-harness извлечённой click-цепочки с fake-командами | **PASS** | ON/OFF syntax; restart при совпадающих readback; отсутствие restart при mismatch/сбое `setprop`; лимит 20 итераций; размонтируются только `/data/app` mount paths. Это не запуск на Android. |
 | Shell-harness profile-evidence script с fake-командами | **PASS** | Разбор readable, missing, unknown и running-пакетов в семипольные evidence rows. Это не запуск Kotlin-тестов. |
 | Проверка порядка post-click generation fences | **PASS** | Устаревшее поколение останавливает дальнейшее чтение/планирование после каждого контрольного readback. Source-level harness, не JUnit. |
+| Изолированный Kotlin/JUnit-прогон выбранных JIT-тестов | **PASS — 37 тестов** | Kotlin 2.0.21 (`-jvm-target 11`), JUnit 4.13.2; исходники `JitLearningPolicy.kt`, `JitMech.kt`, `CommandAudit.kt` и три класса: `Iter65JitMechTest`, `Iter65JitClickWiringTest`, `Iter67JitLearningPolicyTest`. Использованы временные JVM-stubs для зависимостей `JitRef`/`AdbClient`; `AppPerformance.kt` проверяется статически, не компилируется этим harness. |
 | `./gradlew :app:testDebugUnitTest` | **BLOCKED / не запускалось** | Gradle 9.1.0 требует JVM 17+, в среде доступна Java 11. Android SDK из `local.properties` также недоступен. |
 | APK build / install / device acceptance | **NOT DONE** | Команды JIT, Wi-Fi restoration, PID zygote, root/channel, profile compilation и поведение на целевом устройстве не проверялись. |
-| CI | **NOT CHECKED** | Статус workflow для commit `490e87a` в этом отчёте не заявляется. |
+| CI | **NOT CHECKED** | Статус CI для обновления отчёта и тестовых исправлений не проверялся. |
 
-Изменённые тесты — это определения тестов, а не результат их выполнения. Shell-harness и source checks также не заменяют компиляцию, JVM/JUnit или device acceptance.
+Изолированный JUnit-результат относится только к указанным трём классам и к перечисленному набору исходников со временными JVM-stubs; он не подтверждает прохождение всего набора тестов приложения. Во время подготовки исправлена некорректная Kotlin-экранировка `\d` в regex `JitMech.kt` (строка должна содержать `\\d`). Первый запуск JUnit дал 36 pass и 1 failure: статическая проверка wiring ошибочно считала диагностическую строку `Prefs2.readBoolean` записью настроек. Проверка уточнена: она блокирует прямые `edit()`/`Prefs2.put` и требует readback через `jitIntentState(app)`. Повторный запуск: `OK (37 tests)`. Эти две локальные правки включены в это обновление ветки. Shell-harness и source checks также не заменяют полный Android/Gradle-прогон или device acceptance.
 
 ## Осталось вне этой реализации
 
