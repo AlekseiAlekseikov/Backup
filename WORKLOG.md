@@ -1,5 +1,14 @@
 # WORKLOG — iter54 (JIT, доставка, TTL, звук, окна, логи, тумблеры)
 
+## Task 1 JIT — реализация (2026-10-22)
+
+Подробный отчёт: `docs/agent/REPORT_task1_jit_implementation.md`. Реализация — commit `490e87a`
+(`Implement guarded JIT apply and profile rounds`), отправленный в `fix/v2`.
+Добавлены explicit JIT ON re-apply, gated click-chain readbacks и guarded/serialized auto/manual
+`speed-profile` runner. `git diff --check` и описанные shell/source harness проверки прошли.
+Kotlin/Gradle-тесты заблокированы Java 11 (Gradle 9.1.0 требует JVM 17+) и недоступным Android SDK;
+APK/device acceptance/CI status не заявляются. Задача ограничена Task 1.
+
 ## iter67c — claim слишком длинный (1.0.64)
 
 Ветка `fix/v2`, `versionCode=64`/`versionName=1.0.64`, `--force` не применялся, `main` не пушился.
