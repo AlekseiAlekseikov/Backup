@@ -4,9 +4,10 @@ package com.example.voiceapp3.handlers
  * Small, Android-free policy for resolving app writes against fresh VHAL observations.
  *
  * A recent app selection is protected only while its accepted VHAL write is settling. A matching
- * readback confirms and clears that intent. A VHAL change event timestamped after the app intent is
- * newer evidence and wins immediately; otherwise a bounded grace period prevents a stale readback
- * from undoing the just-issued app command. After the grace period, the current VHAL fact wins.
+ * readback confirms and clears that intent. A current VHAL sample timestamped after the app intent
+ * is newer evidence and wins immediately; otherwise a bounded grace period prevents a pre-intent
+ * readback from undoing the just-issued app command. After the grace period, the current snapshot
+ * wins even when an ON_CHANGE property's last-update timestamp is old.
  *
  * Poll observations have no VHAL event timestamp, so [observe] receives their monotonic read time
  * separately. This policy deliberately has no vehicle-motion input: stationary/moving is context,
@@ -21,7 +22,7 @@ internal class VehicleModeSyncTracker(
         SKIP_UNCHANGED,
         SKIP_APP_WRITE_PENDING,
         SKIP_INVALID,
-        SKIP_STALE_CALLBACK,
+        SKIP_STALE_SAMPLE,
     }
 
     data class Decision(
@@ -37,32 +38,23 @@ internal class VehicleModeSyncTracker(
     )
 
     private val appIntents = mutableMapOf<Int, AppIntent>()
-    private val lastConfirmedVhalTimestampNanos = mutableMapOf<Int, Long>()
+    /** Highest valid VHAL sample accepted for each property; app read times are never substituted. */
+    private val lastAcceptedSampleTimestampNanos = mutableMapOf<Int, Long>()
 
     fun recordAppIntent(propertyId: Int, rawValue: Int, mode: String, issuedAtNanos: Long) {
         appIntents[propertyId] = AppIntent(rawValue, mode, issuedAtNanos)
     }
 
     /**
-     * Finish the write path using the immediate nullable VHAL readback. An unavailable readback
-     * keeps an accepted intent pending for the bounded grace window; a rejected write does not.
+     * Finish the VHAL SET call. This method deliberately receives no raw readback: only
+     * [observe] can confirm an intent, and it requires the typed readback's actual sample time.
      */
     fun completeAppWrite(
         propertyId: Int,
         expectedRawValue: Int,
         writeAccepted: Boolean,
-        readbackRawValue: Int?,
-        observedAtNanos: Long,
     ): Decision {
         val intent = appIntents[propertyId]
-        if (readbackRawValue == expectedRawValue) {
-            appIntents.remove(propertyId)
-            lastConfirmedVhalTimestampNanos[propertyId] = maxOf(
-                lastConfirmedVhalTimestampNanos[propertyId] ?: Long.MIN_VALUE,
-                observedAtNanos,
-            )
-            return Decision(Action.APP_WRITE_CONFIRMED, "immediate_readback_matches", "app")
-        }
         if (!writeAccepted) {
             appIntents.remove(propertyId)
             return Decision(Action.SKIP_INVALID, "app_write_rejected", "app")
@@ -74,10 +66,11 @@ internal class VehicleModeSyncTracker(
     }
 
     /**
-     * Decide whether one VHAL observation is authoritative. [eventTimestampNanos] is present only
-     * for a value delivered by an ON_CHANGE callback; a poll uses null and [observedAtNanos]. When a
-     * callback is followed by a different current readback, [candidateTimestampNanos] timestamps
-     * that readback independently while the callback timestamp remains ordering evidence.
+     * Decide whether one VHAL observation is authoritative. [eventTimestampNanos] is the callback
+     * edge time retained for validation/diagnostics. [candidateTimestampNanos] is the timestamp
+     * attached to the current typed CarPropertyValue readback and orders both callback and polling
+     * snapshots. A successful current snapshot has no hard age cutoff; only non-increasing sample
+     * order is stale.
      */
     fun observe(
         propertyId: Int,
@@ -86,7 +79,7 @@ internal class VehicleModeSyncTracker(
         storedMode: String?,
         eventTimestampNanos: Long?,
         observedAtNanos: Long,
-        candidateTimestampNanos: Long? = null,
+        candidateTimestampNanos: Long?,
     ): Decision {
         if (rawValue == null || decodedMode == null) {
             return Decision(
@@ -95,19 +88,19 @@ internal class VehicleModeSyncTracker(
                 "vhal",
             )
         }
-        if (eventTimestampNanos != null && eventTimestampNanos <= 0L) {
+        if (eventTimestampNanos != null &&
+            (eventTimestampNanos <= 0L || eventTimestampNanos > observedAtNanos)) {
             return Decision(Action.SKIP_INVALID, "invalid_callback_timestamp", "vhal")
         }
 
-        val sampleTimestampNanos = candidateTimestampNanos ?: eventTimestampNanos ?: observedAtNanos
-        if (sampleTimestampNanos <= 0L) {
+        val sampleTimestampNanos = candidateTimestampNanos
+            ?: return Decision(Action.SKIP_INVALID, "vhal_sample_timestamp_unavailable", "vhal")
+        if (sampleTimestampNanos <= 0L || sampleTimestampNanos > observedAtNanos) {
             return Decision(Action.SKIP_INVALID, "invalid_candidate_timestamp", "vhal")
         }
-        if (eventTimestampNanos != null) {
-            val last = lastConfirmedVhalTimestampNanos[propertyId]
-            if (last != null && sampleTimestampNanos <= last) {
-                return Decision(Action.SKIP_STALE_CALLBACK, "callback_older_than_last_readback", "vhal")
-            }
+        val last = lastAcceptedSampleTimestampNanos[propertyId]
+        if (last != null && sampleTimestampNanos <= last) {
+            return Decision(Action.SKIP_STALE_SAMPLE, "sample_not_newer_than_last_accepted", "vhal")
         }
 
         val appIntent = appIntents[propertyId]
@@ -118,12 +111,12 @@ internal class VehicleModeSyncTracker(
                 return Decision(Action.APP_WRITE_CONFIRMED, "callback_or_poll_matches_app_intent", "app")
             }
 
-            // A post-intent ON_CHANGE edge proves that the value is newer than the app command.
-            // It is then safe to adopt the actual car value immediately, even inside the grace.
-            if (eventTimestampNanos != null && eventTimestampNanos > appIntent.issuedAtNanos) {
+            // The current CarPropertyValue sample itself must be newer than the app command before
+            // a differing VHAL value can defeat the pending intent; callback age alone is not proof.
+            if (sampleTimestampNanos > appIntent.issuedAtNanos) {
                 appIntents.remove(propertyId)
                 remember(propertyId, sampleTimestampNanos)
-                return Decision(Action.APPLY_VHAL, "newer_vhal_event_beats_app_intent", "external_vhal")
+                return Decision(Action.APPLY_VHAL, "newer_vhal_sample_beats_app_intent", "external_vhal")
             }
 
             val ageNanos = (observedAtNanos - appIntent.issuedAtNanos).coerceAtLeast(0L)
@@ -144,8 +137,8 @@ internal class VehicleModeSyncTracker(
     }
 
     private fun remember(propertyId: Int, timestampNanos: Long) {
-        lastConfirmedVhalTimestampNanos[propertyId] = maxOf(
-            lastConfirmedVhalTimestampNanos[propertyId] ?: Long.MIN_VALUE,
+        lastAcceptedSampleTimestampNanos[propertyId] = maxOf(
+            lastAcceptedSampleTimestampNanos[propertyId] ?: Long.MIN_VALUE,
             timestampNanos,
         )
     }

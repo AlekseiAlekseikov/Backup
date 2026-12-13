@@ -3,6 +3,7 @@ package com.example.voiceapp3.handlers
 import android.content.Context
 import android.os.SystemClock
 import com.example.voiceapp3.car.Ex2Vehicle
+import com.example.voiceapp3.car.VehicleIntReadback
 import com.example.voiceapp3.car.VehiclePropertyHelper
 import com.example.voiceapp3.tools.AppLog
 import com.example.voiceapp3.tools.Prefs2
@@ -23,8 +24,8 @@ internal object VehicleModePreferences {
     )
 
     private data class LiveModes(
-        val driveValue: Int?,
-        val recupValue: Int?,
+        val drive: VehicleModeReadback,
+        val recup: VehicleModeReadback,
         val motion: MotionContext,
     )
 
@@ -73,8 +74,6 @@ internal object VehicleModePreferences {
                 propertyId = Ex2Vehicle.DRIVE_MODE,
                 expectedRawValue = value,
                 writeAccepted = written,
-                readbackRawValue = null,
-                observedAtNanos = observedAt,
             )
             logAppWrite(
                 propertyId = Ex2Vehicle.DRIVE_MODE,
@@ -123,8 +122,6 @@ internal object VehicleModePreferences {
                 propertyId = Ex2Vehicle.RECUP_MODE,
                 expectedRawValue = value,
                 writeAccepted = written,
-                readbackRawValue = null,
-                observedAtNanos = observedAt,
             )
             logAppWrite(
                 propertyId = Ex2Vehicle.RECUP_MODE,
@@ -142,20 +139,20 @@ internal object VehicleModePreferences {
         }
     }
 
-    /** Confirm the command handler's existing single readback without issuing another VHAL call. */
+    /** Confirm the command handler's typed VHAL readback without issuing another VHAL call. */
     fun syncAppModeReadback(
         context: Context,
         propertyId: Int,
-        rawValue: Int?,
+        rawReadback: VehicleIntReadback,
         trigger: String,
     ): Boolean = synchronized(applyLock) {
-        val observedAt = SystemClock.elapsedRealtimeNanos()
-        val mode = modeForPropertyValue(propertyId, rawValue)
+        val readback = VehicleModeReadback.from(rawReadback, expectedAreaId = 0)
+        val observedAt = rawReadback.readTimestampNanos ?: SystemClock.elapsedRealtimeNanos()
         syncModeObservation(
             context = context,
             propertyId = propertyId,
-            rawValue = rawValue,
-            storedMode = storedModeForProperty(context, propertyId, migrateLegacy = mode == null),
+            readback = readback,
+            storedMode = storedModeForProperty(context, propertyId, migrateLegacy = false),
             source = "app_readback",
             trigger = trigger,
             eventTimestampNanos = null,
@@ -179,25 +176,23 @@ internal object VehicleModePreferences {
         val driveUpdated = syncModeObservation(
             context = context,
             propertyId = Ex2Vehicle.DRIVE_MODE,
-            rawValue = live.driveValue,
-            storedMode = readDriveMode(context, migrateLegacy = live.driveValue == null ||
-                VehicleModeModel.driveModeForValue(live.driveValue) == null),
+            readback = live.drive,
+            storedMode = readDriveMode(context, migrateLegacy = false),
             source = "vhal_poll",
             trigger = trigger,
             eventTimestampNanos = null,
-            observedAtNanos = observedAt,
+            observedAtNanos = live.drive.readTimestampNanos ?: observedAt,
             motion = live.motion,
         )
         val recupUpdated = syncModeObservation(
             context = context,
             propertyId = Ex2Vehicle.RECUP_MODE,
-            rawValue = live.recupValue,
-            storedMode = readRecupMode(context, migrateLegacy = live.recupValue == null ||
-                VehicleModeModel.recupModeForValue(live.recupValue) == null),
+            readback = live.recup,
+            storedMode = readRecupMode(context, migrateLegacy = false),
             source = "vhal_poll",
             trigger = trigger,
             eventTimestampNanos = null,
-            observedAtNanos = observedAt,
+            observedAtNanos = live.recup.readTimestampNanos ?: observedAt,
             motion = live.motion,
         )
         val updated = listOfNotNull(
@@ -222,9 +217,7 @@ internal object VehicleModePreferences {
         event: VehicleModeVhalEvent,
         trigger: String = "on_change",
     ): Boolean = synchronized(applyLock) {
-        val now = SystemClock.elapsedRealtimeNanos()
-        val callbackMode = modeForPropertyValue(event.propertyId, event.rawValue)
-        if (callbackMode == null) {
+        if (event.propertyId != Ex2Vehicle.DRIVE_MODE && event.propertyId != Ex2Vehicle.RECUP_MODE) {
             logModeSkip(
                 propertyId = event.propertyId,
                 source = "vhal_callback",
@@ -232,54 +225,37 @@ internal object VehicleModePreferences {
                 rawValue = event.rawValue,
                 decodedMode = null,
                 eventTimestampNanos = event.timestampNanos,
-                observedAtNanos = now,
-                motion = readMotionContext(helper),
-                reason = "unrecognized_callback_raw",
-                status = null,
-            )
-            return@synchronized false
-        }
-
-        val readback = helper.getIntPropertyOrNull(event.propertyId, 0)
-        if (readback == null) {
-            logModeSkip(
-                propertyId = event.propertyId,
-                source = "vhal_callback",
-                trigger = trigger,
-                rawValue = event.rawValue,
-                decodedMode = callbackMode,
-                eventTimestampNanos = event.timestampNanos,
                 observedAtNanos = SystemClock.elapsedRealtimeNanos(),
                 motion = readMotionContext(helper),
-                reason = "callback_readback_unavailable",
+                reason = "unsupported_mode_property",
                 status = null,
             )
             return@synchronized false
         }
 
-        val readbackMode = modeForPropertyValue(event.propertyId, readback)
-        val currentAt = SystemClock.elapsedRealtimeNanos()
-        val isSameSample = readback == event.rawValue
-        val source = if (isSameSample) "vhal_callback" else "vhal_callback_readback"
-        val stored = storedModeForProperty(
-            context,
-            event.propertyId,
-            migrateLegacy = readbackMode == null,
+        // A callback only wakes reconciliation. The policy always evaluates the current typed VHAL
+        // readback, not the callback payload's possibly delayed raw value.
+        val readback = VehicleModeReadback.from(
+            helper.getVehicleIntPropertyReadback(event.propertyId, 0),
+            expectedAreaId = 0,
         )
+        val readAt = readback.readTimestampNanos ?: SystemClock.elapsedRealtimeNanos()
+        val isSameRaw = readback.rawValue == event.rawValue
+        val source = if (isSameRaw) "vhal_callback" else "vhal_callback_readback"
+        val stored = storedModeForProperty(context, event.propertyId, migrateLegacy = false)
         syncModeObservation(
             context = context,
             propertyId = event.propertyId,
-            rawValue = readback,
+            readback = readback,
             storedMode = stored,
             source = source,
             trigger = trigger,
-            // The event timestamp orders the callback against app intent; when the readback differs,
-            // its local read time—not the callback payload's timestamp—timestamps the candidate.
+            // Keep callback edge time for diagnostics/validation; only the actual CarPropertyValue
+            // sample timestamp is compared to the last accepted sample.
             eventTimestampNanos = event.timestampNanos,
-            observedAtNanos = currentAt,
+            observedAtNanos = readAt,
             motion = readMotionContext(helper),
-            callbackRawValue = event.rawValue.takeIf { !isSameSample },
-            sampleTimestampNanos = if (isSameSample) event.timestampNanos else currentAt,
+            callbackRawValue = event.rawValue.takeIf { !isSameRaw },
         )
     }
 
@@ -309,7 +285,7 @@ internal object VehicleModePreferences {
     private fun syncModeObservation(
         context: Context,
         propertyId: Int,
-        rawValue: Int?,
+        readback: VehicleModeReadback,
         storedMode: String?,
         source: String,
         trigger: String,
@@ -317,17 +293,16 @@ internal object VehicleModePreferences {
         observedAtNanos: Long,
         motion: MotionContext,
         callbackRawValue: Int? = null,
-        sampleTimestampNanos: Long? = null,
     ): Boolean {
-        val mode = modeForPropertyValue(propertyId, rawValue)
+        val mode = modeForPropertyValue(propertyId, readback.value)
         val decision = syncTracker.observe(
             propertyId = propertyId,
-            rawValue = rawValue,
+            rawValue = readback.value,
             decodedMode = mode,
             storedMode = storedMode,
             eventTimestampNanos = eventTimestampNanos,
             observedAtNanos = observedAtNanos,
-            candidateTimestampNanos = sampleTimestampNanos,
+            candidateTimestampNanos = readback.sampleTimestampNanos,
         )
         var persisted = false
         var result = "skip"
@@ -335,7 +310,9 @@ internal object VehicleModePreferences {
 
         when (decision.action) {
             VehicleModeSyncTracker.Action.APPLY_VHAL -> {
-                if (mode == null) {
+                if (!readback.usable) {
+                    reason = readback.errorCode ?: "invalid_vhal_readback"
+                } else if (mode == null) {
                     reason = "unrecognized_vhal_raw"
                 } else if (storedMode == mode) {
                     reason = "prefs_already_match_vhal"
@@ -360,27 +337,33 @@ internal object VehicleModePreferences {
                 reason = decision.reason
             }
             VehicleModeSyncTracker.Action.SKIP_INVALID -> {
-                reason = decision.reason
+                reason = readback.errorCode ?: decision.reason
             }
-            VehicleModeSyncTracker.Action.SKIP_STALE_CALLBACK -> {
+            VehicleModeSyncTracker.Action.SKIP_STALE_SAMPLE -> {
                 reason = decision.reason
             }
         }
 
-        val sampleTimestamp = sampleTimestampNanos ?: eventTimestampNanos ?: observedAtNanos
-        val ageMs = ((observedAtNanos - sampleTimestamp).coerceAtLeast(0L) / 1_000_000L)
+        val sampleTimestamp = readback.sampleTimestampNanos?.toString() ?: "unavailable"
+        val readTimestamp = readback.readTimestampNanos?.toString() ?: "unavailable"
+        val ageMs = readback.ageMillis?.toString() ?: "unknown"
         val callbackAgeMs = eventTimestampNanos?.let {
             ((observedAtNanos - it).coerceAtLeast(0L) / 1_000_000L)
+        }
+        val statusText = readback.errorCode ?: when (readback.status) {
+            null -> "unknown"
+            else -> "available_${readback.status}"
         }
         val key = "$propertyId:${decision.action}:$reason"
         val important = persisted || result == "app_write_confirmed" ||
             decision.action == VehicleModeSyncTracker.Action.APPLY_VHAL
         if (important || source.startsWith("vhal_callback") || shouldLogSkip(key, observedAtNanos)) {
             AppLog.i(TAG, "vhal_mode source=$source trigger=$trigger " +
-                "property_id=${propertyHex(propertyId)} raw=${rawValue ?: "unavailable"} " +
-                "decoded=${mode ?: "unrecognized"} " +
+                "property_id=${propertyHex(propertyId)} raw=${readback.rawValue ?: "unavailable"} " +
+                "decoded=${mode ?: "unrecognized"} status=$statusText area=${readback.areaId ?: "unknown"} " +
                 "callback_raw=${callbackRawValue ?: "not_applicable"} " +
-                "sample_ts_ns=$sampleTimestamp event_ts_ns=${eventTimestampNanos ?: "not_applicable"} " +
+                "sample_ts_ns=$sampleTimestamp read_ts_ns=$readTimestamp " +
+                "event_ts_ns=${eventTimestampNanos ?: "not_applicable"} " +
                 "observed_ts_ns=$observedAtNanos age_ms=$ageMs " +
                 "event_age_ms=${callbackAgeMs ?: "not_applicable"} " +
                 "wall_ms=${System.currentTimeMillis()} motion=${motion.state.name.lowercase()} " +
@@ -445,8 +428,8 @@ internal object VehicleModePreferences {
         }
         AppLog.i(TAG, "mode_write source=app property_id=${propertyHex(propertyId)} " +
             "raw=$rawValue decoded=$mode intent_ts_ns=$intentAtNanos " +
-            "sample_ts_ns=$observedAtNanos age_ms=0 wall_ms=${System.currentTimeMillis()} " +
-            "write=$writeResult " +
+            "observed_ts_ns=$observedAtNanos vhal_sample_ts_ns=unavailable " +
+            "wall_ms=${System.currentTimeMillis()} write=$writeResult " +
             "readback=$readbackLabel readback_decoded=$readbackDecoded " +
             "motion=${motion.state.name.lowercase()} motion_age_ms=${motionAgeMs(motion, observedAtNanos)} " +
             "speed=${motion.speed ?: "unavailable"} gear=${motion.gear ?: "unavailable"} " +
@@ -454,8 +437,14 @@ internal object VehicleModePreferences {
     }
 
     private fun readLiveModes(helper: VehiclePropertyHelper): LiveModes = LiveModes(
-        driveValue = helper.getIntPropertyOrNull(Ex2Vehicle.DRIVE_MODE, 0),
-        recupValue = helper.getIntPropertyOrNull(Ex2Vehicle.RECUP_MODE, 0),
+        drive = VehicleModeReadback.from(
+            helper.getVehicleIntPropertyReadback(Ex2Vehicle.DRIVE_MODE, 0),
+            expectedAreaId = 0,
+        ),
+        recup = VehicleModeReadback.from(
+            helper.getVehicleIntPropertyReadback(Ex2Vehicle.RECUP_MODE, 0),
+            expectedAreaId = 0,
+        ),
         motion = readMotionContext(helper),
     )
 

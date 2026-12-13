@@ -50,8 +50,8 @@ class VehicleModePersistenceContractTest {
         val syncEnd = prefs.indexOf("fun syncModeEventFromVhal(", syncStart)
         assertTrue("reverse sync entry point exists", syncStart >= 0 && syncEnd > syncStart)
         val sync = prefs.substring(syncStart, syncEnd)
-        assertTrue(sync.contains("Ex2Vehicle.DRIVE_MODE") || sync.contains("live.driveValue"))
-        assertTrue(sync.contains("live.recupValue"))
+        assertTrue(sync.contains("Ex2Vehicle.DRIVE_MODE") || sync.contains("readback = live.drive"))
+        assertTrue(sync.contains("readback = live.recup"))
         assertTrue(sync.contains("source = \"vhal_poll\""))
         assertTrue(sync.contains("motion = live.motion"))
         assertFalse("motion is never an allow/deny guard", sync.contains("if (live.motion"))
@@ -80,8 +80,9 @@ class VehicleModePersistenceContractTest {
         assertTrue(observer.contains("value.value !is Int"))
         assertTrue(observer.contains("unregisterCallback(callback, propertyId)"))
         val prefs = source("src/main/java/com/example/voiceapp3/handlers/VehicleModePreferences.kt")
-        assertTrue(prefs.contains(
-            "sampleTimestampNanos = if (isSameSample) event.timestampNanos else currentAt"))
+        assertTrue(prefs.contains("helper.getVehicleIntPropertyReadback(event.propertyId, 0)"))
+        assertTrue(prefs.contains("candidateTimestampNanos = readback.sampleTimestampNanos"))
+        assertTrue(prefs.contains("eventTimestampNanos = event.timestampNanos"))
         assertTrue(prefs.contains("event_age_ms=${'$'}{callbackAgeMs ?: \"not_applicable\"}"))
 
         val service = source("src/main/java/com/example/voiceapp3/VoiceAssistantService.kt")
@@ -109,11 +110,15 @@ class VehicleModePersistenceContractTest {
     fun invalidFactsAreSkippedAndLogsCarrySourceRawTimeMotionAndResult() {
         val prefs = source("src/main/java/com/example/voiceapp3/handlers/VehicleModePreferences.kt")
         assertTrue(prefs.contains("unrecognized_vhal_raw"))
-        assertTrue(prefs.contains("callback_readback_unavailable"))
+        assertTrue(prefs.contains("readback.errorCode ?: decision.reason"))
+        assertTrue(prefs.contains("SKIP_STALE_SAMPLE"))
         val tracker = source("src/main/java/com/example/voiceapp3/handlers/VehicleModeSyncTracker.kt")
         assertTrue(tracker.contains("vhal_read_unavailable"))
+        assertTrue(tracker.contains("vhal_sample_timestamp_unavailable"))
+        assertFalse("app read time must never masquerade as VHAL sample time",
+            tracker.contains("candidateTimestampNanos ?: eventTimestampNanos ?: observedAtNanos"))
         assertTrue(prefs.contains("property_id=" + '$' + "{propertyHex(propertyId)}"))
-        assertTrue(prefs.contains("raw=" + '$' + "{rawValue ?: \"unavailable\"}"))
+        assertTrue(prefs.contains("raw=" + '$' + "{readback.rawValue ?: \"unavailable\"}"))
         assertTrue(prefs.contains("decoded=" + '$' + "{mode ?: \"unrecognized\"}"))
         assertTrue(prefs.contains("sample_ts_ns=" + '$' + "sampleTimestamp"))
         assertTrue(prefs.contains("age_ms=" + '$' + "ageMs"))
@@ -145,6 +150,12 @@ class VehicleModePersistenceContractTest {
         assertTrue(ex2.contains("GEAR_PARK = 0x4") && ex2.contains("GEAR_DRIVE = 0x8"))
         val helper = source("src/main/java/com/example/voiceapp3/car/VehiclePropertyHelper.kt")
         assertTrue(helper.contains("fun getIntPropertyOrNull(propertyId: Int, areaId: Int): Int?"))
+        assertTrue(helper.contains("fun getVehicleIntPropertyReadback(propertyId: Int, areaId: Int): VehicleIntReadback"))
+        assertTrue(helper.contains("!vhalStatusIsAvailable(value.status)"))
+        assertTrue(helper.contains("status = value.status"))
+        assertTrue(helper.contains("sampleTimestampNanos = value.timestamp"))
+        assertTrue(helper.contains("areaId = value.areaId"))
+        assertTrue(helper.contains("errorCode = errorCode"))
         assertTrue(helper.contains("fun getFloatPropertyOrNull(propertyId: Int, areaId: Int): Float?"))
     }
 

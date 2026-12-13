@@ -86,13 +86,16 @@ class VehiclePropertyHelper(context: Context) {
         }
     }
 
-    /** Read a heater status with its VHAL sample timestamp and availability status. */
-    fun getIntPropertyReadback(propertyId: Int, areaId: Int): HvacIntReadback {
+    /** Read a typed INT32 property together with its VHAL sample/status and app read timestamps. */
+    fun getVehicleIntPropertyReadback(propertyId: Int, areaId: Int): VehicleIntReadback {
         val pm = propertyManager
         if (pm == null) {
-            return HvacIntReadback(
+            return VehicleIntReadback(
                 rawValue = null,
+                sampleTimestampNanos = null,
                 readTimestampNanos = SystemClock.elapsedRealtimeNanos(),
+                status = null,
+                areaId = null,
                 errorCode = "manager_unavailable",
             )
         }
@@ -100,28 +103,53 @@ class VehiclePropertyHelper(context: Context) {
             val value = pm.getProperty(Int::class.javaObjectType, propertyId, areaId)
             val readNanos = SystemClock.elapsedRealtimeNanos()
             when {
-                value == null -> HvacIntReadback(
+                value == null -> VehicleIntReadback(
                     rawValue = null,
+                    sampleTimestampNanos = null,
                     readTimestampNanos = readNanos,
+                    status = null,
+                    areaId = null,
                     errorCode = "no_value",
                 )
-                !vhalStatusIsAvailable(value.status) -> HvacIntReadback(
-                    rawValue = value.value,
-                    sampleTimestampNanos = value.timestamp,
-                    readTimestampNanos = readNanos,
-                    errorCode = "vhal_status_${value.status}",
-                )
-                else -> HvacIntReadback(
-                    rawValue = value.value,
-                    sampleTimestampNanos = value.timestamp,
-                    readTimestampNanos = readNanos,
-                )
+                else -> {
+                    val raw = value.value as? Int
+                    val errorCode = when {
+                        !vhalStatusIsAvailable(value.status) -> "vhal_status_${value.status}"
+                        raw == null -> "value_not_int32"
+                        else -> null
+                    }
+                    VehicleIntReadback(
+                        rawValue = raw,
+                        sampleTimestampNanos = value.timestamp,
+                        readTimestampNanos = readNanos,
+                        status = value.status,
+                        areaId = value.areaId,
+                        errorCode = errorCode,
+                    )
+                }
             }
         } catch (error: Throwable) {
             val readNanos = SystemClock.elapsedRealtimeNanos()
-            val reason = "get_failed_${error.javaClass.simpleName}"
-            HvacIntReadback(rawValue = null, readTimestampNanos = readNanos, errorCode = reason)
+            VehicleIntReadback(
+                rawValue = null,
+                sampleTimestampNanos = null,
+                readTimestampNanos = readNanos,
+                status = null,
+                areaId = null,
+                errorCode = "get_failed_${error.javaClass.simpleName}",
+            )
         }
+    }
+
+    /** Existing HVAC-facing adapter; preserve its public shape while sharing the typed read path. */
+    fun getIntPropertyReadback(propertyId: Int, areaId: Int): HvacIntReadback {
+        val readback = getVehicleIntPropertyReadback(propertyId, areaId)
+        return HvacIntReadback(
+            rawValue = readback.rawValue,
+            sampleTimestampNanos = readback.sampleTimestampNanos,
+            readTimestampNanos = readback.readTimestampNanos,
+            errorCode = readback.errorCode,
+        )
     }
 
     fun getBooleanPropertyOrNull(propertyId: Int, areaId: Int): Boolean? {

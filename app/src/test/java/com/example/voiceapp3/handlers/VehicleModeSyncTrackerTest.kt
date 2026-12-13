@@ -22,6 +22,7 @@ class VehicleModeSyncTrackerTest {
                 storedMode = "comfort",
                 eventTimestampNanos = 100L,
                 observedAtNanos = 110L,
+                candidateTimestampNanos = 100L,
             )
             assertEquals("motion is diagnostic context only: $motionContext",
                 VehicleModeSyncTracker.Action.APPLY_VHAL, driveResult.action)
@@ -35,6 +36,7 @@ class VehicleModeSyncTrackerTest {
                 storedMode = "medium",
                 eventTimestampNanos = 120L,
                 observedAtNanos = 130L,
+                candidateTimestampNanos = 120L,
             )
             assertEquals("motion is diagnostic context only: $motionContext",
                 VehicleModeSyncTracker.Action.APPLY_VHAL, recupResult.action)
@@ -51,6 +53,7 @@ class VehicleModeSyncTrackerTest {
             storedMode = "comfort",
             eventTimestampNanos = 1_000L,
             observedAtNanos = 1_010L,
+            candidateTimestampNanos = 1_000L,
         )
         assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, callback.action)
 
@@ -63,13 +66,14 @@ class VehicleModeSyncTrackerTest {
             storedMode = "medium",
             eventTimestampNanos = null,
             observedAtNanos = 2_000L,
+            candidateTimestampNanos = 2_000L,
         )
         assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, poll.action)
         assertEquals("fresh_vhal_value", poll.reason)
     }
 
     @Test
-    fun callbackReadbackUsesItsOwnSampleTimeAndKeepsEventOrderingEvidence() {
+    fun callbackUsesItsCurrentReadbackSampleForOrdering() {
         val staleCallbackTracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
         staleCallbackTracker.observe(
             propertyId = driveProperty,
@@ -78,6 +82,7 @@ class VehicleModeSyncTrackerTest {
             storedMode = "comfort",
             eventTimestampNanos = 100L,
             observedAtNanos = 110L,
+            candidateTimestampNanos = 100L,
         )
         val currentReadback = staleCallbackTracker.observe(
             propertyId = driveProperty,
@@ -103,7 +108,7 @@ class VehicleModeSyncTrackerTest {
             candidateTimestampNanos = 190L,
         )
         assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, newerExternalEvent.action)
-        assertEquals("newer_vhal_event_beats_app_intent", newerExternalEvent.reason)
+        assertEquals("newer_vhal_sample_beats_app_intent", newerExternalEvent.reason)
     }
 
     @Test
@@ -118,6 +123,7 @@ class VehicleModeSyncTrackerTest {
             storedMode = stored,
             eventTimestampNanos = null,
             observedAtNanos = 1_000L,
+            candidateTimestampNanos = null,
         )
         stored = persistIfAuthoritative(stored, "eco", unavailable)
         assertEquals(VehicleModeSyncTracker.Action.SKIP_INVALID, unavailable.action)
@@ -130,8 +136,59 @@ class VehicleModeSyncTrackerTest {
             storedMode = "medium",
             eventTimestampNanos = 1_100L,
             observedAtNanos = 1_110L,
+            candidateTimestampNanos = null,
         )
         assertEquals(VehicleModeSyncTracker.Action.SKIP_INVALID, unknown.action)
+        assertEquals("sport", stored)
+    }
+
+    @Test
+    fun missingVhalSampleTimestampIsNotReplacedByAppReadTime() {
+        val tracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        val decision = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_139,
+            decodedMode = "sport",
+            storedMode = "comfort",
+            eventTimestampNanos = null,
+            observedAtNanos = 1_000L,
+            candidateTimestampNanos = null,
+        )
+
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_INVALID, decision.action)
+        assertEquals("vhal_sample_timestamp_unavailable", decision.reason)
+    }
+
+    @Test
+    fun outOfOrderPollSampleCannotReplaceTheLastAcceptedMode() {
+        val tracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        var stored = "comfort"
+        val newest = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_139,
+            decodedMode = "sport",
+            storedMode = stored,
+            eventTimestampNanos = null,
+            observedAtNanos = 1_000L,
+            candidateTimestampNanos = 900L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, newest.action)
+        stored = persistIfAuthoritative(stored, "sport", newest)
+        assertEquals("sport", stored)
+
+        // A later app poll can still return an older cached CarPropertyValue sample.
+        val outOfOrder = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_137,
+            decodedMode = "eco",
+            storedMode = stored,
+            eventTimestampNanos = null,
+            observedAtNanos = 2_000L,
+            candidateTimestampNanos = 850L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_STALE_SAMPLE, outOfOrder.action)
+        assertEquals("sample_not_newer_than_last_accepted", outOfOrder.reason)
+        stored = persistIfAuthoritative(stored, "eco", outOfOrder)
         assertEquals("sport", stored)
     }
 
@@ -143,8 +200,6 @@ class VehicleModeSyncTrackerTest {
             propertyId = driveProperty,
             expectedRawValue = 570_491_137,
             writeAccepted = true,
-            readbackRawValue = null,
-            observedAtNanos = 110L,
         )
         assertEquals(VehicleModeSyncTracker.Action.SKIP_APP_WRITE_PENDING, writePending.action)
 
@@ -155,6 +210,7 @@ class VehicleModeSyncTrackerTest {
             storedMode = "eco",
             eventTimestampNanos = null,
             observedAtNanos = 200L,
+            candidateTimestampNanos = 95L,
         )
         assertEquals(VehicleModeSyncTracker.Action.SKIP_APP_WRITE_PENDING, oldPoll.action)
 
@@ -165,9 +221,10 @@ class VehicleModeSyncTrackerTest {
             storedMode = "eco",
             eventTimestampNanos = 250L,
             observedAtNanos = 260L,
+            candidateTimestampNanos = 250L,
         )
         assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, newerExternalEdge.action)
-        assertEquals("newer_vhal_event_beats_app_intent", newerExternalEdge.reason)
+        assertEquals("newer_vhal_sample_beats_app_intent", newerExternalEdge.reason)
         assertEquals("external_vhal", newerExternalEdge.origin)
     }
 
@@ -175,12 +232,14 @@ class VehicleModeSyncTrackerTest {
     fun matchingAppReadbackClearsIntentWithoutCreatingAReverseWriteLoop() {
         val tracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
         tracker.recordAppIntent(recupProperty, 537_003_267, "strong", issuedAtNanos = 100L)
-        val confirmation = tracker.completeAppWrite(
+        val confirmation = tracker.observe(
             propertyId = recupProperty,
-            expectedRawValue = 537_003_267,
-            writeAccepted = true,
-            readbackRawValue = 537_003_267,
+            rawValue = 537_003_267,
+            decodedMode = "strong",
+            storedMode = "strong",
+            eventTimestampNanos = null,
             observedAtNanos = 110L,
+            candidateTimestampNanos = 105L,
         )
         assertEquals(VehicleModeSyncTracker.Action.APP_WRITE_CONFIRMED, confirmation.action)
 
@@ -191,6 +250,7 @@ class VehicleModeSyncTrackerTest {
             storedMode = "strong",
             eventTimestampNanos = 120L,
             observedAtNanos = 130L,
+            candidateTimestampNanos = 120L,
         )
         assertEquals(VehicleModeSyncTracker.Action.SKIP_UNCHANGED, callbackEcho.action)
 
@@ -201,6 +261,7 @@ class VehicleModeSyncTrackerTest {
             storedMode = "strong",
             eventTimestampNanos = null,
             observedAtNanos = 2_000L,
+            candidateTimestampNanos = 2_000L,
         )
         assertEquals(VehicleModeSyncTracker.Action.SKIP_UNCHANGED, repeatedPoll.action)
         assertFalse(repeatedPoll.action == VehicleModeSyncTracker.Action.APPLY_VHAL)
@@ -216,6 +277,7 @@ class VehicleModeSyncTrackerTest {
             storedMode = "comfort",
             eventTimestampNanos = 90L,
             observedAtNanos = 95L,
+            candidateTimestampNanos = 90L,
         )
         assertEquals(VehicleModeSyncTracker.Action.SKIP_UNCHANGED, baseline.action)
         tracker.recordAppIntent(driveProperty, 570_491_137, "eco", issuedAtNanos = 100L)
@@ -227,8 +289,9 @@ class VehicleModeSyncTrackerTest {
             storedMode = "eco",
             eventTimestampNanos = 90L,
             observedAtNanos = 200L,
+            candidateTimestampNanos = 90L,
         )
-        assertEquals(VehicleModeSyncTracker.Action.SKIP_STALE_CALLBACK, stale.action)
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_STALE_SAMPLE, stale.action)
 
         val afterGrace = tracker.observe(
             propertyId = driveProperty,
@@ -237,6 +300,7 @@ class VehicleModeSyncTrackerTest {
             storedMode = "eco",
             eventTimestampNanos = null,
             observedAtNanos = 100L + grace,
+            candidateTimestampNanos = 95L,
         )
         assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, afterGrace.action)
         assertEquals("external_vhal", afterGrace.origin)
@@ -254,6 +318,7 @@ class VehicleModeSyncTrackerTest {
             storedMode = "eco",
             eventTimestampNanos = null,
             observedAtNanos = 10_000L,
+            candidateTimestampNanos = 10_000L,
         )
         assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, result.action)
         assertEquals("fresh_vhal_value", result.reason)
