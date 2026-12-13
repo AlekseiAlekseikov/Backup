@@ -23,7 +23,8 @@ object JitMechAndroid {
      * Референс пишет три ключа одним `commit()` в одно хранилище. У нас хранилищ два (direct
      * boot), поэтому: запись — в каждое доступное (`commit`), успех = все доступные приняли и
      * хотя бы одно доступно; чтение — CPS, затем DPS (как `getString` у остального проекта);
-     * удаление — из обоих. Ни ревизий, ни маркеров, ни счётчиков.
+     * удаление — из обоих. Correlation IDs/generation identify the click; no claim counters or
+     * auxiliary marker files are introduced.
      */
     internal class DualPrefs(
         private val cpsProvider: () -> SharedPreferences?,
@@ -114,12 +115,29 @@ object JitMechAndroid {
     // ─────────────────────────── входы ───────────────────────────
 
     /** Клик тумблера (`w0.j9.onClick` + `w0/la.run`). Только из фонового потока. */
-    fun click(app: Context, want: Boolean): JitMech.Click {
+    fun click(
+        app: Context,
+        want: Boolean,
+        operationId: String? = LogKit.currentOp(),
+        generation: Long? = null,
+        uiClickId: Long? = null,
+        isCurrent: () -> Boolean = { true },
+        resetAutoRoundDue: Boolean = true,
+    ): JitMech.Click {
+        if (!runCatching { isCurrent() }.getOrDefault(false)) {
+            val id = operationId ?: "unknown"
+            log("JIT_CLICK op_id=$id ui_click_id=${uiClickId ?: "unknown"} generation=${generation ?: "unknown"} " +
+                "want=$want result=BLOCKED phase=adapter_preflight reason=stale_generation transport=not_sent")
+            return JitMech.Click(false, "stale_generation", null, false, null, null,
+                operationId = id, generation = generation, uiClickId = uiClickId)
+        }
         if (!JitEvidenceGate.tryAcquire()) {
             val reason = if (JitMech.busy()) "busy" else "evidence_busy"
-            log("JIT_CLICK refused=$reason want=$want read=none write=none " +
+            log("JIT_CLICK op_id=${operationId ?: "unknown"} ui_click_id=${uiClickId ?: "unknown"} " +
+                "generation=${generation ?: "unknown"} refused=$reason want=$want read=none write=none " +
                 "(read-only evidence probe in flight; no JIT property command sent)")
-            return JitMech.Click(false, reason, null, false, null, null)
+            return JitMech.Click(false, reason, null, false, null, null,
+                operationId = operationId, generation = generation, uiClickId = uiClickId)
         }
         return try {
             val prefs = DualPrefs(app)
@@ -127,11 +145,18 @@ object JitMechAndroid {
             // Пишется только после получения gate: property/maps diagnostics не могут race-click.
             if (!JitMech.busy()) {
                 val pid = zygotePid()
-                if (pid != null) prefs.putString(JitMech.KEY_ZYGOTE_ANTES, pid.toString())
-                log("JIT_ZYGOTE before pid=${pid ?: "unknown"} want=$want " +
+                val pidWrite = pid?.let { runCatching { prefs.putString(JitMech.KEY_ZYGOTE_ANTES, it.toString()) }.getOrDefault(false) }
+                    ?: false
+                val pidReadback = runCatching { prefs.getString(JitMech.KEY_ZYGOTE_ANTES) }.getOrNull()
+                log("JIT_ZYGOTE before op_id=${operationId ?: "unknown"} generation=${generation ?: "unknown"} " +
+                    "ui_click_id=${uiClickId ?: "unknown"} pid=${pid ?: "unknown"} saved=${pidReadback ?: "unknown"} " +
+                    "write_ok=$pidWrite readback_ok=${pid != null && pidReadback == pid.toString()} want=$want " +
                     "(родитель процесса приложения = zygote64; его перезапускает ctl.restart zygote)")
             }
-            JitMech.click(prefs, AndroidWifi(app), AndroidShell, want, log)
+            JitMech.click(
+                prefs, AndroidWifi(app), AndroidShell, want, log,
+                operationId, generation, uiClickId, isCurrent, resetAutoRoundDue,
+            )
         } finally {
             JitEvidenceGate.release()
         }
@@ -143,10 +168,14 @@ object JitMechAndroid {
         val r = JitMech.watchdogStart(prefs, AndroidWifi(app), AndroidScheduler, alive, log)
         if (r != null) {
             // iter66: доказательство рестарта (zygote_pid сменился) — без shell, по getppid.
+            val operationId = prefs.getString(JitMech.KEY_OPERATION_ID) ?: "unknown"
+            val generation = prefs.getString(JitMech.KEY_GENERATION) ?: "unknown"
+            val uiClickId = prefs.getString(JitMech.KEY_UI_CLICK_ID) ?: "unknown"
             val antes = prefs.getString(JitMech.KEY_ZYGOTE_ANTES)
-            prefs.remove(JitMech.KEY_ZYGOTE_ANTES)
+            val pidRemoved = prefs.remove(JitMech.KEY_ZYGOTE_ANTES)
             val now = zygotePid()
-            log("JIT_ZYGOTE after pid=${now ?: "unknown"} before=${antes ?: "unknown"} " +
+            log("JIT_ZYGOTE after op_id=$operationId generation=$generation ui_click_id=$uiClickId " +
+                "pid=${now ?: "unknown"} before=${antes ?: "unknown"} before_removed=$pidRemoved " +
                 "restarted=${JitMech.zygoteRestarted(antes, now) ?: "unknown"}")
             // Строка `wifi agora=` пишется сразу после setWifiEnabled(true), когда Wi-Fi ещё
             // включается (как в референсе) — поэтому отдельное подтверждение через 10 с, только чтение.
@@ -169,8 +198,12 @@ object JitMechAndroid {
         if (!prefs.contains(JitMech.KEY_PEDIDO)) return JitMech.verify(prefs, AndroidShell, log)
         if (!JitEvidenceGate.tryAcquire()) {
             val pedido = prefs.getBool(JitMech.KEY_PEDIDO)
-            log("JIT_VERIFY skipped reason=evidence_busy read=none pedido=${pedido ?: "unknown"} " +
-                "($JitMech.KEY_PEDIDO не трогаем)")
+            val operationId = prefs.getString(JitMech.KEY_OPERATION_ID)
+            val generation = prefs.getString(JitMech.KEY_GENERATION)
+            val uiClickId = prefs.getString(JitMech.KEY_UI_CLICK_ID)
+            log("JIT_VERIFY op_id=${operationId ?: "unknown"} generation=${generation ?: "unknown"} " +
+                "ui_click_id=${uiClickId ?: "unknown"} skipped reason=evidence_busy read=none " +
+                "pedido=${pedido ?: "unknown"} pending_preserved=true write=none")
             return JitMech.Verify(
                 getprop = null,
                 pedido = pedido,
@@ -178,6 +211,9 @@ object JitMechAndroid {
                 notApplied = false,
                 pedidoRemoved = false,
                 skipped = "evidence_busy",
+                operationId = operationId,
+                generation = generation,
+                uiClickId = uiClickId,
             )
         }
         return try {

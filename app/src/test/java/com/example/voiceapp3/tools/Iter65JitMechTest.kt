@@ -12,8 +12,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /**
- * iter65 — механизм JIT по референсу 3.3.9 ([JitMech]). Литерал сверяется с ТЕКСТОМ ИЗ DEX
- * (`w0/la.run` case 0, jadx), цепочка исполняется настоящим `/bin/sh` с заглушками команд.
+ * iter65/67 — механизм JIT по reference flow ([JitMech]), с явным profile-property readback gate.
+ * Текущий chain исполняется настоящим `/bin/sh` с заглушками, включая отказ restart на mismatch.
  */
 class Iter65JitMechTest {
 
@@ -22,9 +22,18 @@ class Iter65JitMechTest {
     private class MemPrefs : JitMech.Prefs {
         val m = LinkedHashMap<String, Any>()
         var failWrites = false
-        override fun putBool(key: String, value: Boolean): Boolean { if (failWrites) return false; m[key] = value; return true }
+        var failWriteKey: String? = null
+        override fun putBool(key: String, value: Boolean): Boolean {
+            if (failWrites || failWriteKey == key) return false
+            m[key] = value
+            return true
+        }
         override fun getBool(key: String): Boolean? = m[key] as? Boolean
-        override fun putString(key: String, value: String): Boolean { if (failWrites) return false; m[key] = value; return true }
+        override fun putString(key: String, value: String): Boolean {
+            if (failWrites || failWriteKey == key) return false
+            m[key] = value
+            return true
+        }
         override fun getString(key: String): String? = m[key] as? String
         override fun remove(key: String): Boolean { m.remove(key); return true }
         override fun contains(key: String): Boolean = m.containsKey(key)
@@ -55,70 +64,68 @@ class Iter65JitMechTest {
     @Before fun setUp() { JitMech.resetForTest(); lines.clear() }
     @After fun tearDown() { JitMech.resetForTest() }
 
-    // ─────────── 1. литерал ───────────
+    // ─────────── 1. явная цепочка с покомандным readback ───────────
 
-    /** v67 approved click-chain: reference ordering plus runtime profile saver; `trimIndent` semantics. */
-    private fun dexLiteral(z4: Boolean): String = dexSource(z4).trimIndent()
-
-    /** DEX-цепочка плюс v67 profile saver; оба свойства ставятся до явного рестарта zygote. */
-    private fun dexSource(z4: Boolean): String {
-        val sb = StringBuilder("\n        svc wifi disable\n        _n=0\n        while [ \$_n -lt 20 ]; do\n          [ \"\$(ip rule show | grep -c 'oif wlan0')\" = \"0\" ] && break\n          sleep 1; _n=\$((_n + 1))\n        done\n        for _m in \$(grep ' /data/app/' /proc/mounts | awk '{print \$2}'); do\n          umount -l \"\$_m\" 2>/dev/null\n        done\n        setprop dalvik.vm.usejit ")
-        sb.append(if (z4) "true" else "false")
-        sb.append("\n        setprop dalvik.vm.usejitprofiles ")
-        sb.append(if (z4) "true" else "false")
-        sb.append("\n        setprop ctl.restart zygote\n    ")
-        return sb.toString()
+    @Test
+    fun chainSetsAndReadsBothRuntimePropertiesBeforeOneGatedRestart() {
+        for ((want, expected) in listOf(true to "true", false to "false")) {
+            val script = JitMech.chainScript(want)
+            assertEquals("svc wifi disable", script.lines().first())
+            val drain = script.indexOf("ip rule show")
+            val umount = script.indexOf("umount -l")
+            val usejitSet = script.indexOf("setprop dalvik.vm.usejit $expected")
+            val usejitRead = script.indexOf("getprop dalvik.vm.usejit")
+            val profilesSet = script.indexOf("setprop dalvik.vm.usejitprofiles $expected")
+            val profilesRead = script.indexOf("getprop dalvik.vm.usejitprofiles")
+            val restartRequest = script.indexOf("JIT_RESTART_REQUEST target=zygote status=sent")
+            val restart = script.indexOf("setprop ctl.restart zygote")
+            assertTrue(drain >= 0 && drain < umount && umount < usejitSet)
+            assertTrue(usejitSet < usejitRead && usejitRead < profilesSet && profilesSet < profilesRead)
+            assertTrue(profilesRead < restartRequest && restartRequest < restart)
+            assertEquals(1, Regex("setprop ctl\\.restart zygote").findAll(script).count())
+            assertTrue(script.contains("JIT_RESTART_REQUEST target=zygote status=skipped"))
+            assertTrue(script.contains("while [ \$_n -lt 20 ]"))
+            assertTrue(script.contains("grep ' /data/app/' /proc/mounts"))
+            assertFalse(script.contains("persist."))
+        }
     }
 
     @Test
-    fun chainIsTheDexLiteralByteForByte() {
-        assertEquals(dexLiteral(true), JitMech.chainScript(true))
-        assertEquals(dexLiteral(false), JitMech.chainScript(false))
-        // Числа фиксируют расширенную v67 runtime-цепочку; persist-свойства сюда не входят.
-        assertEquals(438, dexSource(true).length)
-        assertEquals(336, JitMech.chainScript(true).length)
-        assertEquals(338, JitMech.chainScript(false).length)
-        assertEquals("меняются только значения двух runtime-флагов",
-            JitMech.chainScript(true).replace("usejit true", "usejit false")
-                .replace("usejitprofiles true", "usejitprofiles false"), JitMech.chainScript(false))
-        assertTrue("влезает в один ADB-пакет",
-            AdbClient.inlinePayloadBytes(JitMech.chainScript(false)) <= 3_500)
-    }
-
-    @Test
-    fun chainOrder() {
-        val l = JitMech.chainScript(true).lines()
-        assertEquals("svc wifi disable", l.first())
-        assertEquals("setprop ctl.restart zygote", l.last())
-        val s = JitMech.chainScript(true)
-        val drain = s.indexOf("ip rule show")
-        val umount = s.indexOf("umount -l")
-        val usejit = s.indexOf("setprop dalvik.vm.usejit ")
-        val profiles = s.indexOf("setprop dalvik.vm.usejitprofiles ")
-        val restart = s.indexOf("setprop ctl.restart zygote")
-        assertTrue(s.indexOf("svc wifi disable") < drain && drain < umount && umount < usejit &&
-            usejit < profiles && profiles < restart)
-        assertEquals(1, Regex("ctl\\.restart").findAll(s).count())
-        assertTrue(s.contains("while [ \$_n -lt 20 ]"))
-        assertTrue(s.contains("grep ' /data/app/' /proc/mounts"))
+    fun chainOnlyChangesTheTwoExplicitRuntimeValues() {
+        val normalizedOn = JitMech.chainScript(true)
+            .replace("setprop dalvik.vm.usejit true", "setprop dalvik.vm.usejit false")
+            .replace("setprop dalvik.vm.usejitprofiles true", "setprop dalvik.vm.usejitprofiles false")
+            .replace("= \"true\"", "= \"false\"")
+        assertEquals(normalizedOn, JitMech.chainScript(false))
+        assertTrue(AdbClient.inlinePayloadBytes(JitMech.chainScript(false)) <= 3_500)
     }
 
     @Test
     fun chainHasNoForbiddenCommands() {
         for (want in listOf(true, false)) {
-            val s = JitMech.chainScript(want)
+            val script = JitMech.chainScript(want)
             for (bad in listOf("persist.", "rule del", "flush", "ndc", "settings",
                     "setenforce", "kill", "pkill", "route add", "iptables", "startSoftAp", "ap0")) {
-                assertFalse("в цепочке «$bad»", s.contains(bad))
+                assertFalse("в цепочке «$bad»", script.contains(bad))
             }
-            val cmds = s.lines().map { it.trim().split(' ').first() }.toSet()
-            assertEquals(setOf("svc", "_n=0", "while", "[", "sleep", "done", "for", "umount", "setprop"), cmds)
+            assertFalse("automatic JIT click does not force-stop packages", script.contains("am force-stop"))
+            assertFalse("automatic JIT click does not force compile", script.contains(" -f "))
+            assertEquals(1, Regex("setprop ctl\\.restart zygote").findAll(script).count())
         }
     }
 
     // ─────────── 1b. цепочка под настоящим /bin/sh ───────────
 
-    private fun runChain(rules: Int, mounts: List<String>, want: Boolean = true): List<String> {
+    private data class ChainRun(val calls: List<String>, val output: String, val rc: Int)
+
+    private fun runChain(
+        rules: Int,
+        mounts: List<String>,
+        want: Boolean = true,
+        readbackUseJit: String? = null,
+        readbackProfiles: String? = null,
+        failSetpropName: String? = null,
+    ): ChainRun {
         val dir = File.createTempFile("jit65", "").let { it.delete(); it.mkdirs(); it }
         try {
             val calls = File(dir, "calls.log")
@@ -129,7 +136,8 @@ class Iter65JitMechTest {
             }
             stub("svc", "")
             stub("sleep", "")
-            stub("setprop", "")
+            stub("setprop", "[ \"\$FAIL_SETPROP_NAME\" = \"\$1\" ] && exit 3; exit 0")
+            stub("getprop", "if [ \"\$1\" = dalvik.vm.usejit ]; then echo \"\$FAKE_USEJIT\"; else echo \"\$FAKE_PROFILES\"; fi")
             stub("umount", "")
             stub("ip", "i=0; while [ \$i -lt $rules ]; do echo \"\$i: from all oif wlan0 lookup wlan0\"; i=\$((i+1)); done")
             File(dir, "grep").apply {
@@ -140,33 +148,63 @@ class Iter65JitMechTest {
             val script = File(dir, "chain.sh").apply { writeText(JitMech.chainScript(want)) }
             val pb = ProcessBuilder("/bin/sh", script.path).redirectErrorStream(true)
             pb.environment()["PATH"] = dir.path + ":" + (System.getenv("PATH") ?: "/usr/bin:/bin")
+            pb.environment()["FAKE_USEJIT"] = readbackUseJit ?: if (want) "true" else "false"
+            pb.environment()["FAKE_PROFILES"] = readbackProfiles ?: if (want) "true" else "false"
+            pb.environment()["FAIL_SETPROP_NAME"] = failSetpropName ?: ""
             val p = pb.start()
-            p.inputStream.bufferedReader().readText()
-            assertTrue(p.waitFor(30, TimeUnit.SECONDS))
-            return if (calls.exists()) calls.readLines() else emptyList()
+            val output = p.inputStream.bufferedReader().readText()
+            assertTrue("chain shell timed out", p.waitFor(30, TimeUnit.SECONDS))
+            return ChainRun(if (calls.exists()) calls.readLines() else emptyList(), output, p.exitValue())
         } finally { dir.deleteRecursively() }
     }
 
     @Test
-    fun drainStopsAtOnceWhenNoRules() {
-        val c = runChain(rules = 0, mounts = emptyList())
+    fun drainStopsAtOnceWhenNoRulesAndReadbacksAllowOneRestart() {
+        val run = runChain(rules = 0, mounts = emptyList())
+        val c = run.calls
+        assertEquals(0, run.rc)
         assertEquals("svc wifi disable", c.first())
-        assertEquals(1, c.count { it.startsWith("ip rule show") })
+        assertEquals(1, c.count { it == "ip rule show" })
         assertEquals(0, c.count { it.startsWith("sleep") })
-        assertEquals("setprop ctl.restart zygote", c.last())
-        assertEquals(listOf("setprop dalvik.vm.usejit true", "setprop dalvik.vm.usejitprofiles true",
-            "setprop ctl.restart zygote"), c.filter { it.startsWith("setprop") })
+        assertEquals(listOf(
+            "setprop dalvik.vm.usejit true", "getprop dalvik.vm.usejit",
+            "setprop dalvik.vm.usejitprofiles true", "getprop dalvik.vm.usejitprofiles",
+            "setprop ctl.restart zygote",
+        ), c.filter { it.startsWith("setprop") || it.startsWith("getprop") })
+        assertTrue(run.output.contains("JIT_RESTART_REQUEST target=zygote status=sent"))
     }
 
     @Test
-    fun drainGivesUpAfterTwentyIterations() {
-        val c = runChain(rules = 99, mounts = emptyList(), want = false)
-        assertEquals(20, c.count { it.startsWith("ip rule show") })
+    fun drainGivesUpAfterTwentyIterationsAndCanApplyOffAfterReadback() {
+        val run = runChain(rules = 99, mounts = emptyList(), want = false)
+        val c = run.calls
+        assertEquals(20, c.count { it == "ip rule show" })
         assertEquals(20, c.count { it == "sleep 1" })
         assertEquals(1, c.count { it == "setprop ctl.restart zygote" })
-        assertEquals("setprop dalvik.vm.usejit false", c[c.size - 3])
-        assertEquals("setprop dalvik.vm.usejitprofiles false", c[c.size - 2])
+        assertTrue(c.indexOf("setprop dalvik.vm.usejit false") < c.indexOf("getprop dalvik.vm.usejit"))
+        assertTrue(c.indexOf("setprop dalvik.vm.usejitprofiles false") < c.indexOf("getprop dalvik.vm.usejitprofiles"))
         assertEquals("setprop ctl.restart zygote", c.last())
+    }
+
+    @Test
+    fun restartIsSkippedWhenEitherPropertyReadbackDoesNotMatch() {
+        val usejitMismatch = runChain(0, emptyList(), want = true, readbackUseJit = "false")
+        assertFalse(usejitMismatch.calls.any { it == "setprop ctl.restart zygote" })
+        assertTrue(usejitMismatch.output.contains("JIT_RESTART_REQUEST target=zygote status=skipped"))
+        assertTrue(usejitMismatch.output.contains("JIT_STEP name=usejit setprop_rc=0 readback_rc=0 readback=false"))
+
+        val profilesMismatch = runChain(0, emptyList(), want = true, readbackProfiles = "false")
+        assertFalse(profilesMismatch.calls.any { it == "setprop ctl.restart zygote" })
+        assertTrue(profilesMismatch.output.contains("JIT_RESTART_REQUEST target=zygote status=skipped"))
+        assertTrue(profilesMismatch.output.contains("JIT_STEP name=usejitprofiles setprop_rc=0 readback_rc=0 readback=false"))
+    }
+
+    @Test
+    fun restartIsSkippedWhenSetpropFailsEvenIfReadbackMatches() {
+        val run = runChain(0, emptyList(), want = true, failSetpropName = "dalvik.vm.usejitprofiles")
+        assertFalse(run.calls.any { it == "setprop ctl.restart zygote" })
+        assertTrue(run.output.contains("JIT_STEP name=usejitprofiles setprop_rc=3"))
+        assertTrue(run.output.contains("JIT_RESTART_REQUEST target=zygote status=skipped"))
     }
 
     @Test
@@ -175,7 +213,7 @@ class Iter65JitMechTest {
             "/dev/block/dm-2 /data/app/com.a-1==/base.apk ext4 ro 0 0",
             "/dev/block/dm-2 /data/data/com.b ext4 rw 0 0",
             "tmpfs /data/app/com.c-2==/lib tmpfs rw 0 0",
-            "/dev/block/dm-0 /system ext4 ro 0 0"))
+            "/dev/block/dm-0 /system ext4 ro 0 0")).calls
         val um = c.filter { it.startsWith("umount") }
         assertEquals(listOf("umount -l /data/app/com.a-1==/base.apk", "umount -l /data/app/com.c-2==/lib"), um)
         assertTrue(c.indexOfLast { it.startsWith("umount") } < c.indexOf("setprop dalvik.vm.usejit true"))
@@ -233,25 +271,40 @@ class Iter65JitMechTest {
         assertEquals(true, prefs.m["jit_pedido"])
         assertEquals(true, prefs.m["perf_auto_otimizar"])
         assertEquals("wifi=1", prefs.m["jit_restaurar"])
-        assertEquals(4, prefs.m.size)
+        assertEquals(7, prefs.m.size)
+        assertEquals("unknown", prefs.m[JitMech.KEY_GENERATION])
+        assertEquals("unknown", prefs.m[JitMech.KEY_UI_CLICK_ID])
         val due = prefs.m[JitLearningPolicy.NEXT_ROUND_PREF]?.toString()?.toLongOrNull()
         assertTrue("first speed-profile round is due after about two hours",
             due != null && due - before in JitLearningPolicy.FIRST_ROUND_DELAY_MS..(JitLearningPolicy.FIRST_ROUND_DELAY_MS + 1_000L))
-        assertTrue(lines.contains("dalvik.vm.usejit -> true; reiniciando o framework"))
+        assertTrue(lines.any { it.startsWith("JIT_INTENT ") && it.contains("want=on") })
         assertEquals(listOf(JitMech.chainScript(true) to 40_000), shell.calls)
         assertTrue(r.sent && r.prefsOk)
         assertFalse("флаг снят после возврата", JitMech.busy())
     }
 
     @Test
-    fun clickOffWithWifiUnreadableSavesWifi0AndClearsRoundSchedule() {
+    fun requiredRestorePreferenceFailureBlocksTheRuntimeChain() {
+        val prefs = MemPrefs().apply { failWriteKey = JitMech.KEY_RESTAURAR }
+        val shell = FakeShell { 0 to "" }
+        val result = JitMech.click(prefs, FakeWifi(true), shell, want = true, log = ::log)
+        assertFalse(result.sent)
+        assertEquals("prefs_write_or_readback_failed", result.refused)
+        assertFalse(result.prefsOk)
+        assertTrue("no runtime command when restore evidence is not saved", shell.calls.isEmpty())
+        assertTrue(lines.any { it.contains("phase=prefs") && it.contains("transport=not_sent") })
+    }
+
+    @Test
+    fun clickOffWithWifiUnreadablePreservesRoundDueEvidence() {
         val prefs = MemPrefs().apply { m[JitLearningPolicy.NEXT_ROUND_PREF] = "123" }
         JitMech.click(prefs, FakeWifi(null), FakeShell { 0 to "" }, want = false, log = ::log)
         assertEquals("wifi=0", prefs.m["jit_restaurar"])
         assertEquals(false, prefs.m["jit_pedido"])
         assertEquals(false, prefs.m["perf_auto_otimizar"])
-        assertFalse(prefs.contains(JitLearningPolicy.NEXT_ROUND_PREF))
-        assertTrue(lines.contains("dalvik.vm.usejit -> false; reiniciando o framework"))
+        assertTrue(prefs.contains(JitLearningPolicy.NEXT_ROUND_PREF))
+        assertEquals("123", prefs.m[JitLearningPolicy.NEXT_ROUND_PREF])
+        assertTrue(lines.any { it.startsWith("JIT_INTENT ") && it.contains("want=off") && it.contains("round_due_policy=preserve") })
     }
 
     /** 1.0.66: транспорт, который умеет доказать доставку (adbd ответил OKAY на OPEN). */
@@ -272,11 +325,12 @@ class Iter65JitMechTest {
         assertEquals("одна команда — литерал", listOf(JitMech.chainScript(true)), shell.calls)
         val sent = lines.filter { it.startsWith("JIT_CHAIN_SENT ") }
         assertEquals(1, sent.size)
-        assertTrue(sent[0], sent[0].startsWith("JIT_CHAIN_SENT want=true "))
-        val iFramework = lines.indexOf("dalvik.vm.usejit -> true; reiniciando o framework")
+        assertTrue(sent[0], sent[0].startsWith("JIT_CHAIN_SENT op_id="))
+        assertTrue(sent[0], sent[0].contains("want=true") && sent[0].contains("meaning=remote_shell_started_not_success"))
+        val iIntent = lines.indexOfFirst { it.startsWith("JIT_INTENT ") && it.contains("want=on") }
         val iSent = lines.indexOf(sent[0])
         val iRet = lines.indexOfFirst { it.startsWith("JIT_CHAIN_RETURNED ") }
-        assertTrue("порядок: reiniciando → SENT → RETURNED", iFramework in 0 until iSent && iSent < iRet)
+        assertTrue("порядок: intent → SENT → RETURNED", iIntent in 0 until iSent && iSent < iRet)
         assertTrue(r.delivered)
         assertTrue(lines[iRet], lines[iRet].contains("delivered=true"))
     }
@@ -354,7 +408,9 @@ class Iter65JitMechTest {
         val v = JitMech.verify(prefs, FakeShell { 0 to "true\n" }, ::log)
         assertEquals(true, v.ok); assertFalse(v.notApplied)
         assertFalse(prefs.contains("jit_pedido"))
-        assertTrue(lines.any { it.contains("JIT_VERIFY pedido=true property=dalvik.vm.usejit:true") })
+        assertTrue(lines.any {
+            it.contains("JIT_VERIFY ") && it.contains("pedido=true property=dalvik.vm.usejit:true")
+        })
     }
 
     @Test
@@ -364,6 +420,29 @@ class Iter65JitMechTest {
         assertEquals(true, v.ok); assertFalse(v.notApplied)
         assertFalse("the property match clears the click request", prefs.contains("jit_pedido"))
         assertEquals("true", v.propertyFact?.raw)
+    }
+
+    @Test
+    fun verifyDoesNotClearANewerRequestThatRacesThePropertyRead() {
+        val prefs = MemPrefs().apply {
+            m[JitMech.KEY_PEDIDO] = true
+            m[JitMech.KEY_OPERATION_ID] = "old-op"
+            m[JitMech.KEY_GENERATION] = "1"
+            m[JitMech.KEY_UI_CLICK_ID] = "10"
+        }
+        val shell = FakeShell {
+            prefs.m[JitMech.KEY_PEDIDO] = false
+            prefs.m[JitMech.KEY_OPERATION_ID] = "new-op"
+            prefs.m[JitMech.KEY_GENERATION] = "2"
+            prefs.m[JitMech.KEY_UI_CLICK_ID] = "11"
+            0 to "true"
+        }
+        val result = JitMech.verify(prefs, shell, ::log)
+        assertEquals("stale_request", result.skipped)
+        assertNull(result.ok)
+        assertEquals(false, prefs.getBool(JitMech.KEY_PEDIDO))
+        assertEquals("new-op", prefs.getString(JitMech.KEY_OPERATION_ID))
+        assertTrue(lines.any { it.contains("reason=stale_request") && it.contains("pending_preserved=true") })
     }
 
     @Test
@@ -398,6 +477,8 @@ class Iter65JitMechTest {
         assertNull(v.getprop)
         assertEquals("no_pedido", v.skipped)
         assertTrue("no property command is sent without a click request", shell.calls.isEmpty())
-        assertTrue(lines.any { it.contains("JIT_VERIFY skipped reason=no_pedido") })
+        assertTrue(lines.any {
+            it.contains("JIT_VERIFY ") && it.contains("skipped reason=no_pedido")
+        })
     }
 }

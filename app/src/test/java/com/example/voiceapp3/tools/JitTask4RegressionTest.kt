@@ -107,11 +107,12 @@ class JitTask4RegressionTest {
         val adapter = source("src/main/java/com/example/voiceapp3/tools/JitMechAndroid.kt")
         val click = section(
             adapter,
-            "fun click(app: Context, want: Boolean)",
+            "fun click(",
             "fun watchdogStart(",
         )
         assertTrue(click.contains("JitEvidenceGate.tryAcquire()"))
-        assertTrue(click.contains("JitMech.click(prefs, AndroidWifi(app), AndroidShell, want, log)"))
+        assertTrue(click.contains("JitMech.click("))
+        assertTrue(click.contains("operationId, generation, uiClickId, isCurrent, resetAutoRoundDue"))
         assertTrue(click.contains("finally") && click.contains("JitEvidenceGate.release()"))
         assertTrue("a read contention refuses the click before any property chain is sent",
             click.contains("no JIT property command sent"))

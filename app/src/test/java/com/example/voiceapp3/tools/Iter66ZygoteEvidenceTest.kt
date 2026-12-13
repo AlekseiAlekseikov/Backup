@@ -39,7 +39,7 @@ class Iter66ZygoteEvidenceTest {
     fun androidWrapperRecordsBeforeClickAndComparesAfterRestart() {
         val m = src("JitMechAndroid.kt")
         assertTrue(m.contains("android.system.Os.getppid()"))
-        val click = m.substringAfter("fun click(app: Context, want: Boolean)").substringBefore("\n    fun ")
+        val click = m.substringAfter("fun click(").substringBefore("\n    fun watchdogStart(")
         assertTrue(click, click.contains("JitMech.KEY_ZYGOTE_ANTES") && click.contains("JIT_ZYGOTE before"))
         assertTrue("запись pid — только если клик не будет отклонён busy", click.contains("!JitMech.busy()"))
         assertTrue("цепочка по-прежнему одна и та же", click.contains("JitMech.click("))

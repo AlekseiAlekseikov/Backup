@@ -101,8 +101,11 @@ class Iter65JitAndroidTest {
         }
         JitMech.click(JitMechAndroid.DualPrefs({ cps }, { dps }), wifi, shell, true) {}
         for (s in listOf(cps, dps)) {
-            assertEquals(setOf(JitMech.KEY_PEDIDO, JitMech.KEY_AUTO, JitMech.KEY_RESTAURAR,
-                JitLearningPolicy.NEXT_ROUND_PREF), s.m.keys)
+            assertEquals(setOf(
+                JitMech.KEY_PEDIDO, JitMech.KEY_AUTO, JitMech.KEY_RESTAURAR,
+                JitMech.KEY_OPERATION_ID, JitMech.KEY_GENERATION, JitMech.KEY_UI_CLICK_ID,
+                JitLearningPolicy.NEXT_ROUND_PREF,
+            ), s.m.keys)
             assertEquals("wifi=1", s.m[JitMech.KEY_RESTAURAR])
             val due = s.m[JitLearningPolicy.NEXT_ROUND_PREF]?.toString()?.toLongOrNull()
             assertTrue("both preference copies schedule the first round in about two hours",
@@ -136,6 +139,7 @@ class Iter65JitAndroidTest {
             stub("ip", "echo \"ip \$*\" >> ${log.path}")
             stub("sleep", "echo \"sleep \$*\" >> ${log.path}")
             stub("setprop", "echo \"setprop \$*\" >> ${log.path}")
+            stub("getprop", "echo \"getprop \$*\" >> ${log.path}; echo false")
             stub("umount", "echo \"umount \$*\" >> ${log.path}")
             val cmd = JitMech.chainScript(false)
             val wrapped = "sh -c '" + cmd.replace("'", "'\\''") + "'; echo \"__ADB_RC=\$?\""
@@ -150,7 +154,9 @@ class Iter65JitAndroidTest {
             assertEquals("svc wifi disable", calls.first())
             assertEquals("ip rule show", calls[1])
             assertEquals(listOf("setprop dalvik.vm.usejit false", "setprop dalvik.vm.usejitprofiles false",
-                "setprop ctl.restart zygote"), calls.takeLast(3))
+                "setprop ctl.restart zygote"), calls.filter { it.startsWith("setprop ") })
+            assertTrue(calls.containsAll(listOf("getprop dalvik.vm.usejit", "getprop dalvik.vm.usejitprofiles")))
+            assertTrue(out.contains("JIT_RESTART_REQUEST target=zygote status=sent"))
             assertFalse(calls.any { it.startsWith("sleep") })
         } finally {
             dir.deleteRecursively()

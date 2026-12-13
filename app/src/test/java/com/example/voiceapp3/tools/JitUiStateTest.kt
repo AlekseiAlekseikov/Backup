@@ -92,8 +92,8 @@ class JitUiStateTest {
             panel.contains("JIT_UI stale_diagnostic skipped generation_changed"))
         assertFalse("readback does not reposition the user-intent toggle", panel.contains("applyJitFact(fresh)"))
         assertTrue("runtime evidence text is explicit", panel.contains("runtime activity:"))
-        assertFalse("new JIT buttons are not introduced",
-            panel.contains("addButton(\"JIT") || panel.contains("text = \"JIT"))
+        assertTrue("saved ON exposes a separate explicit re-apply action",
+            panel.contains("Повторно применить JIT ON…") && panel.contains("confirmJitApplyOn()"))
     }
 
     @Test
@@ -163,7 +163,7 @@ class JitUiStateTest {
         // `no_pedido` gates the verification operation only; it must not gate the independent
         // read-only runtime fact that ToolsBackend.state() requests for the panel snapshot.
         val performance = code("src/main/java/com/example/voiceapp3/tools/AppPerformance.kt")
-        val factStart = performance.indexOf("fun jitRuntimeFact(context: Context)")
+        val factStart = performance.indexOf("fun jitRuntimeFact(context: Context, source: String = \"read_only\")")
         val factEnd = performance.indexOf("fun jitRuntimeFactCached()", factStart)
         assertTrue("runtime fact reader can be located", factStart >= 0 && factEnd > factStart)
         val factReader = performance.substring(factStart, factEnd)

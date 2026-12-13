@@ -62,7 +62,7 @@ class JitPeriodicRuntimeProbeTest {
             "private fun runPeriodicJitRuntimeProbe(",
             "private fun scheduleJitFactRetry(",
         )
-        assertTrue(periodic.contains("jitRuntimeFact(app)"))
+        assertTrue(periodic.contains("jitRuntimeFact(app, source = \"periodic\")"))
         assertTrue(periodic.contains("source = \"periodic\""))
         assertTrue(periodic.contains("logJitRuntimeFact("))
         assertTrue(periodic.contains("logJitArtifactDiagnostics("))

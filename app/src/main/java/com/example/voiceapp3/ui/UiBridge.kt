@@ -495,6 +495,8 @@ class UiBridge(
                     // снимок не выдаётся за подтверждение этой записи.
                     val clickId = obj.get("clickId")?.takeIf { it.isJsonPrimitive }
                         ?.let { runCatching { it.asLong }.getOrNull() } ?: -1L
+                    val jitGeneration = obj.get("jitGeneration")?.takeIf { it.isJsonPrimitive }
+                        ?.let { runCatching { it.asInt }.getOrNull() }
                     if (key == null || element == null) null
                     else {
                         val value: Any = if (element.isJsonPrimitive && element.asJsonPrimitive.isBoolean) {
@@ -502,16 +504,17 @@ class UiBridge(
                         } else {
                             element.asString
                         }
-                        Triple(key, value, clickId)
+                        Triple(key, value, clickId to jitGeneration)
                     }
                 }.getOrElse { Log.w(TAG, "settings.change parse failed", it); null }
                 if (parsed != null) {
-                    val (key, value, clickId) = parsed
+                    val (key, value, clickMeta) = parsed
+                    val (clickId, jitGeneration) = clickMeta
                     if (key == "theme") {
                         TelemetryPrefsMirror.rememberShellTheme(activity, value.toString())
                     }
                     com.example.voiceapp3.tools.BgWorker.run("UiBridge.settings.change/$key", {
-                        tools.applyFromUi(key, value, clickId)
+                        tools.applyFromUi(key, value, clickId, jitGeneration)
                     }) { res ->
                         res.getOrNull()?.let { result ->
                             lastToolsResult = result
@@ -705,10 +708,28 @@ class UiBridge(
             // ── iter33j §4.2/§4.3: точечные действия вместо «перезагрузки ГУ» ──────────
             // Все четыре — одна операция на клик, результат в общем блоке итогов и в лог.
             "perf.jitRound" -> {
+                val confirmed = runCatching {
+                    JsonParser.parseString(data).asJsonObject.get("confirmed")?.asBoolean == true
+                }.getOrDefault(false)
+                AppLog.i(TAG, "JIT_MANUAL_SWEEP event=queued confirmed=$confirmed source=owner_dialog write=none")
                 com.example.voiceapp3.tools.BgWorker.run("UiBridge.perf.jitRound", {
-                    AppPerformance.jitRound(activity)
+                    AppPerformance.jitRound(activity, confirmed)
                 }) { res ->
                     res.getOrNull()?.let { result -> lastToolsResult = result; pushToolsState() }
+                }
+            }
+            "perf.jitApplyOn" -> {
+                val args = runCatching { JsonParser.parseString(data).asJsonObject }.getOrNull()
+                val confirmed = runCatching { args?.get("confirmed")?.asBoolean == true }.getOrDefault(false)
+                val generation = runCatching { args?.get("generation")?.asInt }.getOrNull()
+                val clickId = runCatching { args?.get("clickId")?.asLong }.getOrNull()
+                AppLog.i(TAG, "JIT_UI_ACTION event=apply_on queued=true confirmed=$confirmed " +
+                    "click_id=${clickId ?: "unknown"} generation=${generation ?: "unknown"} source=owner_dialog write=none")
+                com.example.voiceapp3.tools.BgWorker.run("UiBridge.perf.jitApplyOn", {
+                    AppPerformance.applyJitOn(activity, confirmed, generation, clickId)
+                }) { res ->
+                    res.getOrNull()?.let { result -> lastToolsResult = result; pushToolsState() }
+                    res.exceptionOrNull()?.let { AppLog.w(TAG, "perf.jitApplyOn failed error=${it.javaClass.simpleName}") }
                 }
             }
             "perf.optimizeAll" -> {

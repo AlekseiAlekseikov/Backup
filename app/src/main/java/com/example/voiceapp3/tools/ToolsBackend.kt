@@ -309,7 +309,12 @@ enum class Choice(
      * породит (включая ADB_*, `VERIFY EXEC`, `← execute`). Без этого `grep "op=…" app.log`
      * не собрал бы цепочку «клик → ADB → итог».
      */
-    fun set(toggle: Toggle, value: Boolean): ToolsResult {
+    fun set(
+        toggle: Toggle,
+        value: Boolean,
+        expectedJitGeneration: Int? = null,
+        uiClickId: Long? = null,
+    ): ToolsResult {
         // §4.1 iter46: ревизия растёт ДО побочных эффектов — снимок, начатый раньше, будет
         // перечитан (UiBridge.readToolsState), а не показан как согласованный.
         writeRevision.incrementAndGet()
@@ -317,7 +322,23 @@ enum class Choice(
         val cat = toggleCat(toggle)
         LogKit.opStart(op, cat, toggle.pref, "click")
         val t0 = android.os.SystemClock.uptimeMillis()
-        val res = LogKit.withOp(op) { setImpl(toggle, value) }
+        val staleJitClick = toggle == Toggle.PERF_JIT && expectedJitGeneration != null &&
+            expectedJitGeneration != AppPerformance.jitGeneration()
+        val res = if (staleJitClick) {
+            LogKit.withOp(op) {
+                ToolsResult("settings.${toggle.key}", toggle.title, listOf(ToolsStep(
+                    step = "jit_stale_generation",
+                    command = "settings.change click_id=$uiClickId generation=$expectedJitGeneration",
+                    startedAtMs = t0, finishedAtMs = SystemClock.uptimeMillis(), exitCode = 1,
+                    expected = "latest user click generation=${AppPerformance.jitGeneration()}",
+                    actual = "stale generation; preference write and runtime command skipped",
+                    stderr = "stale_generation",
+                    status = ToolsStep.Status.BLOCKED,
+                )))
+            }
+        } else {
+            LogKit.withOp(op) { setImpl(toggle, value, expectedJitGeneration, uiClickId) }
+        }
         val dur = android.os.SystemClock.uptimeMillis() - t0
         emitOpSteps(op, res)
         // iter33b D2: PARTIAL больше не засчитывается как успех — иначе `steps=2/2` стояло
@@ -336,7 +357,8 @@ enum class Choice(
     private fun toggleCat(t: Toggle): String = when (t) {
         Toggle.HVAC_DIGITAL_BATT, Toggle.HVAC_DIGITAL_TEMP, Toggle.HVAC_DIGITAL_EXT_TEMP -> "HVAC"
         Toggle.TTL_65 -> "TTL"
-        Toggle.PERF_VIDEO, Toggle.PERF_JIT -> "VIDEO"
+        Toggle.PERF_VIDEO -> "VIDEO"
+        Toggle.PERF_JIT -> "JIT"
         Toggle.WINDOW_DRIVER_ON_DOOR, Toggle.WINDOW_OPPOSITE_ON_DOOR -> "WIN"
         Toggle.LOCK_SOUND, Toggle.UNLOCK_SOUND -> "LOCK"
         else -> "UI"
@@ -368,7 +390,12 @@ enum class Choice(
         }
     }
 
-    private fun setImpl(toggle: Toggle, value: Boolean): ToolsResult {
+    private fun setImpl(
+        toggle: Toggle,
+        value: Boolean,
+        expectedJitGeneration: Int? = null,
+        uiClickId: Long? = null,
+    ): ToolsResult {
         val steps = ArrayList<ToolsStep>(3)
 
         steps += toolsStep(
@@ -490,7 +517,7 @@ enum class Choice(
                 return AppPerformance.setVideo60Fps(appContext, value)
             }
             Toggle.PERF_JIT -> {
-                return AppPerformance.setAutoOptimize(appContext, value)
+                return AppPerformance.setAutoOptimize(appContext, value, expectedJitGeneration, uiClickId)
             }
             Toggle.UNLOCK_SOUND -> {
                 // Звук открытия двери проигрывается в WindowDoors.onDoorChanged —
@@ -1044,7 +1071,7 @@ enum class Choice(
      * Возвращает `null`, если ключ реестру неизвестен (тогда его обрабатывает
      * прежний путь шелла — телеметрические ключи `auto`/`gps`/`cont`/...).
      */
-    fun applyFromUi(key: String, value: Any?): ToolsResult? = applyFromUiImpl(key, value)
+    fun applyFromUi(key: String, value: Any?): ToolsResult? = applyFromUiImpl(key, value, null, null)
 
     /**
      * iter53 §9.1: запись + ДОКАЗАТЕЛЬСТВО для конкретного клика.
@@ -1053,8 +1080,16 @@ enum class Choice(
      * ревизией записи на момент её завершения ([writeRevision]). Только эта пара доказывает,
      * что снимок видел результат ИМЕННО этой записи; количество ответов ничего не доказывает.
      */
-    fun applyFromUi(key: String, value: Any?, clickId: Long): ToolsResult? {
-        val res = applyFromUiImpl(key, value)
+    fun applyFromUi(key: String, value: Any?, clickId: Long): ToolsResult? =
+        applyFromUi(key, value, clickId, null)
+
+    fun applyFromUi(
+        key: String,
+        value: Any?,
+        clickId: Long,
+        expectedJitGeneration: Int?,
+    ): ToolsResult? {
+        val res = applyFromUiImpl(key, value, expectedJitGeneration, clickId)
         if (res != null && clickId >= 0) {
             // Ревизия «запись ЗАВЕРШЕНА» растёт здесь, а не только в начале записи: иначе снимок,
             // прочитанный в середине записи (ревизия уже выросла), мог бы «подтвердить» её
@@ -1115,7 +1150,12 @@ enum class Choice(
         return persist.none { it.status == ToolsStep.Status.FAILED }
     }
 
-    private fun applyFromUiImpl(key: String, value: Any?): ToolsResult? {
+    private fun applyFromUiImpl(
+        key: String,
+        value: Any?,
+        expectedJitGeneration: Int? = null,
+        uiClickId: Long? = null,
+    ): ToolsResult? {
         Toggle.fromKey(key)?.let { toggle ->
             val b = when (value) {
                 is Boolean -> value
@@ -1139,7 +1179,7 @@ enum class Choice(
                     )
                 )
             )
-            val res = set(toggle, b)
+            val res = set(toggle, b, expectedJitGeneration, uiClickId)
             AppLog.logToggle(appContext, key, b, res)
             return res
         }

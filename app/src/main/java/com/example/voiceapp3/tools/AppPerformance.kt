@@ -4,6 +4,7 @@ import com.example.voiceapp3.tools.Prefs2
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.util.Log
 import com.google.gson.JsonArray
 import java.io.BufferedReader
@@ -21,9 +22,9 @@ import java.io.InputStreamReader
  *     - Рестарт службы mediacodec
  *     - Сохранение: perf_video_60fps, vcodec_60fps
  *  2. Учиться и оптимизировать самостоятельно (JIT):
- *     - Переключатель perfJit / dalvik.vm.usejit
- *     - Оптимизация профилей dex2oat (cmd package compile -m speed-profile -a)
- *     - Сохранение: perf_auto_otimizar
+ *     - Saved user intent is separate from read-only runtime properties and process evidence.
+ *     - Guarded speed-profile work uses only the selected Keep-Alive allowlist (max two per round).
+ *     - Runtime JIT properties are changed only by the explicit user-action chain.
  *  3. Всегда активные приложения (Keep-Alive):
  *     - Предотвращение убийства фоновых приложений (oom_score_adj -900, deviceidle whitelist)
  *     - Список пакетов: background_keep_alive_prefs -> packages
@@ -277,68 +278,252 @@ object AppPerformance {
     /**
      * Переключение режима JIT и фонового обучения.
      */
-    fun setAutoOptimize(context: Context, enabled: Boolean): ToolsResult {
+    fun setAutoOptimize(
+        context: Context,
+        enabled: Boolean,
+        expectedJitGeneration: Int? = null,
+        uiClickId: Long? = null,
+    ): ToolsResult {
         BgWorker.assertNotMain("AppPerformance.setAutoOptimize")
+        val app = context.applicationContext
+        val opId = LogKit.currentOp() ?: LogKit.newOpId()
         val steps = mutableListOf<ToolsStep>()
         val now = System.currentTimeMillis()
+        val expectedIntent = if (enabled) "on" else "off"
         try {
-            // preference пишет клик — как `w0/j9.onClick`: `perf_auto_otimizar` пишется вместе с
-            // `jit_pedido` и `jit_restaurar` (`JitMechAndroid.click` → `JitMech.click`).
-            steps.add(
-                ToolsStep(
-                    step = "perf_pref",
-                    command = "prefs.putBoolean(perf_auto_otimizar, $enabled) — пишет JitMech.click",
-                    startedAtMs = now,
-                    finishedAtMs = System.currentTimeMillis(),
-                    exitCode = 0,
-                    stdout = "deferred",
-                    status = ToolsStep.Status.OK
+            val currentGeneration = jitGeneration.get()
+            if (expectedJitGeneration != null && expectedJitGeneration != currentGeneration) {
+                val step = jitRoundGateStep(
+                    "jit_stale_generation", "stale_generation expected=$expectedJitGeneration current=$currentGeneration; no preference/runtime write", BLOCKED
                 )
-            )
+                steps += step
+                AppLog.i(TAG, "JIT_INTENT op_id=$opId ui_click_id=${uiClickId ?: "unknown"} " +
+                    "generation=$expectedJitGeneration want=$expectedIntent result=BLOCKED reason=stale_generation write=none")
+                return ToolsResult("settings.perfJit", "Учиться и оптимизировать самостоятельно (JIT)", steps)
+            }
+            val storedIntent = jitIntentState(app)
+            AppLog.i(TAG, "JIT_INTENT op_id=$opId ui_click_id=${uiClickId ?: "unknown"} " +
+                "generation=${expectedJitGeneration ?: currentGeneration} source=toggle_click " +
+                "want=$expectedIntent stored=$storedIntent pref_readback=${storedIntent == expectedIntent}")
+            if (storedIntent != expectedIntent) {
+                // Persist/readback disagreement is not permission to send a runtime property chain.
+                invalidateJitAutoRoundSchedule("intent_not_confirmed")
+                steps += ToolsStep(
+                    step = "perf_pref_readback",
+                    command = "Prefs2.readBoolean($PREF_PERF_AUTO_OPTIMIZE)",
+                    startedAtMs = now, finishedAtMs = System.currentTimeMillis(), exitCode = 1,
+                    expected = expectedIntent, actual = storedIntent,
+                    stderr = "сохранённое намерение не подтверждено; цепочка JIT не отправлена",
+                    status = ToolsStep.Status.BLOCKED,
+                )
+                return ToolsResult(
+                    action = "settings.perfJit",
+                    title = "Учиться и оптимизировать самостоятельно (JIT)",
+                    steps = steps,
+                )
+            }
+            steps.add(ToolsStep(
+                step = "perf_pref_readback",
+                command = "Prefs2.readBoolean($PREF_PERF_AUTO_OPTIMIZE)",
+                startedAtMs = now, finishedAtMs = System.currentTimeMillis(), exitCode = 0,
+                expected = expectedIntent, actual = storedIntent,
+                stdout = "сохранённое намерение подтверждено до runtime-действия",
+                status = ToolsStep.Status.OK,
+            ))
 
-            // v67: click-chain выставляет runtime `usejit` и `usejitprofiles` перед одним restart.
-            // Persist-свойства JIT не пишутся; boot-time применения нет.
-            val zygotePatch = jitApplyWithZygote(context, enabled)
+            // Runtime properties are changed only by this explicit user-action path.
+            val actionGeneration = expectedJitGeneration ?: run {
+                markJitClick()
+                jitGeneration.get()
+            }
+            val zygotePatch = jitApplyWithZygote(app, enabled, actionGeneration, uiClickId, opId)
             steps.addAll(zygotePatch)
-
+            val deliveryConfirmed = zygotePatch.any {
+                it.step == "perf_zygote" && it.actual.contains("delivery_confirmed=true")
+            }
+            val actionStillCurrent = jitGeneration.get() == actionGeneration && jitIntentState(app) == expectedIntent
+            if (actionStillCurrent) {
+                scheduleJitPostClickReconcile(app, "jit_toggle", opId, actionGeneration, enabled)
+            } else {
+                AppLog.i(TAG, "JIT_POST_CLICK_READBACK terminal op_id=$opId source=jit_toggle " +
+                    "generation=$actionGeneration current_generation=${jitGeneration.get()} " +
+                    "result=SKIP reason=stale_action write=none")
+            }
             steps.add(ToolsStep(
                 step = "jit_round_schedule",
-                command = if (enabled) "через ~2 ч speed-profile по накопленным профилям; затем ежедневно"
-                    else "отложенные раунды отключены вместе с JIT",
-                startedAtMs = now, finishedAtMs = System.currentTimeMillis(), exitCode = 0,
-                expected = "pref=on, runtime usejit+profiles=true, MemAvailable>=350 MiB, профиль непустой",
-                actual = if (enabled) "schedule_after_channel_recovery; no force-stop"
-                    else "cancelled_on_explicit_disable",
-                status = ToolsStep.Status.OK
+                command = if (enabled) "read-only post-click reconciliation; profile round remains due after accumulation window"
+                    else "explicit OFF invalidates pending rounds; due-time evidence is preserved",
+                startedAtMs = now, finishedAtMs = System.currentTimeMillis(), exitCode = if (enabled && !deliveryConfirmed) 1 else 0,
+                expected = "pref $expectedIntent readback confirmed; runtime is read-only and rechecked before any speed-profile compile",
+                actual = "post_click_readback_queued=$actionStillCurrent delivery_confirmed=$deliveryConfirmed " +
+                    "auto_profile_compile_now=false generation=$actionGeneration",
+                status = if (!enabled || deliveryConfirmed) ToolsStep.Status.PARTIAL else BLOCKED,
             ))
-            // Возврат после отключения Wi-Fi — только после окна восстановления; при успешном
-            // рестарте zygote этот процесс погибает и новый запуск спланирует тот же due из prefs.
-            scheduleAutoJitRoundAfterClick(context, "jit_click_return")
-
             return ToolsResult(
                 action = "settings.perfJit",
                 title = "Учиться и оптимизировать самостоятельно (JIT)",
-                steps = steps
+                steps = steps,
             )
         } catch (e: Exception) {
-            Log.e(TAG, "Error setting auto optimize", e)
-            steps.add(
-                ToolsStep(
-                    step = "perf_error",
-                    command = "setAutoOptimize",
-                    startedAtMs = now,
-                    finishedAtMs = System.currentTimeMillis(),
-                    exitCode = 1,
-                    stderr = e.message ?: "Unknown error",
-                    status = ToolsStep.Status.FAILED
-                )
-            )
+            AppLog.e(TAG, "JIT_SET failed op_id=$opId phase=set_auto_optimize error=${e.javaClass.simpleName}")
+            steps.add(ToolsStep(
+                step = "perf_error",
+                command = "setAutoOptimize",
+                startedAtMs = now,
+                finishedAtMs = System.currentTimeMillis(),
+                exitCode = 1,
+                stderr = e.message ?: "Unknown error",
+                status = ToolsStep.Status.FAILED,
+            ))
             return ToolsResult(
                 action = "settings.perfJit",
                 title = "Учиться и оптимизировать самостоятельно (JIT)",
-                steps = steps
+                steps = steps,
             )
         }
+    }
+
+    /** Re-apply the saved ON intent through an explicit, confirmed owner action only. */
+    fun applyJitOn(
+        context: Context,
+        confirmed: Boolean = false,
+        expectedJitGeneration: Int? = null,
+        uiClickId: Long? = null,
+    ): ToolsResult {
+        BgWorker.assertNotMain("AppPerformance.applyJitOn")
+        val app = context.applicationContext
+        val op = LogKit.newOpId()
+        val opGeneration = expectedJitGeneration ?: jitGeneration.get()
+        LogKit.opStart(op, "JIT", "perf.jitApplyOn", "owner_confirm")
+        val intent = jitIntentState(app)
+        AppLog.i(TAG, "JIT_INTENT op_id=$op ui_click_id=${uiClickId ?: "unknown"} generation=$opGeneration " +
+            "source=explicit_apply_on confirmed=$confirmed saved=$intent runtime_change=explicit_user_only")
+        if (!confirmed) {
+            val step = jitRoundGateStep(
+                "jit_apply_on_confirmation_required", "explicit Apply ON was not confirmed; no runtime command sent", BLOCKED
+            )
+            LogKit.opStep(op, 1, 1, step.step, step.status.wire, step.expected, step.actual, 0L)
+            LogKit.opSummary(op, "perf.jitApplyOn", "BLOCKED", 0, 0, 1, 1, 0L, "confirmation_required")
+            return ToolsResult("perf.jitApplyOn", "Применить JIT ON", listOf(step))
+        }
+        val currentGeneration = jitGeneration.get()
+        if (expectedJitGeneration != null && expectedJitGeneration != currentGeneration) {
+            val step = jitRoundGateStep(
+                "jit_apply_on_stale_generation", "stale_generation expected=$expectedJitGeneration current=$currentGeneration; no runtime command sent", BLOCKED
+            )
+            LogKit.opStep(op, 1, 1, step.step, step.status.wire, step.expected, step.actual, 0L)
+            LogKit.opSummary(op, "perf.jitApplyOn", "BLOCKED", 0, 0, 1, 1, 0L, "stale_generation")
+            return ToolsResult("perf.jitApplyOn", "Применить JIT ON", listOf(step))
+        }
+        if (intent != "on") {
+            val step = jitRoundGateStep(
+                "jit_apply_on_blocked", "saved JIT opt-in is $intent; explicit ON retry requires confirmed saved ON", BLOCKED
+            )
+            LogKit.opStep(op, 1, 1, step.step, step.status.wire, step.expected, step.actual, 0L)
+            LogKit.opSummary(op, "perf.jitApplyOn", "BLOCKED", 0, 0, 1, 1, 0L, "saved_intent_$intent")
+            return ToolsResult("perf.jitApplyOn", "Применить JIT ON", listOf(step))
+        }
+        val actionGeneration = expectedJitGeneration ?: run {
+            markJitClick()
+            jitGeneration.get()
+        }
+        val steps = LogKit.withOp(op) {
+            jitApplyWithZygote(
+                app, enabled = true, expectedGeneration = actionGeneration,
+                uiClickId = uiClickId, operationId = op, resetAutoRoundDue = false,
+            )
+        }
+        val deliveryConfirmed = steps.any {
+            it.step == "perf_zygote" && it.actual.contains("delivery_confirmed=true")
+        }
+        val actionStillCurrent = jitGeneration.get() == actionGeneration && jitIntentState(app) == "on"
+        if (actionStillCurrent) {
+            scheduleJitPostClickReconcile(app, "jit_apply_on", op, actionGeneration, enabled = true)
+        } else {
+            AppLog.i(TAG, "JIT_POST_CLICK_READBACK terminal op_id=$op source=jit_apply_on " +
+                "generation=$actionGeneration current_generation=${jitGeneration.get()} " +
+                "result=SKIP reason=stale_action write=none")
+        }
+        steps.forEachIndexed { index, step ->
+            LogKit.opStep(op, index + 1, steps.size + 1, step.step, step.status.wire,
+                step.expected.ifEmpty { "-" }, step.actual.ifEmpty { step.stderr.ifEmpty { step.stdout.take(80) } },
+                (step.finishedAtMs - step.startedAtMs).coerceAtLeast(0L))
+        }
+        val readbackStep = ToolsStep(
+            step = "jit_post_click_readback",
+            command = "read-only getprop usejit/usejitprofiles + dexopt modes after channel recovery",
+            startedAtMs = System.currentTimeMillis(), finishedAtMs = System.currentTimeMillis(),
+            exitCode = if (deliveryConfirmed) 0 else 1,
+            expected = "direct post-restart readback; no automatic runtime write",
+            actual = "queued=$actionStillCurrent delivery_confirmed=$deliveryConfirmed generation=$actionGeneration",
+            status = if (deliveryConfirmed) PARTIAL else BLOCKED,
+        )
+        LogKit.opStep(op, steps.size + 1, steps.size + 1, readbackStep.step, readbackStep.status.wire,
+            readbackStep.expected, readbackStep.actual, 0L)
+        val result = if (deliveryConfirmed) "PARTIAL" else "BLOCKED"
+        LogKit.opSummary(op, "perf.jitApplyOn", result,
+            steps.count { it.status == ToolsStep.Status.OK }, steps.count { it.status == ToolsStep.Status.PARTIAL } +
+                (if (deliveryConfirmed) 1 else 0),
+            steps.count { it.status == ToolsStep.Status.FAILED || it.status == BLOCKED } +
+                (if (!deliveryConfirmed) 1 else 0), steps.size + 1, 0L,
+            "explicit ON chain delivery confirmed=$deliveryConfirmed; property readback is pending")
+        return ToolsResult("perf.jitApplyOn", "Применить JIT ON", steps + readbackStep)
+    }
+
+    private fun scheduleJitPostClickReconcile(
+        context: Context,
+        source: String,
+        operationId: String,
+        generation: Int,
+        enabled: Boolean,
+    ) {
+        val app = context.applicationContext
+        AppLog.i(TAG, "JIT_POST_CLICK_READBACK queued op_id=$operationId source=$source generation=$generation " +
+            "delay_ms=$JIT_VERIFY_INITIAL_DELAY_MS enabled=$enabled write=none")
+        val scheduled = runCatching {
+            BgWorker.postDelayed("AppPerformance.jitPostClickReadback", JIT_VERIFY_INITIAL_DELAY_MS) {
+                if (generation != jitGeneration.get()) {
+                    AppLog.i(TAG, "JIT_POST_CLICK_READBACK terminal op_id=$operationId source=$source " +
+                        "generation=$generation result=SKIP reason=stale_generation write=none")
+                    return@postDelayed
+                }
+                val propertyFact = runCatching { jitRuntimeFact(app, source = "post_click") }
+                    .getOrElse { JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "exception_${it.javaClass.simpleName}") }
+                if (generation != jitGeneration.get()) {
+                    AppLog.i(TAG, "JIT_POST_CLICK_READBACK terminal op_id=$operationId source=$source " +
+                        "generation=$generation current_generation=${jitGeneration.get()} " +
+                        "result=SKIP reason=stale_generation_after_property_probe write=none")
+                    return@postDelayed
+                }
+                val read = readJitLearningRuntime(source = "post_click")
+                if (generation != jitGeneration.get()) {
+                    AppLog.i(TAG, "JIT_POST_CLICK_READBACK terminal op_id=$operationId source=$source " +
+                        "generation=$generation current_generation=${jitGeneration.get()} " +
+                        "result=SKIP reason=stale_generation_after_runtime_probe write=none")
+                    return@postDelayed
+                }
+                val intent = jitIntentState(app)
+                if (generation != jitGeneration.get()) {
+                    AppLog.i(TAG, "JIT_POST_CLICK_READBACK terminal op_id=$operationId source=$source " +
+                        "generation=$generation current_generation=${jitGeneration.get()} " +
+                        "result=SKIP reason=stale_generation_after_intent_read write=none")
+                    return@postDelayed
+                }
+                val runtimeOn = propertyFact.value == JitRef.Prop.TRUE && read?.useJit == true
+                AppLog.i(TAG, "JIT_POST_CLICK_READBACK terminal op_id=$operationId source=$source " +
+                    "generation=$generation intent=$intent direct_usejit=${jitRuntimeValue(propertyFact.value)} " +
+                    "config_usejit=${read?.useJit ?: "unknown"} profiles=${read?.useJitProfiles ?: "unknown"} " +
+                    "install_mode=${read?.installDexoptMode ?: "unknown"} " +
+                    "bg_dexopt_mode=${read?.bgDexoptMode ?: "unknown"} direct_rc=${propertyFact.rc} " +
+                    "direct_reason=${propertyFact.reason} result=${if (read == null) "PARTIAL_OR_UNKNOWN" else "READ"} write=none")
+                if (enabled && intent == "on" && runtimeOn) scheduleAutoJitRound(app, source)
+                else AppLog.i(TAG, "JIT_AUTO_ROUND skipped op_id=$operationId source=$source " +
+                    "reason=${when { intent == "off" -> "pref_off"; intent != "on" -> "intent_not_on"; else -> "runtime_not_confirmed_on" }} " +
+                    "due=preserved write=none")
+            }
+        }.isSuccess
+        if (!scheduled) AppLog.w(TAG, "JIT_POST_CLICK_READBACK terminal op_id=$operationId source=$source " +
+            "generation=$generation result=FAILED reason=schedule_failed write=none")
     }
 
     /**
@@ -628,311 +813,788 @@ object AppPerformance {
         }
     }
 
-    /** iter33j §4.2: режим «раунда» и режим полной компиляции (отдельная кнопка с предупреждением). */
+    /** Profile-guided mode is reserved for the guarded shared runner below. */
     internal const val JIT_ROUND_MODE = "speed-profile"
     internal const val JIT_FULL_MODE = "speed"
+    private val BLOCKED = ToolsStep.Status.BLOCKED
+    private val PARTIAL = ToolsStep.Status.PARTIAL
+    private val FAILED = ToolsStep.Status.FAILED
 
     private val jitAutoRoundScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     private val jitAutoRoundGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private val jitAutoRoundTaskSequence = java.util.concurrent.atomic.AtomicLong(0L)
+    private val jitAutoRoundStateLock = Any()
+    private data class JitScheduleLease(val generation: Long, val sequence: Long)
+    /** One lock arbitrates auto, confirmed manual profile sweep, and the separate full-speed path. */
+    private val jitCompileRunnerOwner = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+    private enum class ProfileRoundDisposition { COMPLETED, DEFERRED, CANCELLED }
+    private data class ProfileRoundOutcome(
+        val disposition: ProfileRoundDisposition,
+        val reason: String,
+        val steps: List<ToolsStep>,
+        val attemptedPackages: Int,
+    )
+    private data class ProfileGateRead(
+        val gate: JitLearningPolicy.Gate,
+        val reason: String,
+        val memAvailableKb: Long? = null,
+        val dataFreeBytes: Long? = null,
+    )
+    private enum class PackageApproval { APPROVED, NOT_SELECTED, NOT_INSTALLED, DISABLED, UNKNOWN }
+
+    private fun acquireJitCompileRunner(owner: String): Boolean {
+        val acquired = jitCompileRunnerOwner.compareAndSet(null, owner)
+        if (acquired) {
+            AppLog.i(TAG, "JIT_COMPILE_LOCK acquired owner=$owner")
+        } else {
+            AppLog.i(TAG, "JIT_COMPILE_LOCK refused owner=$owner active=${jitCompileRunnerOwner.get() ?: "unknown"}")
+        }
+        return acquired
+    }
+
+    private fun releaseJitCompileRunner(owner: String) {
+        if (jitCompileRunnerOwner.compareAndSet(owner, null)) {
+            AppLog.i(TAG, "JIT_COMPILE_LOCK released owner=$owner")
+        } else {
+            AppLog.w(TAG, "JIT_COMPILE_LOCK release_mismatch owner=$owner active=${jitCompileRunnerOwner.get() ?: "none"}")
+        }
+    }
 
     /**
-     * iter33j §4.2 — «раунд оптимизации» по модели референса (`rodada de otimizacao`,
-     * `OTIMIZAR_PELO_PERFIL`): поочерёдная компиляция приложений
-     * `cmd package compile -m speed-profile <pkg>`, на каждый пакет ровно одна строка
-     * `JIT_ROUND pkg=… mode=… → OTIMIZADO|NAO_OTIMIZADO dt=…ms`.
-     *
-     * Список пакетов — «всегда активные»/избранные ([getKeepAliveApps]); `-a` (все приложения
-     * разом) больше не используется: долго и непредсказуемо на ГУ.
+     * Legacy internal helper is now restricted to the separately labelled full-speed action.
+     * Automatic and manual speed-profile work can only enter [runProfileRoundLocked].
      */
     internal fun jitRoundSteps(context: Context, mode: String, packages: List<String>?): List<ToolsStep> {
-        val pkgs = (packages ?: getKeepAliveApps(context)).distinct()
-            .filter(JitLearningPolicy::isValidPackage)
-        val out = mutableListOf<ToolsStep>()
-        if (pkgs.isEmpty()) {
-            val t = System.currentTimeMillis()
-            AppLog.i(TAG, "JIT_ROUND skipped reason=empty_package_list mode=$mode " +
-                "(список «всегда активные» пуст — добавьте приложения)")
-            out.add(ToolsStep(
-                step = "jit_round_empty",
-                command = "cmd package compile -m $mode <pkg>",
-                startedAtMs = t, finishedAtMs = t, exitCode = 0,
-                stdout = "JIT_ROUND skipped reason=empty_package_list",
-                status = ToolsStep.Status.PARTIAL
+        if (mode == JIT_ROUND_MODE) return listOf(jitRoundGateStep(
+            "jit_round_guard_required", "speed-profile must use the validated shared runner", BLOCKED
+        ))
+        if (mode != JIT_FULL_MODE) return listOf(jitRoundGateStep(
+            "jit_round_invalid_mode", "unsupported compile mode", BLOCKED
+        ))
+        val owner = "full_speed"
+        if (!acquireJitCompileRunner(owner)) return listOf(jitRoundGateStep(
+            "jit_round_conflict", "another compile pass is active; no command sent", BLOCKED
+        ))
+        try {
+            val pkgs = (packages ?: getKeepAliveApps(context)).distinct()
+                .filter { JitLearningPolicy.isValidPackage(it) && it != context.packageName }
+            if (pkgs.isEmpty()) return listOf(jitRoundGateStep(
+                "jit_round_empty", "explicit Keep-Alive allowlist is empty", BLOCKED
             ))
-            return out
-        }
-        for (pkg in pkgs) {
-            val compileCmd = JitLearningPolicy.compileCommand(pkg, mode) ?: continue
-            val t0 = System.currentTimeMillis()
-            val r = runCatching { runSuCommand("$compileCmd 2>&1") }.getOrNull()
-            val dt = System.currentTimeMillis() - t0
-            val text = (r?.output ?: "").trim()
-            val ok = text.contains("Success", ignoreCase = true) && !text.contains("Error", ignoreCase = true)
-            val verdict = if (ok) "OTIMIZADO" else "NAO_OTIMIZADO"
-            val line = "JIT_ROUND pkg=$pkg mode=$mode → $verdict dt=${dt}ms"
-            AppLog.i(TAG, line)
-            out.add(ToolsStep(
-                step = "jit_round_$pkg",
-                command = compileCmd,
-                startedAtMs = t0, finishedAtMs = System.currentTimeMillis(),
-                exitCode = r?.exitCode ?: 1,
-                expected = "Success",
-                actual = line,
-                stdout = text.take(400),
-                // Красных текстов в UI нет: неудачная компиляция одного пакета — не ошибка всего раунда.
-                status = ToolsStep.Status.OK
-            ))
-        }
-        return out
-    }
-
-    /** Публичное действие «Раунд оптимизации» (кнопка) — speed-profile по избранным. */
-    fun jitRound(context: Context): ToolsResult {
-        BgWorker.assertNotMain("AppPerformance.jitRound")
-        val steps = jitRoundSteps(context, JIT_ROUND_MODE, null)
-        return ToolsResult("perf.jitRound", "Раунд оптимизации (speed-profile)", steps)
-    }
-
-    private fun invalidateJitAutoRoundSchedule(source: String) {
-        val generation = jitAutoRoundGeneration.incrementAndGet()
-        jitAutoRoundScheduled.set(false)
-        AppLog.i(TAG, "JIT_AUTO_ROUND invalidated source=$source generation=$generation")
-    }
-
-    /** Click-chain may have taken Wi-Fi/ADB down; its returned path waits the same 20 s window. */
-    private fun scheduleAutoJitRoundAfterClick(context: Context, source: String) {
-        val app = context.applicationContext
-        val generation = jitAutoRoundGeneration.get()
-        AppLog.i(TAG, "JIT_AUTO_ROUND post_click_check source=$source delay_ms=$JIT_VERIFY_INITIAL_DELAY_MS")
-        runCatching {
-            BgWorker.postDelayed("AppPerformance.jitAutoRoundAfterClick", JIT_VERIFY_INITIAL_DELAY_MS) {
-                if (generation != jitAutoRoundGeneration.get()) {
-                    AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=stale_click_schedule source=$source")
-                } else {
-                    scheduleAutoJitRound(app, source)
-                }
+            val out = mutableListOf<ToolsStep>()
+            for (pkg in pkgs) {
+                val command = JitLearningPolicy.compileCommand(pkg, mode) ?: continue
+                out += compileStep(pkg, mode, command, requireProfileReadback = false)
             }
-        }.onFailure { AppLog.w(TAG, "JIT_AUTO_ROUND schedule_failed source=$source") }
+            return out.ifEmpty { listOf(jitRoundGateStep(
+                "jit_round_empty", "no valid package in the explicit allowlist", BLOCKED
+            )) }
+        } finally {
+            releaseJitCompileRunner(owner)
+        }
     }
 
-    /** Persist and schedule the first (+2 h) or next daily speed-profile round. */
-    private fun scheduleAutoJitRound(context: Context, source: String) {
+    /** Confirmed manual speed-profile sweep; it uses exactly the same gate and lock as auto-run. */
+    fun jitRound(context: Context, confirmed: Boolean = false): ToolsResult {
+        BgWorker.assertNotMain("AppPerformance.jitRound")
+        if (!confirmed) return ToolsResult("perf.jitRound", "Раунд оптимизации (speed-profile)", listOf(
+            jitRoundGateStep("jit_round_confirmation_required", "manual sweep was not confirmed; no command sent", BLOCKED)
+        ))
         val app = context.applicationContext
-        if (!isAutoOptimizeEnabled(app)) {
-            AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=pref_off source=$source")
+        val owner = "manual_profile"
+        if (!acquireJitCompileRunner(owner)) return ToolsResult(
+            "perf.jitRound", "Раунд оптимизации (speed-profile)", listOf(
+                jitRoundGateStep("jit_round_conflict", "авто- или ручной проход уже выполняется; повтор не запущен", BLOCKED)
+            )
+        )
+
+        // Invalidate the old due callback while holding the runner lock. Reconcile a completed
+        // pass before releasing it, so a concurrent boot/fact-retry cannot resurrect the old due.
+        val generation = invalidateJitAutoRoundSchedule("manual_profile_sweep")
+        val op = LogKit.newOpId()
+        LogKit.opStart(op, "JIT", "perf.jitRound", "confirmed_manual")
+        val outcome = try {
+            val result = try {
+                LogKit.withOp(op) { runProfileRoundLocked(app, "manual", generation) }
+            } catch (t: Throwable) {
+                AppLog.w(TAG, "JIT_PROFILE_ROUND source=manual exception=${t.javaClass.simpleName}")
+                ProfileRoundOutcome(
+                    ProfileRoundDisposition.DEFERRED, "runner_exception",
+                    listOf(jitRoundGateStep("jit_round_exception", t.javaClass.simpleName, BLOCKED)), 0,
+                )
+            }
+            if (result.disposition == ProfileRoundDisposition.COMPLETED && jitIntentState(app) == "on") {
+                scheduleNextDailyJitRound(app, "manual", generation, result.reason, claimIfNeeded = true)
+            }
+            result
+        } finally {
+            releaseJitCompileRunner(owner)
+        }
+
+        if (outcome.disposition == ProfileRoundDisposition.DEFERRED &&
+            jitIntentState(app) == "on" && generation == jitAutoRoundGeneration.get()) {
+            scheduleDeferredJitAutoRetry(app, "manual_deferred", generation, outcome.reason)
+        }
+        outcome.steps.forEachIndexed { index, step ->
+            LogKit.opStep(op, index + 1, outcome.steps.size, step.step, step.status.wire,
+                step.expected.ifEmpty { "-" }, step.actual.ifEmpty { step.stderr.ifEmpty { step.stdout.take(80) } },
+                (step.finishedAtMs - step.startedAtMs).coerceAtLeast(0L))
+        }
+        LogKit.opSummary(op, "perf.jitRound", outcome.disposition.name,
+            outcome.steps.count { it.status == ToolsStep.Status.OK },
+            outcome.steps.count { it.status == ToolsStep.Status.PARTIAL },
+            outcome.steps.count { it.status == ToolsStep.Status.FAILED || it.status == ToolsStep.Status.BLOCKED },
+            outcome.steps.size, 0L, "${outcome.reason}; attempted=${outcome.attemptedPackages}")
+        AppLog.i(TAG, "JIT_PROFILE_ROUND finished source=manual op=$op result=${outcome.disposition} " +
+            "reason=${outcome.reason} attempted=${outcome.attemptedPackages}")
+        return ToolsResult("perf.jitRound", "Раунд оптимизации (speed-profile)", outcome.steps)
+    }
+
+    private fun invalidateJitAutoRoundSchedule(source: String): Long {
+        val generation = synchronized(jitAutoRoundStateLock) {
+            val next = jitAutoRoundGeneration.incrementAndGet()
+            jitAutoRoundTaskSequence.incrementAndGet()
+            jitAutoRoundScheduled.set(false)
+            next
+        }
+        AppLog.i(TAG, "JIT_AUTO_ROUND invalidated source=$source generation=$generation due=preserved")
+        return generation
+    }
+
+    /** A manual defer keeps its saved due but retries no sooner than the explicit defer window. */
+    private fun scheduleDeferredJitAutoRetry(
+        app: Context,
+        source: String,
+        generation: Long,
+        reason: String,
+    ) {
+        if (generation != jitAutoRoundGeneration.get() || jitIntentState(app) != "on") return
+        if (jitCompileRunnerOwner.get() == "manual_profile") {
+            AppLog.i(TAG, "JIT_AUTO_ROUND retry_deferred reason=manual_runner_active source=$source due=preserved")
             return
         }
-        if (!jitAutoRoundScheduled.compareAndSet(false, true)) {
+        val sequence = synchronized(jitAutoRoundStateLock) {
+            if (generation != jitAutoRoundGeneration.get()) return
+            jitAutoRoundScheduled.set(true)
+            // Replace any due callback that raced the manual result; the due value itself is untouched.
+            jitAutoRoundTaskSequence.incrementAndGet()
+            jitAutoRoundTaskSequence.get()
+        }
+        AppLog.i(TAG, "JIT_AUTO_ROUND deferred source=$source reason=$reason " +
+            "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS} due=preserved")
+        scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS, sequence)
+    }
+
+    /** Restore/schedule the first (+2 h) or next daily speed-profile round after confirmed opt-in. */
+    private fun scheduleAutoJitRound(context: Context, source: String) {
+        val app = context.applicationContext
+        if (jitCompileRunnerOwner.get() == "manual_profile") {
+            AppLog.i(TAG, "JIT_AUTO_ROUND schedule_deferred reason=manual_runner_active source=$source")
+            return
+        }
+        when (jitIntentState(app)) {
+            "off" -> {
+                AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=pref_off source=$source due=preserved")
+                finishAutoJitRoundSchedule(jitAutoRoundGeneration.get(), source, "pref_off")
+                return
+            }
+            "on" -> Unit
+            else -> {
+                AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=pref_unknown source=$source; no compile authorization")
+                finishAutoJitRoundSchedule(jitAutoRoundGeneration.get(), source, "pref_unknown")
+                return
+            }
+        }
+        val lease = synchronized(jitAutoRoundStateLock) {
+            if (!jitAutoRoundScheduled.compareAndSet(false, true)) null
+            else JitScheduleLease(jitAutoRoundGeneration.get(), jitAutoRoundTaskSequence.get())
+        } ?: run {
             AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=already_scheduled source=$source")
             return
         }
-        val generation = jitAutoRoundGeneration.get()
+        val generation = lease.generation
         val now = System.currentTimeMillis()
         val storedDue = runCatching {
             Prefs2.getString(app, JitLearningPolicy.NEXT_ROUND_PREF)?.toLongOrNull()
         }.getOrNull()
         val dueAt = JitLearningPolicy.firstDueAt(now, storedDue)
         if (storedDue == null || storedDue <= 0L) {
+            if (!jitScheduleLeaseCurrent(lease)) return
             val saved = runCatching {
                 Prefs2.putString(app, JitLearningPolicy.NEXT_ROUND_PREF, dueAt.toString())
             }.getOrDefault(false)
-            if (!saved) AppLog.w(TAG, "JIT_AUTO_ROUND due_save_failed source=$source")
+            if (!saved) {
+                AppLog.w(TAG, "JIT_AUTO_ROUND due_save_failed source=$source action=defer")
+                scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS, lease.sequence)
+                return
+            }
         }
 
-        val runtime = readJitLearningRuntime()
-        if (generation != jitAutoRoundGeneration.get()) return
-        when {
-            !isAutoOptimizeEnabled(app) -> finishAutoJitRoundSchedule(generation, source, "pref_off")
-            runtime == null || runtime.useJit == null || runtime.useJitProfiles == null -> {
-                AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=runtime_unknown source=$source " +
+        val runtimeGate = readProfileRuntimeGate(app, source)
+        if (!jitScheduleLeaseCurrent(lease)) {
+            AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=superseded_schedule source=$source " +
+                "generation=${lease.generation} sequence=${lease.sequence}")
+            return
+        }
+        when (runtimeGate.gate) {
+            JitLearningPolicy.Gate.CANCEL -> {
+                AppLog.i(TAG, "JIT_AUTO_ROUND cancelled reason=${runtimeGate.reason} source=$source due=preserved")
+                finishAutoJitRoundSchedule(generation, source, runtimeGate.reason, lease.sequence)
+            }
+            JitLearningPolicy.Gate.DEFER -> {
+                AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=${runtimeGate.reason} source=$source " +
                     "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
-                scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
+                scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS, lease.sequence)
             }
-            runtime.useJit != true || runtime.useJitProfiles != true -> {
-                AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=runtime_off source=$source " +
-                    "usejit=${runtime.useJit} profiles=${runtime.useJitProfiles}")
-                finishAutoJitRoundSchedule(generation, source, "runtime_off")
-            }
-            else -> {
+            JitLearningPolicy.Gate.READY -> {
                 val delay = JitLearningPolicy.delayUntil(now, dueAt)
                 AppLog.i(TAG, "JIT_AUTO_ROUND scheduled source=$source due_at=$dueAt delay_ms=$delay " +
-                    "interval=first_2h_then_daily mem_min_kb=${JitLearningPolicy.MIN_MEM_AVAILABLE_KB}")
-                scheduleAutoJitRoundTask(app, source, generation, delay)
+                    "interval=first_2h_then_daily mem_min_kb=${JitLearningPolicy.MIN_MEM_AVAILABLE_KB} " +
+                    "data_min_bytes=${JitLearningPolicy.MIN_DATA_FREE_BYTES} max_packages=${JitLearningPolicy.MAX_PACKAGES_PER_ROUND}")
+                scheduleAutoJitRoundTask(app, source, generation, delay, lease.sequence)
             }
         }
     }
 
-    private fun scheduleAutoJitRoundTask(app: Context, source: String, generation: Long, delayMs: Long) {
-        if (generation != jitAutoRoundGeneration.get()) return
+    private fun jitScheduleLeaseCurrent(lease: JitScheduleLease): Boolean =
+        synchronized(jitAutoRoundStateLock) {
+            lease.generation == jitAutoRoundGeneration.get() &&
+                lease.sequence == jitAutoRoundTaskSequence.get() && jitAutoRoundScheduled.get()
+        }
+
+    private fun scheduleAutoJitRoundTask(
+        app: Context,
+        source: String,
+        generation: Long,
+        delayMs: Long,
+        expectedSequence: Long? = null,
+    ) {
+        val ticket = synchronized(jitAutoRoundStateLock) {
+            if (generation != jitAutoRoundGeneration.get() ||
+                (expectedSequence != null && expectedSequence != jitAutoRoundTaskSequence.get())) return
+            jitAutoRoundTaskSequence.incrementAndGet()
+        }
         val scheduled = runCatching {
-            BgWorker.postDelayed("AppPerformance.jitAutoRound", delayMs) {
-                if (generation != jitAutoRoundGeneration.get()) {
-                    AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=stale_schedule source=$source")
+            BgWorker.postDelayed("AppPerformance.jitAutoJitRound", delayMs) {
+                if (generation != jitAutoRoundGeneration.get() || ticket != jitAutoRoundTaskSequence.get()) {
+                    AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=stale_schedule source=$source " +
+                        "generation=$generation ticket=$ticket")
                 } else {
                     runAutoJitRound(app, source, generation)
                 }
             }
         }.isSuccess
         if (!scheduled) {
-            finishAutoJitRoundSchedule(generation, source, "schedule_failed")
+            finishAutoJitRoundSchedule(generation, source, "schedule_failed", ticket)
             AppLog.w(TAG, "JIT_AUTO_ROUND schedule_failed source=$source delay_ms=$delayMs")
         }
     }
 
     private fun runAutoJitRound(app: Context, source: String, generation: Long) {
         if (generation != jitAutoRoundGeneration.get()) return
-        if (!isAutoOptimizeEnabled(app)) {
-            finishAutoJitRoundSchedule(generation, source, "pref_off")
-            AppLog.i(TAG, "JIT_AUTO_ROUND skipped reason=pref_off source=$source")
-            return
-        }
-        val runtime = readJitLearningRuntime()
-        if (generation != jitAutoRoundGeneration.get()) return
-        if (runtime == null || runtime.useJit == null || runtime.useJitProfiles == null) {
-            AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=runtime_unknown source=$source " +
+        val owner = "auto_profile"
+        if (!acquireJitCompileRunner(owner)) {
+            val active = jitCompileRunnerOwner.get()
+            if (active == "manual_profile") {
+                AppLog.i(TAG, "JIT_AUTO_ROUND coalesced reason=manual_runner_active source=$source due=manual_reconcile")
+                return
+            }
+            AppLog.i(TAG, "JIT_AUTO_ROUND deferred reason=compile_conflict source=$source active=${active ?: "unknown"} " +
                 "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
             scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
             return
         }
-        if (runtime.useJit != true || runtime.useJitProfiles != true) {
-            AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=runtime_off source=$source " +
-                "usejit=${runtime.useJit} profiles=${runtime.useJitProfiles}")
-            finishAutoJitRoundSchedule(generation, source, "runtime_off")
-            return
-        }
-
-        val now = System.currentTimeMillis()
-        val storedDue = runCatching {
-            Prefs2.getString(app, JitLearningPolicy.NEXT_ROUND_PREF)?.toLongOrNull()
-        }.getOrNull()
-        val dueAt = JitLearningPolicy.firstDueAt(now, storedDue)
-        if (storedDue == null || storedDue <= 0L) {
-            val saved = runCatching {
-                Prefs2.putString(app, JitLearningPolicy.NEXT_ROUND_PREF, dueAt.toString())
-            }.getOrDefault(false)
-            if (!saved) AppLog.w(TAG, "JIT_AUTO_ROUND due_save_failed source=$source")
-        }
-        val dueDelay = JitLearningPolicy.delayUntil(now, dueAt)
-        if (dueDelay > 0L) {
-            AppLog.i(TAG, "JIT_AUTO_ROUND not_due source=$source delay_ms=$dueDelay")
-            scheduleAutoJitRoundTask(app, source, generation, dueDelay)
-            return
-        }
-
-        val packages = getKeepAliveApps(app).distinct().filter(JitLearningPolicy::isValidPackage)
-        if (packages.isEmpty()) {
-            AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=empty_package_list source=$source")
-            scheduleNextDailyJitRound(app, source, generation, "empty_package_list")
-            return
-        }
-        val profileCommand = JitLearningPolicy.profileQueryCommand(packages)
-        if (profileCommand == null) {
-            AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=no_valid_packages source=$source")
-            scheduleNextDailyJitRound(app, source, generation, "no_valid_packages")
-            return
-        }
-        val (profileRc, profileOutput) = runCatching { AdbClient.execute(profileCommand, 12_000) }
-            .getOrElse { -1 to "" }
-        if (profileRc != 0) {
-            AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=profile_query_failed source=$source rc=$profileRc " +
-                "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
-            scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
-            return
-        }
-        val profiled = JitLearningPolicy.packagesWithProfiles(packages, profileOutput)
-        AppLog.i(TAG, "JIT_AUTO_ROUND profile_gate source=$source requested=${packages.size} " +
-            "eligible=${profiled.size} packages=${profiled.joinToString(",").ifEmpty { "none" }}")
-        if (profiled.isEmpty()) {
-            AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=no_nonempty_profiles source=$source")
-            scheduleNextDailyJitRound(app, source, generation, "no_nonempty_profiles")
-            return
-        }
-
-        val runtimeNow = readJitLearningRuntime()
-        if (generation != jitAutoRoundGeneration.get()) return
-        val memAvailableKb = readMemAvailableKb()
-        if (!JitLearningPolicy.canRunAutoRound(isAutoOptimizeEnabled(app), runtimeNow, memAvailableKb)) {
-            when {
-                !isAutoOptimizeEnabled(app) -> finishAutoJitRoundSchedule(generation, source, "pref_off_before_compile")
-                runtimeNow == null || runtimeNow.useJit == null || runtimeNow.useJitProfiles == null -> {
-                    AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=runtime_unknown_before_compile source=$source " +
+        var outcome: ProfileRoundOutcome? = null
+        try {
+            if (generation != jitAutoRoundGeneration.get()) return
+            val runtimeGate = readProfileRuntimeGate(app, source)
+            if (generation != jitAutoRoundGeneration.get()) return
+            when (runtimeGate.gate) {
+                JitLearningPolicy.Gate.CANCEL -> {
+                    AppLog.i(TAG, "JIT_AUTO_ROUND cancelled reason=${runtimeGate.reason} source=$source due=preserved")
+                    finishAutoJitRoundSchedule(generation, source, runtimeGate.reason)
+                    return
+                }
+                JitLearningPolicy.Gate.DEFER -> {
+                    AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=${runtimeGate.reason} source=$source " +
                         "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
                     scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
+                    return
                 }
-                runtimeNow.useJit != true || runtimeNow.useJitProfiles != true -> {
-                    AppLog.w(TAG, "JIT_AUTO_ROUND skipped reason=runtime_off_before_compile source=$source")
-                    finishAutoJitRoundSchedule(generation, source, "runtime_off_before_compile")
-                }
-                else -> {
-                    AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=mem_available_below_350mb " +
-                        "source=$source mem_available_kb=${memAvailableKb ?: "unknown"} " +
-                        "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
+                JitLearningPolicy.Gate.READY -> Unit
+            }
+            val now = System.currentTimeMillis()
+            val storedDue = runCatching {
+                Prefs2.getString(app, JitLearningPolicy.NEXT_ROUND_PREF)?.toLongOrNull()
+            }.getOrNull()
+            val dueAt = JitLearningPolicy.firstDueAt(now, storedDue)
+            if (storedDue == null || storedDue <= 0L) {
+                val saved = runCatching {
+                    Prefs2.putString(app, JitLearningPolicy.NEXT_ROUND_PREF, dueAt.toString())
+                }.getOrDefault(false)
+                if (!saved) {
+                    AppLog.w(TAG, "JIT_AUTO_ROUND due_save_failed source=$source retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
                     scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
+                    return
                 }
             }
-            return
+            val dueDelay = JitLearningPolicy.delayUntil(now, dueAt)
+            if (dueDelay > 0L) {
+                AppLog.i(TAG, "JIT_AUTO_ROUND not_due source=$source due_at=$dueAt delay_ms=$dueDelay")
+                scheduleAutoJitRoundTask(app, source, generation, dueDelay)
+                return
+            }
+            outcome = runProfileRoundLocked(app, source, generation)
+        } catch (t: Throwable) {
+            AppLog.w(TAG, "JIT_AUTO_ROUND exception source=$source error=${t.javaClass.simpleName}")
+            outcome = ProfileRoundOutcome(
+                ProfileRoundDisposition.DEFERRED, "runner_exception",
+                listOf(jitRoundGateStep("jit_round_exception", t.javaClass.simpleName, BLOCKED)), 0,
+            )
+        } finally {
+            releaseJitCompileRunner(owner)
         }
 
-        AppLog.i(TAG, "JIT_AUTO_ROUND start source=$source packages=${profiled.size} " +
-            "mem_available_kb=$memAvailableKb mode=$JIT_ROUND_MODE force_stop=none")
-        val steps = jitRoundSteps(app, JIT_ROUND_MODE, profiled)
-        val result = if (steps.any { it.exitCode == 0 }) "attempted" else "no_success"
-        AppLog.i(TAG, "JIT_AUTO_ROUND finished source=$source result=$result packages=${profiled.size}")
-        scheduleNextDailyJitRound(app, source, generation, result)
+        val result = outcome ?: return
+        AppLog.i(TAG, "JIT_AUTO_ROUND finished source=$source result=${result.disposition} " +
+            "reason=${result.reason} attempted=${result.attemptedPackages}")
+        when (result.disposition) {
+            ProfileRoundDisposition.COMPLETED -> scheduleNextDailyJitRound(
+                app, source, generation, result.reason
+            )
+            ProfileRoundDisposition.DEFERRED -> scheduleAutoJitRoundTask(
+                app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS
+            )
+            ProfileRoundDisposition.CANCELLED -> finishAutoJitRoundSchedule(
+                generation, source, result.reason
+            )
+        }
     }
 
-    private fun scheduleNextDailyJitRound(app: Context, source: String, generation: Long, reason: String) {
-        if (generation != jitAutoRoundGeneration.get()) return
+    private fun runProfileRoundLocked(app: Context, source: String, generation: Long): ProfileRoundOutcome {
+        val steps = mutableListOf<ToolsStep>()
+        var attempted = 0
+        var lastReason = "no_eligible_packages"
+        if (generation != jitAutoRoundGeneration.get()) {
+            return ProfileRoundOutcome(ProfileRoundDisposition.CANCELLED, "stale_generation", steps, attempted)
+        }
+        val initialGate = readProfileCompileGate(app, source, "round_start")
+        when (initialGate.gate) {
+            JitLearningPolicy.Gate.CANCEL -> {
+                steps += jitRoundGateStep("jit_round_cancelled", initialGate.reason, BLOCKED)
+                return ProfileRoundOutcome(ProfileRoundDisposition.CANCELLED, initialGate.reason, steps, attempted)
+            }
+            JitLearningPolicy.Gate.DEFER -> {
+                steps += jitRoundGateStep("jit_round_deferred", initialGate.reason, BLOCKED)
+                return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, initialGate.reason, steps, attempted)
+            }
+            JitLearningPolicy.Gate.READY -> Unit
+        }
+
+        val selected = runCatching { getKeepAliveApps(app).distinct() }
+            .getOrElse {
+                steps += jitRoundGateStep("jit_round_allowlist_unknown", "Keep-Alive allowlist read failed", BLOCKED)
+                return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, "allowlist_unknown", steps, attempted)
+            }
+            .filter { JitLearningPolicy.isValidPackage(it) && it != app.packageName }
+        if (selected.isEmpty()) {
+            steps += jitRoundGateStep("jit_round_empty_allowlist", "no approved Keep-Alive package selected", BLOCKED)
+            return ProfileRoundOutcome(ProfileRoundDisposition.COMPLETED, "empty_allowlist", steps, attempted)
+        }
+        AppLog.i(TAG, "JIT_PROFILE_ROUND start source=$source generation=$generation " +
+            "allowlisted=${selected.size} max_packages=${JitLearningPolicy.MAX_PACKAGES_PER_ROUND} " +
+            "mode=$JIT_ROUND_MODE force_flag=none force_stop=none")
+
+        for (pkg in selected) {
+            if (attempted >= JitLearningPolicy.MAX_PACKAGES_PER_ROUND) break
+            if (generation != jitAutoRoundGeneration.get()) {
+                steps += jitRoundGateStep("jit_round_cancelled", "schedule generation changed before package", BLOCKED)
+                return ProfileRoundOutcome(ProfileRoundDisposition.CANCELLED, "stale_generation", steps, attempted)
+            }
+            val gateBefore = readProfileCompileGate(app, source, pkg)
+            if (gateBefore.gate != JitLearningPolicy.Gate.READY) {
+                steps += jitRoundGateStep("jit_gate_$pkg", gateBefore.reason, BLOCKED)
+                val disposition = if (gateBefore.gate == JitLearningPolicy.Gate.CANCEL)
+                    ProfileRoundDisposition.CANCELLED else ProfileRoundDisposition.DEFERRED
+                return ProfileRoundOutcome(disposition, gateBefore.reason, steps, attempted)
+            }
+
+            when (packageApproval(app, pkg)) {
+                PackageApproval.NOT_SELECTED, PackageApproval.NOT_INSTALLED, PackageApproval.DISABLED -> {
+                    lastReason = "package_not_approved_or_installed"
+                    steps += jitRoundGateStep("jit_skip_$pkg", lastReason, PARTIAL)
+                    AppLog.i(TAG, "JIT_PROFILE_ROUND skip package=$pkg reason=$lastReason")
+                    continue
+                }
+                PackageApproval.UNKNOWN -> {
+                    steps += jitRoundGateStep("jit_defer_$pkg", "package_state_unknown", BLOCKED)
+                    return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, "package_state_unknown", steps, attempted)
+                }
+                PackageApproval.APPROVED -> Unit
+            }
+
+            val evidence = readPackageEvidence(pkg)
+            val candidate = JitLearningPolicy.candidateState(evidence)
+            when (candidate) {
+                JitLearningPolicy.CandidateState.EMPTY_PROFILE -> {
+                    lastReason = "confirmed_empty_profile"
+                    steps += jitRoundGateStep("jit_skip_$pkg", lastReason, PARTIAL)
+                    AppLog.i(TAG, "JIT_PROFILE_ROUND skip package=$pkg reason=$lastReason")
+                    continue
+                }
+                JitLearningPolicy.CandidateState.ALREADY_PROFILE_COMPILED -> {
+                    lastReason = "already_speed_profile"
+                    steps += jitRoundGateStep("jit_skip_$pkg", lastReason, PARTIAL)
+                    AppLog.i(TAG, "JIT_PROFILE_ROUND skip package=$pkg reason=$lastReason status=${evidence?.compilerStatus}")
+                    continue
+                }
+                JitLearningPolicy.CandidateState.RUNNING -> {
+                    steps += jitRoundGateStep("jit_defer_$pkg", "package_process_active", BLOCKED)
+                    return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, "package_process_active", steps, attempted)
+                }
+                JitLearningPolicy.CandidateState.UNKNOWN -> {
+                    steps += jitRoundGateStep("jit_defer_$pkg", "profile_or_compiler_state_unknown", BLOCKED)
+                    return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, "profile_or_compiler_state_unknown", steps, attempted)
+                }
+                JitLearningPolicy.CandidateState.READY -> Unit
+            }
+
+            // The reference spaces packages by 90 s. Wait only when a second eligible compile is
+            // actually found, then repeat every live gate and package/profile check after the wait.
+            if (attempted > 0) {
+                try {
+                    Thread.sleep(JitLearningPolicy.INTER_PACKAGE_DELAY_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    steps += jitRoundGateStep("jit_round_interrupted", "inter-package wait interrupted", BLOCKED)
+                    return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, "inter_package_wait_interrupted", steps, attempted)
+                }
+                if (generation != jitAutoRoundGeneration.get()) {
+                    steps += jitRoundGateStep("jit_round_cancelled", "generation changed during inter-package wait", BLOCKED)
+                    return ProfileRoundOutcome(ProfileRoundDisposition.CANCELLED, "stale_generation", steps, attempted)
+                }
+                val refreshedApproval = packageApproval(app, pkg)
+                if (refreshedApproval != PackageApproval.APPROVED) {
+                    if (refreshedApproval == PackageApproval.UNKNOWN) {
+                        steps += jitRoundGateStep("jit_defer_$pkg", "package_state_unknown_after_wait", BLOCKED)
+                        return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, "package_state_unknown", steps, attempted)
+                    }
+                    steps += jitRoundGateStep("jit_skip_$pkg", "package_no_longer_approved", PARTIAL)
+                    continue
+                }
+                val refreshedEvidence = readPackageEvidence(pkg)
+                val refreshedCandidate = JitLearningPolicy.candidateState(refreshedEvidence)
+                if (refreshedCandidate != JitLearningPolicy.CandidateState.READY) {
+                    when (refreshedCandidate) {
+                        JitLearningPolicy.CandidateState.EMPTY_PROFILE,
+                        JitLearningPolicy.CandidateState.ALREADY_PROFILE_COMPILED -> {
+                            steps += jitRoundGateStep("jit_skip_$pkg", "candidate_changed_after_wait", PARTIAL)
+                            continue
+                        }
+                        JitLearningPolicy.CandidateState.RUNNING -> {
+                            steps += jitRoundGateStep("jit_defer_$pkg", "package_process_active_after_wait", BLOCKED)
+                            return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, "package_process_active", steps, attempted)
+                        }
+                        else -> {
+                            steps += jitRoundGateStep("jit_defer_$pkg", "package_evidence_unknown_after_wait", BLOCKED)
+                            return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, "package_evidence_unknown", steps, attempted)
+                        }
+                    }
+                }
+            }
+
+            val finalGate = readProfileCompileGate(app, source, pkg)
+            if (generation != jitAutoRoundGeneration.get()) {
+                steps += jitRoundGateStep("jit_round_cancelled", "generation changed before compile", BLOCKED)
+                return ProfileRoundOutcome(ProfileRoundDisposition.CANCELLED, "stale_generation", steps, attempted)
+            }
+            if (finalGate.gate != JitLearningPolicy.Gate.READY) {
+                steps += jitRoundGateStep("jit_gate_$pkg", finalGate.reason, BLOCKED)
+                val disposition = if (finalGate.gate == JitLearningPolicy.Gate.CANCEL)
+                    ProfileRoundDisposition.CANCELLED else ProfileRoundDisposition.DEFERRED
+                return ProfileRoundOutcome(disposition, finalGate.reason, steps, attempted)
+            }
+            if (packageApproval(app, pkg) != PackageApproval.APPROVED) {
+                steps += jitRoundGateStep("jit_skip_$pkg", "package_no_longer_approved_before_compile", PARTIAL)
+                continue
+            }
+            // One final package/profile/compiler/idle query is adjacent to the command. Any error
+            // or unknown is a defer; no broad sweep or force operation is used.
+            val finalEvidence = readPackageEvidence(pkg)
+            when (JitLearningPolicy.candidateState(finalEvidence)) {
+                JitLearningPolicy.CandidateState.READY -> Unit
+                JitLearningPolicy.CandidateState.EMPTY_PROFILE,
+                JitLearningPolicy.CandidateState.ALREADY_PROFILE_COMPILED -> {
+                    steps += jitRoundGateStep("jit_skip_$pkg", "candidate_changed_before_compile", PARTIAL)
+                    continue
+                }
+                JitLearningPolicy.CandidateState.RUNNING -> {
+                    steps += jitRoundGateStep("jit_defer_$pkg", "package_process_active_before_compile", BLOCKED)
+                    return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, "package_process_active", steps, attempted)
+                }
+                JitLearningPolicy.CandidateState.UNKNOWN -> {
+                    steps += jitRoundGateStep("jit_defer_$pkg", "package_evidence_unknown_before_compile", BLOCKED)
+                    return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, "package_evidence_unknown", steps, attempted)
+                }
+            }
+
+            // Final live gate follows the last profile/compiler/idle evidence read and is adjacent
+            // to the command. A new JIT UI generation invalidates the scheduled pass synchronously.
+            val commitGate = readProfileCompileGate(app, source, pkg)
+            if (generation != jitAutoRoundGeneration.get()) {
+                steps += jitRoundGateStep("jit_round_cancelled", "generation changed at final pre-compile gate", BLOCKED)
+                return ProfileRoundOutcome(ProfileRoundDisposition.CANCELLED, "stale_generation", steps, attempted)
+            }
+            if (commitGate.gate != JitLearningPolicy.Gate.READY) {
+                steps += jitRoundGateStep("jit_gate_$pkg", commitGate.reason, BLOCKED)
+                val disposition = if (commitGate.gate == JitLearningPolicy.Gate.CANCEL)
+                    ProfileRoundDisposition.CANCELLED else ProfileRoundDisposition.DEFERRED
+                return ProfileRoundOutcome(disposition, commitGate.reason, steps, attempted)
+            }
+            val finalApproval = packageApproval(app, pkg)
+            if (finalApproval == PackageApproval.UNKNOWN) {
+                steps += jitRoundGateStep("jit_defer_$pkg", "package_state_unknown_at_commit", BLOCKED)
+                return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, "package_state_unknown", steps, attempted)
+            }
+            if (finalApproval != PackageApproval.APPROVED) {
+                steps += jitRoundGateStep("jit_skip_$pkg", "package_no_longer_approved_at_commit", PARTIAL)
+                continue
+            }
+            if (jitIntentState(app) != "on" || generation != jitAutoRoundGeneration.get()) {
+                steps += jitRoundGateStep("jit_round_cancelled", "opt-in or generation changed immediately before compile", BLOCKED)
+                return ProfileRoundOutcome(ProfileRoundDisposition.CANCELLED, "intent_or_generation_changed", steps, attempted)
+            }
+
+            val command = JitLearningPolicy.compileCommand(pkg, JIT_ROUND_MODE)
+                ?: return ProfileRoundOutcome(ProfileRoundDisposition.CANCELLED, "invalid_package", steps, attempted)
+            AppLog.i(TAG, "JIT_PROFILE_COMPILE start source=$source package=$pkg " +
+                "mode=$JIT_ROUND_MODE mem_kb=${commitGate.memAvailableKb} data_free_bytes=${commitGate.dataFreeBytes} " +
+                "profile_ref=${finalEvidence?.profiles?.reference?.bytes ?: "unknown"} " +
+                "profile_cur=${finalEvidence?.profiles?.current?.bytes ?: "unknown"} " +
+                "compiler_status=${finalEvidence?.compilerStatus ?: "unknown"} process=idle " +
+                "force_flag=none force_stop=none")
+            val step = compileStep(pkg, JIT_ROUND_MODE, command, requireProfileReadback = true)
+            steps += step
+            attempted++
+            if (step.status != ToolsStep.Status.OK) {
+                lastReason = "compile_result_unconfirmed"
+                return ProfileRoundOutcome(ProfileRoundDisposition.DEFERRED, lastReason, steps, attempted)
+            }
+            lastReason = "compiled_${attempted}_package(s)"
+        }
+
+        if (attempted == 0 && steps.none { it.step.startsWith("jit_skip_") }) {
+            steps += jitRoundGateStep("jit_round_no_candidate", "no eligible profiled package in the explicit allowlist", BLOCKED)
+        }
+        AppLog.i(TAG, "JIT_PROFILE_ROUND result=completed source=$source attempted=$attempted " +
+            "max=${JitLearningPolicy.MAX_PACKAGES_PER_ROUND} reason=$lastReason")
+        return ProfileRoundOutcome(ProfileRoundDisposition.COMPLETED, lastReason, steps, attempted)
+    }
+
+    private fun packageApproval(context: Context, packageName: String): PackageApproval {
+        if (!JitLearningPolicy.isValidPackage(packageName) || packageName == context.packageName) {
+            return PackageApproval.NOT_SELECTED
+        }
+        val selected = runCatching { getKeepAliveApps(context).distinct().toSet() }
+            .getOrElse { return PackageApproval.UNKNOWN }
+        // Keep-Alive is the explicit per-package user allowlist; a system app can enter only by
+        // being selected there, and this app itself is always excluded.
+        if (packageName !in selected) return PackageApproval.NOT_SELECTED
+        val appInfo = try {
+            context.packageManager.getApplicationInfo(packageName, 0)
+        } catch (_: PackageManager.NameNotFoundException) {
+            return PackageApproval.NOT_INSTALLED
+        } catch (_: SecurityException) {
+            return PackageApproval.UNKNOWN
+        } catch (_: Throwable) {
+            return PackageApproval.UNKNOWN
+        }
+        return if (appInfo.enabled) PackageApproval.APPROVED else PackageApproval.DISABLED
+    }
+
+    private fun readPackageEvidence(packageName: String): JitLearningPolicy.PackageEvidence? {
+        val command = JitLearningPolicy.packageEvidenceCommand(packageName) ?: return null
+        val (rc, output) = runCatching { AdbClient.execute(command, 12_000) }
+            .getOrElse { -1 to "" }
+        if (rc != 0) {
+            AppLog.w(TAG, "JIT_PROFILE_EVIDENCE package=$packageName rc=$rc outcome=unknown")
+            return null
+        }
+        val evidence = JitLearningPolicy.parsePackageEvidence(output)[packageName]
+        if (evidence == null) {
+            AppLog.w(TAG, "JIT_PROFILE_EVIDENCE package=$packageName rc=0 outcome=malformed")
+            return null
+        }
+        AppLog.i(TAG, "JIT_PROFILE_EVIDENCE package=$packageName " +
+            "ref=${evidence.profiles.reference.state}:${evidence.profiles.reference.bytes ?: "unknown"} " +
+            "cur=${evidence.profiles.current.state}:${evidence.profiles.current.bytes ?: "unknown"} " +
+            "profile=${evidence.profiles.readiness()} compiler=${evidence.compilerStatus ?: "unknown"} " +
+            "process=${evidence.processState} candidate=${JitLearningPolicy.candidateState(evidence)}")
+        return evidence
+    }
+
+    private fun compileStep(
+        packageName: String,
+        mode: String,
+        command: String,
+        requireProfileReadback: Boolean,
+    ): ToolsStep {
+        val started = System.currentTimeMillis()
+        val result = runCatching { runSuCommand("$command 2>&1") }
+            .getOrElse { ExecResult(-1, "ERR_${it.javaClass.simpleName}") }
+        val output = result.output.trim()
+        val hasSuccess = output.contains("Success", ignoreCase = true) &&
+            !output.contains("Error", ignoreCase = true)
+        val readback = if (requireProfileReadback) readPackageEvidence(packageName) else null
+        val readbackStatus = readback?.compilerStatus
+        val readbackCompiled = if (requireProfileReadback)
+            JitLearningPolicy.needsSpeedProfileCompile(readbackStatus) == false else null
+        val readbackProfileReady = requireProfileReadback &&
+            readback?.profiles?.readiness() == JitLearningPolicy.ProfileReadiness.READY
+        val status = when {
+            result.exitCode != 0 -> FAILED
+            !hasSuccess -> PARTIAL
+            requireProfileReadback && (readbackCompiled != true || !readbackProfileReady) -> PARTIAL
+            else -> ToolsStep.Status.OK
+        }
+        val verdict = when (status) {
+            ToolsStep.Status.OK -> "confirmed"
+            ToolsStep.Status.PARTIAL -> "unconfirmed"
+            else -> "failed"
+        }
+        val line = "JIT_ROUND pkg=$packageName mode=$mode result=$verdict rc=${result.exitCode} " +
+            "success_text=$hasSuccess status_after=${readbackStatus ?: "unknown"} " +
+            "profile_readback=${readbackCompiled ?: "unknown"} " +
+            "profile_nonempty=${if (requireProfileReadback) readbackProfileReady else "not_required"} " +
+            "dt=${System.currentTimeMillis() - started}ms"
+        AppLog.i(TAG, line)
+        return ToolsStep(
+            step = "jit_round_$packageName",
+            command = command,
+            startedAtMs = started, finishedAtMs = System.currentTimeMillis(),
+            exitCode = result.exitCode,
+            expected = if (requireProfileReadback)
+                "rc=0 + Success + status=speed-profile|everything-profile + nonempty profile readback"
+            else "rc=0 + Success",
+            actual = line,
+            stdout = output.take(400),
+            stderr = if (result.exitCode == 0 && !hasSuccess) "no explicit Success result" else "",
+            status = status,
+        )
+    }
+
+    private fun jitRoundGateStep(name: String, reason: String, status: ToolsStep.Status): ToolsStep {
+        val now = System.currentTimeMillis()
+        return ToolsStep(
+            step = name,
+            command = "JIT profile runner gate (read-only checks; no command sent)",
+            startedAtMs = now, finishedAtMs = now,
+            exitCode = if (status == BLOCKED || status == FAILED) 1 else 0,
+            expected = "explicit opt-in, runtime/profile mode, allowlisted installed idle package, profile and resources",
+            actual = reason,
+            stderr = if (status == BLOCKED || status == FAILED) reason else "",
+            status = status,
+        )
+    }
+
+    private fun readProfileRuntimeGate(context: Context, source: String): ProfileGateRead {
+        val intent = jitIntentState(context)
+        when (intent) {
+            "off" -> return ProfileGateRead(JitLearningPolicy.Gate.CANCEL, "pref_off")
+            "on" -> Unit
+            else -> return ProfileGateRead(JitLearningPolicy.Gate.DEFER, "pref_unknown")
+        }
+        val runtime = readJitLearningRuntime(source)
+            ?: return ProfileGateRead(JitLearningPolicy.Gate.DEFER, "runtime_unknown")
+        if (runtime.useJit == false) return ProfileGateRead(JitLearningPolicy.Gate.CANCEL, "runtime_jit_off")
+        if (runtime.useJit != true) return ProfileGateRead(JitLearningPolicy.Gate.DEFER, "runtime_jit_unknown")
+        if (runtime.useJitProfiles == false) return ProfileGateRead(JitLearningPolicy.Gate.DEFER, "profile_saver_off")
+        if (runtime.useJitProfiles != true) return ProfileGateRead(JitLearningPolicy.Gate.DEFER, "profile_saver_unknown")
+        val installMode = runtime.installDexoptMode?.lowercase()
+        val bgMode = runtime.bgDexoptMode?.lowercase()
+        if (installMode == null || bgMode == null) {
+            return ProfileGateRead(JitLearningPolicy.Gate.DEFER, "dexopt_mode_unknown")
+        }
+        if (installMode != "speed-profile" || bgMode != "speed-profile") {
+            return ProfileGateRead(JitLearningPolicy.Gate.DEFER, "dexopt_mode_conflict")
+        }
+        AppLog.i(TAG, "JIT_PROFILE_GATE source=$source opt_in=on usejit=true profiles=true " +
+            "install_mode=$installMode bg_dexopt_mode=$bgMode result=ready")
+        return ProfileGateRead(JitLearningPolicy.Gate.READY, "ready")
+    }
+
+    private fun readProfileCompileGate(context: Context, source: String, packageName: String): ProfileGateRead {
+        val runtimeGate = readProfileRuntimeGate(context, source)
+        if (runtimeGate.gate != JitLearningPolicy.Gate.READY) return runtimeGate
+        val memAvailableKb = readMemAvailableKb()
+        if (memAvailableKb == null || memAvailableKb < JitLearningPolicy.MIN_MEM_AVAILABLE_KB) {
+            val reason = if (memAvailableKb == null) "mem_available_unknown" else "mem_available_below_minimum"
+            AppLog.w(TAG, "JIT_PROFILE_GATE source=$source package=$packageName reason=$reason " +
+                "mem_kb=${memAvailableKb ?: "unknown"} min_kb=${JitLearningPolicy.MIN_MEM_AVAILABLE_KB}")
+            return ProfileGateRead(JitLearningPolicy.Gate.DEFER, reason, memAvailableKb)
+        }
+        val dataFreeBytes = readDataFreeBytes()
+        if (dataFreeBytes == null || dataFreeBytes < JitLearningPolicy.MIN_DATA_FREE_BYTES) {
+            val reason = if (dataFreeBytes == null) "data_free_unknown" else "data_free_below_minimum"
+            AppLog.w(TAG, "JIT_PROFILE_GATE source=$source package=$packageName reason=$reason " +
+                "data_free_bytes=${dataFreeBytes ?: "unknown"} min_bytes=${JitLearningPolicy.MIN_DATA_FREE_BYTES}")
+            return ProfileGateRead(JitLearningPolicy.Gate.DEFER, reason, memAvailableKb, dataFreeBytes)
+        }
+        AppLog.i(TAG, "JIT_PROFILE_GATE source=$source package=$packageName result=ready " +
+            "mem_kb=$memAvailableKb data_free_bytes=$dataFreeBytes " +
+            "min_mem_kb=${JitLearningPolicy.MIN_MEM_AVAILABLE_KB} min_data_bytes=${JitLearningPolicy.MIN_DATA_FREE_BYTES}")
+        return ProfileGateRead(JitLearningPolicy.Gate.READY, "ready", memAvailableKb, dataFreeBytes)
+    }
+
+    private fun scheduleNextDailyJitRound(
+        app: Context,
+        source: String,
+        generation: Long,
+        reason: String,
+        claimIfNeeded: Boolean = false,
+    ) {
+        val lease = synchronized(jitAutoRoundStateLock) {
+            if (generation != jitAutoRoundGeneration.get()) return
+            if (claimIfNeeded) {
+                // Manual completion supersedes any callback that raced while the sweep held the runner lock.
+                jitAutoRoundScheduled.set(true)
+                jitAutoRoundTaskSequence.incrementAndGet()
+            }
+            JitScheduleLease(generation, jitAutoRoundTaskSequence.get())
+        }
         val now = System.currentTimeMillis()
         val nextDue = JitLearningPolicy.dailyDueAt(now)
         val saved = runCatching {
             Prefs2.putString(app, JitLearningPolicy.NEXT_ROUND_PREF, nextDue.toString())
         }.getOrDefault(false)
         if (!saved) {
-            finishAutoJitRoundSchedule(generation, source, "next_due_save_failed")
-            AppLog.w(TAG, "JIT_AUTO_ROUND next_due_save_failed source=$source reason=$reason")
+            finishAutoJitRoundSchedule(generation, source, "next_due_save_failed", lease.sequence)
+            AppLog.w(TAG, "JIT_AUTO_ROUND next_due_save_failed source=$source reason=$reason due=retained_if_write_failed")
             return
         }
         AppLog.i(TAG, "JIT_AUTO_ROUND next_daily source=$source due_at=$nextDue reason=$reason")
-        scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.delayUntil(now, nextDue))
+        scheduleAutoJitRoundTask(
+            app, source, generation, JitLearningPolicy.delayUntil(now, nextDue), lease.sequence,
+        )
     }
 
-    private fun finishAutoJitRoundSchedule(generation: Long, source: String, reason: String) {
-        if (generation == jitAutoRoundGeneration.get()) jitAutoRoundScheduled.set(false)
-        AppLog.i(TAG, "JIT_AUTO_ROUND unscheduled source=$source reason=$reason generation=$generation")
-    }
-
-    private fun readJitLearningRuntime(): JitLearningPolicy.RuntimeState? {
-        if (JitMech.busy()) {
-            AppLog.i(TAG, "JIT_AUTO_ROUND runtime_read_skipped reason=click_in_flight write=none")
-            return null
+    private fun finishAutoJitRoundSchedule(
+        generation: Long,
+        source: String,
+        reason: String,
+        expectedSequence: Long? = null,
+    ) {
+        val cleared = synchronized(jitAutoRoundStateLock) {
+            if (generation == jitAutoRoundGeneration.get() &&
+                (expectedSequence == null || expectedSequence == jitAutoRoundTaskSequence.get())) {
+                jitAutoRoundScheduled.set(false)
+                jitAutoRoundTaskSequence.incrementAndGet()
+                true
+            } else false
         }
-        if (!JitEvidenceGate.tryAcquire()) {
-            AppLog.i(TAG, "JIT_AUTO_ROUND runtime_read_skipped reason=read_in_flight write=none")
-            return null
-        }
-        val readStarted = android.os.SystemClock.elapsedRealtime()
-        return try {
-            if (JitMech.busy()) {
-                AppLog.i(TAG, "JIT_AUTO_ROUND runtime_read_skipped reason=click_in_flight write=none")
-                return null
-            }
-            val command = "echo JIT=\$(getprop dalvik.vm.usejit); " +
-                "echo PROFILES=\$(getprop dalvik.vm.usejitprofiles)"
-            val (rc, output) = runCatching { AdbClient.execute(command, 5_000) }
-                .getOrElse { -1 to "" }
-            val readMs = android.os.SystemClock.elapsedRealtime() - readStarted
-            if (rc != 0) {
-                AppLog.w(TAG, "JIT_AUTO_ROUND runtime_read_failed rc=$rc read_ms=$readMs write=none")
-                return null
-            }
-            val state = JitLearningPolicy.parseRuntimeState(output)
-            AppLog.i(TAG, "JIT_AUTO_ROUND runtime usejit=${state?.useJit ?: "unknown"} " +
-                "profiles=${state?.useJitProfiles ?: "unknown"} read_ms=$readMs write=none")
-            state
-        } finally {
-            JitEvidenceGate.release()
-        }
+        AppLog.i(TAG, "JIT_AUTO_ROUND unscheduled source=$source reason=$reason generation=$generation " +
+            "cleared=$cleared due=preserved")
     }
 
     private fun readMemAvailableKb(): Long? {
@@ -944,6 +1606,71 @@ object AppPerformance {
         val available = JitLearningPolicy.parseMemAvailableKb(text)
         if (available == null) AppLog.w(TAG, "JIT_AUTO_ROUND mem_available_unknown")
         return available
+    }
+
+    private fun readDataFreeBytes(): Long? {
+        val (rc, output) = runCatching { AdbClient.execute("df -Pk /data", 5_000) }
+            .getOrElse { -1 to "" }
+        if (rc != 0) {
+            AppLog.w(TAG, "JIT_AUTO_ROUND data_free_read_failed rc=$rc")
+            return null
+        }
+        val bytes = JitLearningPolicy.parseDataFreeBytes(output)
+        AppLog.i(TAG, "JIT_AUTO_ROUND data_free_bytes=${bytes ?: "unknown"} rc=$rc source=df_Pk")
+        return bytes
+    }
+
+    private fun readJitLearningRuntime(source: String = "profile_gate"): JitLearningPolicy.RuntimeState? {
+        val opId = LogKit.currentOp() ?: "none"
+        if (JitMech.busy()) {
+            AppLog.i(TAG, "JIT_RUNTIME_CONFIG source=$source op_id=$opId rc=not_run " +
+                "result=UNKNOWN reason=click_in_flight write=none")
+            return null
+        }
+        if (!JitEvidenceGate.tryAcquire()) {
+            AppLog.i(TAG, "JIT_RUNTIME_CONFIG source=$source op_id=$opId rc=not_run " +
+                "result=UNKNOWN reason=read_in_flight write=none")
+            return null
+        }
+        val readStartedElapsed = android.os.SystemClock.elapsedRealtime()
+        return try {
+            if (JitMech.busy()) {
+                AppLog.i(TAG, "JIT_RUNTIME_CONFIG source=$source op_id=$opId rc=not_run " +
+                    "result=UNKNOWN reason=click_in_flight write=none")
+                return null
+            }
+            val command = "echo JIT=\$(getprop dalvik.vm.usejit); " +
+                "echo PROFILES=\$(getprop dalvik.vm.usejitprofiles); " +
+                "echo INSTALL=\$(getprop pm.dexopt.install); " +
+                "echo BG_DEXOPT=\$(getprop pm.dexopt.bg-dexopt)"
+            val execution = runCatching { AdbClient.execute(command, 5_000) }
+            val (rc, output) = execution.getOrElse { -1 to "ERR_${it.javaClass.simpleName}" }
+            val readMs = android.os.SystemClock.elapsedRealtime() - readStartedElapsed
+            val timestampMs = System.currentTimeMillis()
+            val elapsedMs = android.os.SystemClock.elapsedRealtime()
+            val raw = output
+                .replace("\\", "\\\\")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+                .replace("\"", "\\\"")
+                .take(240)
+            if (rc != 0) {
+                AppLog.w(TAG, "JIT_RUNTIME_CONFIG source=$source op_id=$opId timestamp_ms=$timestampMs " +
+                    "elapsed_ms=$elapsedMs read_ms=$readMs rc=$rc result=UNKNOWN " +
+                    "reason=${execution.exceptionOrNull()?.javaClass?.simpleName ?: "transport_error"} " +
+                    "raw=\"$raw\" write=none")
+                return null
+            }
+            val state = JitLearningPolicy.parseRuntimeState(output)
+            AppLog.i(TAG, "JIT_RUNTIME_CONFIG source=$source op_id=$opId timestamp_ms=$timestampMs " +
+                "elapsed_ms=$elapsedMs read_ms=$readMs rc=$rc result=${if (state == null) "UNKNOWN" else "READ"} " +
+                "usejit=${state?.useJit ?: "unknown"} profiles=${state?.useJitProfiles ?: "unknown"} " +
+                "install_mode=${state?.installDexoptMode ?: "unknown"} " +
+                "bg_dexopt_mode=${state?.bgDexoptMode ?: "unknown"} raw=\"$raw\" write=none")
+            state
+        } finally {
+            JitEvidenceGate.release()
+        }
     }
 
     /**
@@ -1107,7 +1834,7 @@ object AppPerformance {
     fun jitBootProbe(context: Context) {
         if (!jitProbeDone.compareAndSet(false, true)) return
         val readStartedAt = android.os.SystemClock.elapsedRealtime()
-        val fact = jitRuntimeFact(context)
+        val fact = jitRuntimeFact(context, source = "boot")
         val sampledAtMs = System.currentTimeMillis()
         val sampledElapsedMs = android.os.SystemClock.elapsedRealtime()
         logJitRuntimeFact(
@@ -1124,6 +1851,9 @@ object AppPerformance {
             "property_value=${jitRuntimeValue(fact.value)} reason=${fact.reason} timestamp_ms=$sampledAtMs " +
             "pid=${android.os.Process.myPid()} write=none " +
             "(только чтение: сохранённое намерение не применяется на старте)")
+        // Separate read-only snapshot: profile saver and dexopt modes are evidence, not controls.
+        runCatching { readJitLearningRuntime(source = "boot") }
+            .onFailure { t -> AppLog.w(TAG, "JIT_RUNTIME_CONFIG source=boot result=UNKNOWN reason=exception_${t.javaClass.simpleName} write=none") }
         // iter66: одно неудачное чтение (таймаут канала ADB при загрузке/после рестарта фреймворка)
         // больше не оставляет тумблер в «состояние неизвестно» до следующего открытия панели.
         if (fact.value == JitRef.Prop.UNKNOWN) scheduleJitFactRetry(context.applicationContext)
@@ -1182,7 +1912,7 @@ object AppPerformance {
                 return
             }
             val readStartedAt = android.os.SystemClock.elapsedRealtime()
-            val fact = runCatching { jitRuntimeFact(app) }
+            val fact = runCatching { jitRuntimeFact(app, source = "periodic") }
                 .getOrElse { JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "exception") }
             val sampledAtMs = System.currentTimeMillis()
             val sampledElapsedMs = android.os.SystemClock.elapsedRealtime()
@@ -1195,6 +1925,9 @@ object AppPerformance {
                 readMs = sampledElapsedMs - readStartedAt,
                 startedFrom = startedFrom,
             )
+            runCatching { readJitLearningRuntime(source = "periodic") }
+                .onFailure { t -> AppLog.w(TAG, "JIT_RUNTIME_CONFIG source=periodic cycle=$cycle " +
+                    "result=UNKNOWN reason=exception_${t.javaClass.simpleName} write=none") }
             runCatching {
                 logJitArtifactDiagnostics(app, source = "periodic", cycle = cycle)
             }.onFailure { t ->
@@ -1220,7 +1953,7 @@ object AppPerformance {
             JitMechAndroid.AndroidScheduler,
             read = {
                 val cached = LAST_JIT_FACT?.value
-                val v = if (cached != null && cached != JitRef.Prop.UNKNOWN) cached else jitRuntimeFact(app).value
+                val v = if (cached != null && cached != JitRef.Prop.UNKNOWN) cached else jitRuntimeFact(app, source = "fact_retry").value
                 when (v) { JitRef.Prop.TRUE -> true; JitRef.Prop.FALSE -> false; else -> null }
             },
             onKnown = { enabled ->
@@ -1266,6 +1999,7 @@ object AppPerformance {
     /** Read-only system-property fact cache; it is never the saved user intent. */
     @Volatile private var LAST_JIT_FACT: JitRef.PropFact? = null
     @Volatile private var lastJitFactAt: Long = 0L
+    private val LAST_JIT_INTENT_RUNTIME_KEY = java.util.concurrent.atomic.AtomicReference<String?>(null)
     private val LAST_JIT_PROCESS_EVIDENCE =
         java.util.concurrent.atomic.AtomicReference<JitArtifactDiagnostics.ProcessEvidence?>(null)
 
@@ -1348,7 +2082,7 @@ object AppPerformance {
      * Read-only `getprop dalvik.vm.usejit` (background callers only). The shell call is time-bounded
      * and single-flight with other JIT property/maps evidence reads; contention is `unknown`, not OFF.
      */
-    fun jitRuntimeFact(context: Context): JitRef.PropFact {
+    fun jitRuntimeFact(context: Context, source: String = "read_only"): JitRef.PropFact {
         val readStartedElapsed = android.os.SystemClock.elapsedRealtime()
         val fact = when {
             JitMech.busy() -> JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "click_in_flight")
@@ -1369,15 +2103,24 @@ object AppPerformance {
                 JitEvidenceGate.release()
             }
         }
+        val timestampMs = System.currentTimeMillis()
+        val elapsedMs = android.os.SystemClock.elapsedRealtime()
+        val readMs = elapsedMs - readStartedElapsed
         LAST_JIT_FACT = fact
-        lastJitFactAt = System.currentTimeMillis()
-        if (fact.value == JitRef.Prop.UNKNOWN) {
-            AppLog.i(TAG, "JIT_RUNTIME_READ property=dalvik.vm.usejit pid=${android.os.Process.myPid()} " +
-                "read_ms=${android.os.SystemClock.elapsedRealtime() - readStartedElapsed} " +
-                "rc=${fact.rc} value=unknown reason=${fact.reason} write=none")
+        lastJitFactAt = timestampMs
+        logJitIntentRuntimeState(context.applicationContext, source, fact, timestampMs, elapsedMs)
+        if (source != "boot" && source != "periodic") {
+            val raw = fact.raw.replace("\\", "\\\\")
+                .replace("\n", "\\n").replace("\r", "\\r")
+                .replace("\"", "\\\"").take(240)
+            AppLog.i(TAG, "JIT_RUNTIME_READ source=$source property=dalvik.vm.usejit " +
+                "pid=${android.os.Process.myPid()} timestamp_ms=$timestampMs elapsed_ms=$elapsedMs " +
+                "read_ms=$readMs rc=${fact.rc} raw=\"$raw\" " +
+                "value=${jitRuntimeValue(fact.value)} reason=${fact.reason} write=none")
         }
         return fact
     }
+
 
     /** Latest read-only system-property fact (or `null` before the first read). */
     fun jitRuntimeFactCached(): JitRef.PropFact? = LAST_JIT_FACT
@@ -1417,6 +2160,39 @@ object AppPerformance {
         JitRef.Prop.TRUE -> "true"
         JitRef.Prop.FALSE -> "false"
         JitRef.Prop.UNKNOWN -> "unknown"
+    }
+
+    /** Change-based saved-intent/runtime reconciliation; never mutates either side. */
+    private fun logJitIntentRuntimeState(
+        context: Context,
+        source: String,
+        fact: JitRef.PropFact,
+        timestampMs: Long,
+        elapsedMs: Long,
+    ) {
+        val intent = runCatching { jitIntentState(context) }.getOrDefault("unknown")
+        val runtime = jitRuntimeValue(fact.value)
+        val conflict = when {
+            intent == "on" && fact.value == JitRef.Prop.FALSE -> "intent_on_runtime_off"
+            intent == "on" && fact.value == JitRef.Prop.UNKNOWN -> "intent_on_runtime_unknown"
+            intent == "off" && fact.value == JitRef.Prop.TRUE -> "intent_off_runtime_on"
+            intent == "unknown" -> "intent_unknown"
+            else -> "none"
+        }
+        val reasonPart = if (fact.value == JitRef.Prop.UNKNOWN) fact.reason else "known"
+        val stateKey = "$intent/$runtime/$conflict/$reasonPart"
+        if (LAST_JIT_INTENT_RUNTIME_KEY.getAndSet(stateKey) == stateKey) return
+        val next = when (conflict) {
+            "intent_on_runtime_off" -> "owner_explicit_apply_jit_on; never auto-write"
+            "intent_on_runtime_unknown" -> "read_only_retry; never auto-write"
+            "intent_off_runtime_on" -> "owner_explicit_decision; never auto-write"
+            "intent_unknown" -> "resolve_saved_intent; no runtime write"
+            else -> "none"
+        }
+        AppLog.i(TAG, "JIT_INTENT_RUNTIME source=$source intent=$intent runtime_usejit=$runtime " +
+            "conflict=$conflict reason=${if (fact.value == JitRef.Prop.UNKNOWN) fact.reason else "none"} " +
+            "property_rc=${fact.rc} timestamp_ms=$timestampMs elapsed_ms=$elapsedMs " +
+            "next_action=$next write=none")
     }
 
     /** One factual read line: raw getprop output, transport rc, parsed value/reason and both clocks. */
@@ -1544,7 +2320,7 @@ object AppPerformance {
         }
         lastJitFactAt = now
         BgWorker.post("AppPerformance.jitFact") {
-            val fact = runCatching { jitRuntimeFact(app) }
+            val fact = runCatching { jitRuntimeFact(app, source = "ui") }
                 .getOrDefault(JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "exception"))
             lastJitFactAt = System.currentTimeMillis()
             runCatching { onDone(fact) }
@@ -1569,6 +2345,9 @@ object AppPerformance {
     fun markJitClick() {
         jitGeneration.incrementAndGet()
         LAST_JIT_HINT.set(null)
+        // Invalidate a queued/in-flight profile pass synchronously with the UI event, before its
+        // background preference write can race the next package boundary.
+        invalidateJitAutoRoundSchedule("jit_ui_click")
     }
 
     private fun bumpJitGeneration() {
@@ -1595,7 +2374,7 @@ object AppPerformance {
      * ЕДИНСТВЕННОЕ место в коде, где разрешён перезапуск фреймворка (владелец, 08.11):
      * только тумблер JIT по явному клику. Механика — по референсу:
      *   `w0/j9.onClick` (снимок клиентского Wi-Fi одним commit) → `w0/la.run` (один скрипт,
-     *   `ctl.restart zygote` последней командой) → `CentralWatchdogService.onCreate` →
+     *   условный запрос `ctl.restart zygote` после readback свойств) → `CentralWatchdogService.onCreate` →
      *   `w0/e2.run` (возврат клиентского Wi-Fi) → `w0/bb`/`w0/r7` (getprop + права JIT-кэша).
      *
      * Отличия (iter36, §5 отчёта): AP из снимка и `U`/`openAp` не переносятся вовсе; неизвестное
@@ -1608,9 +2387,9 @@ object AppPerformance {
      */
 
     /**
-     * iter65 — клик тумблера JIT = `w0.j9.onClick` + `w0/la.run` референса ([JitMech.click]):
-     * три ключа префов (`jit_pedido`, `perf_auto_otimizar`, `jit_restaurar=wifi=X`), строка
-     * `dalvik.vm.usejit -> X; reiniciando o framework` и ОДНА команда — литерал цепочки
+     * iter65/67 — клик тумблера JIT = `w0.j9.onClick` + `w0/la.run` путь ([JitMech.click]):
+     * saved intent, request/restore evidence, due-time policy and action-correlation fields; one
+     * shell chain logs `dalvik.vm.usejit -> X; reiniciando o framework` and is the only runtime writer.
      * (`svc wifi disable` → ожидание правил `oif wlan0` → `umount -l` монтирований `/data/app/` →
      * runtime `setprop dalvik.vm.usejit` + `setprop dalvik.vm.usejitprofiles` → один restart).
      *
@@ -1618,41 +2397,86 @@ object AppPerformance {
      * доходит. Если вернулись — рестарта не было (или транспорт ответил ошибкой): статус `PARTIAL`,
      * итог покажет сверка ([verifyJitOnly]). Wi-Fi вернёт [com.example.voiceapp3.JitWatchdogService].
      */
-    fun jitApplyWithZygote(context: Context, enabled: Boolean): List<ToolsStep> {
+    fun jitApplyWithZygote(
+        context: Context,
+        enabled: Boolean,
+        expectedGeneration: Int? = null,
+        uiClickId: Long? = null,
+        operationId: String? = LogKit.currentOp(),
+        resetAutoRoundDue: Boolean = true,
+    ): List<ToolsStep> {
         BgWorker.assertNotMain("AppPerformance.jitApplyWithZygote")
         val app = context.applicationContext
-        val t0 = System.currentTimeMillis()
+        val startedAt = System.currentTimeMillis()
+        val opId = operationId ?: LogKit.newOpId()
+        val expectedIntent = if (enabled) "on" else "off"
+        val currentGeneration = jitGeneration.get()
+        if (expectedGeneration != null && expectedGeneration != currentGeneration) {
+            val reason = "stale_generation expected=$expectedGeneration current=$currentGeneration"
+            AppLog.i(TAG, "JIT_CHAIN terminal op_id=$opId ui_click_id=${uiClickId ?: "unknown"} " +
+                "generation=$expectedGeneration want=$expectedIntent result=BLOCKED reason=$reason transport=not_sent")
+            return listOf(ToolsStep(
+                step = "perf_zygote", command = "explicit JIT chain; generation gate",
+                startedAtMs = startedAt, finishedAtMs = System.currentTimeMillis(), exitCode = 1,
+                expected = "current explicit user generation", actual = "delivery_confirmed=false reason=$reason",
+                stderr = reason, status = BLOCKED,
+            ))
+        }
+        val actionGeneration = if (expectedGeneration != null) expectedGeneration else {
+            bumpJitGeneration()
+            jitGeneration.get()
+        }
         invalidateJitAutoRoundSchedule("jit_click")
-        // Поколение уже поднято событием клика в UI (markJitClick); вызов здесь — страховка для
-        // путей, которые приходят не из панели. Устаревшие ответы это только отсекает.
-        bumpJitGeneration()
-        val click = runCatching { JitMechAndroid.click(app, enabled) }
-            .onFailure { AppLog.w(TAG, "JIT_CLICK exception=${it.javaClass.simpleName}") }
-            .getOrNull()
-        val sent = click?.sent == true
-        val enabledValue = if (enabled) "true" else "false"
-        val usejit = "setprop $PROP_USEJIT $enabledValue"
-        val profiles = "runtime profile saver"
-        return listOf(
-            ToolsStep(
-                step = "perf_zygote",
-                command = if (sent) "$usejit + $profiles + setprop ctl.restart zygote (явный клик, runtime-only)"
-                else "нет: ${click?.refused ?: "exception"}",
-                startedAtMs = t0, finishedAtMs = System.currentTimeMillis(),
-                exitCode = if (sent) (click?.rc ?: -1) else 1,
-                expected = "рестарт фреймворка; после него JIT pedido=… getprop=… (w0/bb + w0/r7)",
-                actual = when {
-                    click == null -> "клик не выполнен (исключение, см. лог)"
-                    !sent -> "цепочка не отправлена: ${click.refused ?: "unknown"}"
-                    else -> "цепочка вернулась rc=${click.rc}: рестарт фреймворка не произошёл " +
-                        "(или ещё не дошёл); restaurar=${click.restaurar} prefs=${if (click.prefsOk) "ok" else "partial"}"
-                },
-                stdout = if (sent) "экран гаснет на 10–20 с · Wi-Fi вернётся через 15 с после запуска " +
-                    "приложения (JitWatchdogService); итог JIT — по getprop после рестарта"
-                else "скрипт не отправлен: ${click?.refused ?: "exception"}",
-                status = if (sent) ToolsStep.Status.PARTIAL else ToolsStep.Status.BLOCKED
+        val isCurrent = {
+            jitGeneration.get() == actionGeneration && jitIntentState(app) == expectedIntent
+        }
+        if (!runCatching { isCurrent() }.getOrDefault(false)) {
+            val reason = "generation_or_saved_intent_changed_before_transport"
+            AppLog.i(TAG, "JIT_CHAIN terminal op_id=$opId ui_click_id=${uiClickId ?: "unknown"} " +
+                "generation=$actionGeneration want=$expectedIntent result=BLOCKED reason=$reason transport=not_sent")
+            return listOf(ToolsStep(
+                step = "perf_zygote", command = "explicit JIT chain; latest intent gate",
+                startedAtMs = startedAt, finishedAtMs = System.currentTimeMillis(), exitCode = 1,
+                expected = expectedIntent, actual = "delivery_confirmed=false reason=$reason",
+                stderr = reason, status = BLOCKED,
+            ))
+        }
+        val click = runCatching {
+            JitMechAndroid.click(
+                app, enabled, opId, actionGeneration.toLong(), uiClickId, isCurrent, resetAutoRoundDue,
             )
-        )
+        }.onFailure { t ->
+            AppLog.w(TAG, "JIT_CHAIN exception op_id=$opId generation=$actionGeneration phase=transport " +
+                "error=${t.javaClass.simpleName}")
+        }.getOrNull()
+        val delivered = click?.delivered == true
+        val rc = click?.rc
+        val refused = click?.refused
+        val transport = if (click == null) "exception" else if (!click.sent) "not_started" else
+            JitMech.chainTransportDisposition(rc ?: -1, click.out.orEmpty(), delivered)
+        val useJit = if (enabled) "true" else "false"
+        val actual = "delivery_confirmed=$delivered transport=$transport rc=${rc ?: "unknown"} " +
+            "prefs_confirmed=${click?.prefsOk == true} refused=${refused ?: "none"} " +
+            "op_id=$opId generation=$actionGeneration ui_click_id=${uiClickId ?: "unknown"}; " +
+            "post_restart_property_readback=pending"
+        AppLog.i(TAG, "JIT_CHAIN terminal op_id=$opId ui_click_id=${uiClickId ?: "unknown"} " +
+            "generation=$actionGeneration want=$expectedIntent delivery_confirmed=$delivered " +
+            "transport=$transport rc=${rc ?: "unknown"} prefs_confirmed=${click?.prefsOk == true} " +
+            "result=${if (delivered) "DELIVERED_UNCONFIRMED" else "BLOCKED_OR_UNKNOWN"} " +
+            "duration_ms=${System.currentTimeMillis() - startedAt} next=read_only_post_click_readback")
+        return listOf(ToolsStep(
+            step = "perf_zygote",
+            command = if (delivered) "explicit runtime setprop usejit=$useJit + usejitprofiles=$useJit + ctl.restart zygote"
+                else "explicit JIT chain; no delivery proof",
+            startedAtMs = startedAt, finishedAtMs = System.currentTimeMillis(),
+            exitCode = rc ?: if (delivered) 0 else 1,
+            expected = "separate setprop readbacks in chain; zygote restart evidence; post-restart direct property readback",
+            actual = actual,
+            stdout = if (delivered) "remote shell OPEN OKAY proves delivery only; readback still pending"
+                else "chain not confirmed delivered; runtime state remains unknown until read-only getprop",
+            stderr = if (delivered) "" else refused ?: transport,
+            status = if (delivered) PARTIAL else BLOCKED,
+        ))
     }
 
     // ═══════════ JIT_ZYGOTE_END ═══════════
@@ -1664,6 +2488,7 @@ object AppPerformance {
      */
     fun verifyJitOnly(context: Context): Boolean {
         val app = context.applicationContext
+        val generationAtStart = jitGeneration.get()
         if (!runCatching { JitMechAndroid.hasPedido(app) }.getOrDefault(false)) {
             AppLog.i(TAG, "JIT_PROBE skipped reason=no_pedido write=none commands=0 " +
                 "(сверять нечего: намерения нет; getprop-запрос не отправлялся)")
@@ -1676,12 +2501,16 @@ object AppPerformance {
         }
         runCatching { logJitArtifactDiagnostics(app, source = "verify") }
         if (v.skipped != null) return false
-        val gen = jitGeneration.get()
-        val hint = JitMech.notAppliedHint(v)
-        LAST_JIT_HINT.set(Hint(hint, gen))
-        AppLog.i(TAG, "JIT_PROBE ok=${v.ok} not_applied=${v.notApplied} pedido=${v.pedido} " +
+        val generationAfter = jitGeneration.get()
+        val staleUiAction = generationAfter != generationAtStart
+        val hint = if (staleUiAction) null else JitMech.notAppliedHint(v)
+        if (!staleUiAction) LAST_JIT_HINT.set(Hint(hint, generationAtStart))
+        AppLog.i(TAG, "JIT_PROBE op_id=${v.operationId ?: "unknown"} " +
+            "ui_click_id=${v.uiClickId ?: "unknown"} request_generation=${v.generation ?: "unknown"} " +
+            "ok=${v.ok} not_applied=${v.notApplied} pedido=${v.pedido} " +
             "property=dalvik.vm.usejit:${v.getprop ?: "unknown"} maps_verdict=not_used " +
-            "pedido_removed=${v.pedidoRemoved} generation=$gen ui_hint=${hint ?: "none"}")
+            "pedido_removed=${v.pedidoRemoved} ui_generation=$generationAtStart current_generation=$generationAfter " +
+            "result=${if (staleUiAction) "stale_ui_action" else "readback_complete"} ui_hint=${hint ?: "none"}")
         return true
     }
 

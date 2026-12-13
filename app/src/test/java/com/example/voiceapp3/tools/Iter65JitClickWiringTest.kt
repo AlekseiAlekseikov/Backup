@@ -50,12 +50,10 @@ class Iter65JitClickWiringTest {
         for (f in files) for (l in live(f)) {
             if (f.name != "JitMech.kt" && l.contains("setprop dalvik.vm.usejit")) bad += "${f.name}: usejit вне JitMech"
             if (Regex("setprop\\s+persist\\.[a-z.]*usejit").containsMatchIn(l)) bad += "${f.name}: persist usejit"
-            // iter67: only the explicit JitMech click may set profiles; AppPerformance may read
-            // the runtime value for the learning gate, but no other read/write use is allowed.
-            if (l.contains("usejitprofiles") &&
-                !(f.name == "JitMech.kt" && l.contains("setprop dalvik.vm.usejitprofiles ") ||
-                    f.name == "AppPerformance.kt" && l.contains("getprop dalvik.vm.usejitprofiles")))
-                bad += "${f.name}: usejitprofiles вне click-writer/runtime-gate"
+            // iter67: only the explicit JitMech click may SET the property; read-only references
+            // in its readback and in AppPerformance's learning gate are expected.
+            if (l.contains("setprop dalvik.vm.usejitprofiles ") && f.name != "JitMech.kt")
+                bad += "${f.name}: usejitprofiles writer outside explicit click chain"
             if (l.contains("jit_boot_restore_done")) bad += "${f.name}: jit_boot_restore_done"
             if (l.contains("JIT_CLAIM")) bad += "${f.name}: JIT_CLAIM"
         }

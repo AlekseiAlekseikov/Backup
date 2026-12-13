@@ -760,6 +760,9 @@ class ToolsPanel(
         // Saved intent stays on the switch; this read-only line reports the property fact and
         // process-local maps activity separately (a missing executable map is not global OFF).
         addJitRuntimeLine()
+        if (strState("perfJitPreferenceState") == "on") {
+            soundButtons(soundButton("Повторно применить JIT ON…", 1) { confirmJitApplyOn() })
+        }
         addDiv()
         // Как в JS: длина списка либо 4 (если список пуст)
         val keepCount = state.get("keepAliveApps")?.takeIf { it.isJsonArray }?.asJsonArray?.size()
@@ -773,6 +776,65 @@ class ToolsPanel(
             },
         )
         addKeepAliveRuntimeLine()
+    }
+
+    private fun confirmJitApplyOn() {
+        val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(text(
+            "Сохранённое намерение JIT остаётся включённым. Это отдельное явное повторное применение ON; " +
+                "оно не переключает состояние на OFF.",
+            13f, palette.muted, bold = false,
+        ), matchWrap())
+        body.addView(text(
+            "Команда временно отключит Wi‑Fi, применит runtime usejit/usejitprofiles и перезапустит zygote. " +
+                "Экран может погаснуть на 10–20 секунд, открытые приложения закроются; Wi‑Fi восстановится после запуска службы.",
+            13f, palette.muted, bold = false,
+        ).apply { setPadding(0, dp(10f), 0, 0) }, matchWrap())
+        themedDialog(
+            "Повторно применить JIT ON?",
+            body,
+            bodyHeightDp = null,
+            buttons = listOf(
+                "ОТМЕНА" to {},
+                "ПРИМЕНИТЬ JIT ON" to {
+                    AppPerformance.markJitClick()
+                    val generation = AppPerformance.jitGeneration()
+                    val clickId = com.example.voiceapp3.tools.ToolsStateCausality.nextClickId()
+                    send("perf.jitApplyOn", JsonObject().apply {
+                        addProperty("confirmed", true)
+                        addProperty("generation", generation)
+                        addProperty("clickId", clickId)
+                    }.toString())
+                },
+            ),
+        )
+    }
+
+    private fun confirmJitProfileSweep() {
+        val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(text(
+            "Это отдельный ручной sweep speed-profile по выбранному Keep-Alive allowlist; максимум два пакета за проход. " +
+                "Перед каждым пакетом приложение повторно проверит сохранённый opt-in, runtime JIT/profile saver, " +
+                "оба dexopt mode, профиль, установленность, отсутствие процесса и ресурсы.",
+            13f, palette.muted, bold = false,
+        ), matchWrap())
+        body.addView(text(
+            "Нужно не менее 819 200 kB MemAvailable и 1 000 000 000 байт свободного места на /data. " +
+                "При неизвестности/конфликте работа откладывается. Sweep не использует -f, force-stop, " +
+                "полную speed-компиляцию или reboot; между двумя пакетами возможна пауза около 90 секунд.",
+            13f, palette.muted, bold = false,
+        ).apply { setPadding(0, dp(10f), 0, 0) }, matchWrap())
+        themedDialog(
+            "Подтвердить ручной sweep?",
+            body,
+            bodyHeightDp = 320f,
+            buttons = listOf(
+                "ОТМЕНА" to {},
+                "ПОДТВЕРЖДАЮ" to {
+                    send("perf.jitRound", JsonObject().apply { addProperty("confirmed", true) }.toString())
+                },
+            ),
+        )
     }
 
     /** Список от UiBridge: [{label, packageName, enabled}]. Диалог с чекбоксами, как в cxOpenKeepAliveModal. */
@@ -922,7 +984,7 @@ class ToolsPanel(
             soundButton("Проверить JIT и модель (read-only)", 1) {
                 runDevCommand("getprop | grep -E 'dalvik.vm.usejit|ro.product.model'")
             },
-            soundButton("Раунд speed-profile", 1) { send("perf.jitRound", "{}") },
+            soundButton("Раунд speed-profile…", 1) { confirmJitProfileSweep() },
             soundButton("Полная компиляция всех приложений · долго", 2) {
                 send("perf.optimizeAll", "{}")
             },
@@ -1221,6 +1283,7 @@ class ToolsPanel(
             // раньше, уже не применятся к тумблеру, тексту и предупреждению.
             if (key == "perfJit") runCatching { AppPerformance.markJitClick() }
             if (key == "perfVideo") runCatching { AppPerformance.markVideoClick() }
+            val jitGeneration = if (key == "perfJit") AppPerformance.jitGeneration() else null
             // iter53 §9.1: у клика есть номер. Он едет на backend и возвращается в снимке вместе
             // с ревизией записи — только это доказывает, что снимок видел ИМЕННО нашу запись.
             // Пока доказательства нет, показываем выбор владельца; новые клики перекрывают старые.
@@ -1242,6 +1305,7 @@ class ToolsPanel(
                 addProperty("key", key)
                 addProperty("value", checked)
                 addProperty("clickId", clickId)
+                jitGeneration?.let { addProperty("jitGeneration", it) }
             }.toString())
             toast("$title · ${if (checked) "вкл" else "выкл"}")
         }
@@ -1589,6 +1653,16 @@ class ToolsPanel(
             fact.value == JitRef.Prop.FALSE -> "false"
             else -> "unknown (${fact.reason})"
         }
+        val savedIntent = strState("perfJitPreferenceState") ?: "unknown"
+        val intentRuntimeNote = when {
+            savedIntent == "on" && fact?.value == JitRef.Prop.FALSE ->
+                "intent_on_runtime_off: сохранено ON, runtime OFF — используйте отдельное действие «Повторно применить JIT ON…»; автоматика не переписывает свойство"
+            savedIntent == "on" && (fact == null || fact.value == JitRef.Prop.UNKNOWN) ->
+                "сохранено ON, runtime пока неизвестен — повторное применение доступно только после явного подтверждения"
+            savedIntent == "off" && fact?.value == JitRef.Prop.TRUE ->
+                "сохранено OFF, runtime сейчас ON — свойство не меняется автоматически"
+            else -> null
+        }
         val evidence = runCatching { AppPerformance.jitProcessEvidenceCached() }.getOrNull()
         val activity = when (evidence?.activity) {
             "executable_jit_mapping_observed_in_process" ->
@@ -1607,6 +1681,7 @@ class ToolsPanel(
         return buildString {
             append("getprop dalvik.vm.usejit: ").append(property)
             append(" · runtime activity: ").append(activity).append(evidenceMeta)
+            if (!intentRuntimeNote.isNullOrBlank()) append(" · ").append(intentRuntimeNote)
             if (!hint.isNullOrBlank()) append(" · ").append(hint)
         }
     }

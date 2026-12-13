@@ -55,6 +55,6 @@ class Iter65JitVerifyWiringTest {
         assertTrue(desc, desc.contains("JIT_VERIFY"))
         assertFalse(desc, desc.contains("JIT_APPLIED"))
         val mech = File(dir, "com/example/voiceapp3/tools/JitMech.kt").readText()
-        assertTrue(mech.contains("log(\"JIT_VERIFY ok="))
+        assertTrue(mech.contains("log(\"JIT_VERIFY \$correlation pedido="))
     }
 }
