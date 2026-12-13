@@ -1883,3 +1883,13 @@ CI `43464916714` (`15dd3b2`) — success (сборка; unit-тестов в wor
   `Upload APK` ✔). Ранее `89e8c3e`: run `43654517930` — success. Промежуточные run'ы на
   `cde61c4`/`172f90c`/`9f57f5b` — `cancelled` из-за `concurrency/cancel-in-progress` (не падения).
 - Тесты в CI **не запускаются** (шага нет; токен без scope `workflow`), число тестов — локальный прогон.
+
+---
+
+## v73 Task 2 M1 — DRIVE/RECUP typed VHAL readback (2026-10-22)
+
+- Report: `docs/agent/REPORT_v73_task2_mode_readback_m1.md`.
+- Code commit: `03d83b79c70224d3d2205296c3a71d028f79d136` (`Add typed VHAL readbacks for vehicle modes`).
+- Typed INT32 readback now carries VHAL sample timestamp, app read timestamp, status, area, and error; the poll, app-readback, and callback paths consume it. Callback handling rereads current `getProperty`. Tracker requires the actual VHAL sample timestamp, rejects non-increasing samples, and does not impose a hard age cutoff on successful current snapshots. Existing canonical prefs keys remain unchanged; Task 4 / TTL is outside scope.
+- Targeted isolated JVM suite: **26 tests, 0 failures, 0 errors, 0 skipped** (`VehicleModeSyncTrackerTest` 10, `VehicleModeReadbackTest` 3, `VehicleModePersistenceContractTest` 7, `VehicleModeModelTest` 6). `git diff --check` passed.
+- Full app-module `testDebugUnitTest` did not reach tests: `:app:compileDebugAidl` could not resolve `com.alekseikov.geelytools.geelytools_telemetry:flutter_release:1.0` from `repo.spring.io/plugins-release` (HTTP 401). Full Android build and target-device verification remain unverified.
