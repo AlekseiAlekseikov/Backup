@@ -6,10 +6,11 @@
 - Reviewed checkout: `fix/v2`, HEAD `ce4c853c763a54cb1092b3ababc3e83976bbb9df`; it was clean and synchronized with `origin/fix/v2` before report-only edits.
 - Main device log `/home/user/uploads/voiceapp3-11.12.2026.log` identifies `run=6d295ea6` as v72 (`versionCode=72`, `versionName=1.0.72`, `commit=dbe6c47`). The verbose `.1.log` contains this run's transport trace. These records describe v72, not the current v73 source.
 - Task 2 source change is commit `ae6a54a218ae37c269669eedec6312a8f8b65bab` (`Fix TTL rule ownership readback and diagnostics`). Current source declares v73, but no v73 device result or verified build is available.
+- Follow-up host-test work was performed on `fix/v2`; stale `TtlScriptTest` assertions were refreshed in commit `4328e1e` (`Refresh TTL script tests for ownership readback`). The final isolated suite ran against that source/test tree.
 
 ## Conclusion
 
-**Source-level safety/readback review: PASS. Automated test execution and v73 device acceptance: NOT VERIFIED.** The current code recognizes the canonical quoted comment serialization used by `iptables -S`, continues to require exact ownership evidence, and reports final IPv4/IPv6 readback. The source tests exercise the old false-collision form, foreign collisions, family partials, and idempotence, but were not run. The v72 log still shows a real collision/pending state in that older run; it does not prove whether that device collision was an owned quoted rule or a genuinely foreign/unproven chain.
+**Source-level safety/readback review: PASS. Selected isolated JVM/JUnit suite: PASS (44 tests). Full Gradle test suite, verified v73 build, and device acceptance: NOT VERIFIED.** The current code recognizes the canonical quoted comment serialization used by `iptables -S`, requires exact ownership evidence, and reports final IPv4/IPv6 readback. The selected host tests cover the quoted-rule regression, foreign/unproven collisions, family conflicts, idempotence, generation guards, and runner serialization using pure JVM code and a fake-shell harness. The v72 log still shows a real collision/pending state in that older run; it does not prove whether that device collision was an owned quoted rule or a genuinely foreign/unproven chain.
 
 ## What the v72 log establishes — and what it does not
 
@@ -34,19 +35,24 @@
 
 ## Regression coverage found in source
 
-`TtlOwnershipReadbackRegressionTest.kt` defines checks for: a quoted exact owned rule across IPv4 and IPv6; repeat application without duplicate jumps/rules; wrong TTL retained as foreign; empty chain not adopted/deleted; one-family conflict preventing partial mutation; a mismatched final snapshot defeating an earlier success; and diagnostics naming the registry chain rather than a legacy default. Related existing tests cover runner concurrency, generation guards, stale script paths, family partials, references, and unreadable tables. These are **authored assertions, not executed results**.
+`TtlOwnershipReadbackRegressionTest.kt` covers: quoted exact owned rules across IPv4/IPv6; idempotent reapplication; wrong TTL retained as foreign; empty chain not adopted/deleted; one-family conflict preventing partial mutation; final snapshot mismatch overriding earlier success; and registry-derived diagnostics. Related executed tests cover argument-safe deletion, family partials, generation guards, runner serialization, and apply/readback tracing.
+
+The first host run exposed six failures in the older `TtlScriptTest.kt`: its static assertions still expected retired iter33 output (`ROUTE_SRC`, `TTL_SANITIZED`, `TTL_ADD_COUNT`, and direct POSTROUTING rules). The tests were updated to the current ownership/readback contract; runtime assertions now use `Iter50Stand` to execute generated scripts with fake `iptables`/`ip6tables`, preserving foreign rules and checking ON reapply/OFF readback. This changed tests only; the Task 2 production behavior was not altered in this follow-up.
 
 ## Acceptance checklist
 
-| Criterion | Source review | Runtime/device evidence |
-|---|---|---|
-| Clean-state enable is confirmed only by final readback and can become `applied=true` | **PASS (source/test design)** — exact rule/jump and final snapshot are parsed; rc alone is insufficient | **NOT VERIFIED** — no v73 shell run/test result/device readback |
-| Foreign/unproven chain is kept without flush/delete/overwrite | **PASS (source/test design)** — ownership gate and collision/empty/family-conflict fixtures | **NOT VERIFIED** — tests not executed; v72 collision is from older code |
-| Reapply is idempotent and does not duplicate chains/jumps | **PASS (source/test design)** — regression test applies twice and asserts exact state | **NOT VERIFIED** — no executed test or device run |
-| Superseded script cannot mutate after generation changes | **PASS (source review)** — generation guard before mutations and guard-coverage tests exist | **NOT VERIFIED** — tests not executed; no target-device race test |
-| Foreign collision is reported without endless churn | **NOT VERIFIED** — runner is serialized and per-cycle bounded, but a durable `desired=true` conflict can be retried on later real triggers; no v73 run measures repeated attempts or confirms quiet conflict handling |
+| Criterion | Source review | Host-side tests | v73 device acceptance |
+|---|---|---|---|
+| Clean-state enable is confirmed only by final readback and can become `applied=true` | **PASS** — exact rule/jump and final snapshot are parsed; rc alone is insufficient | **PASS (isolated)** — generated script/readback/parser tests pass; runner promotion is tested with a synthetic confirmed outcome. `NetworkTtl` Android integration was not compiled by this harness. | **NOT VERIFIED** — no installed v73 build or real table readback |
+| Foreign/unproven chain is kept without flush/delete/overwrite | **PASS** — ownership gate retains unknown, empty, and mismatched chains | **PASS (fake iptables)** — wrong-TTL, empty-chain, quoted collision, and family-conflict fixtures preserve foreign state | **NOT VERIFIED** — device kernel/table not exercised |
+| Reapply is idempotent and does not duplicate chains/jumps | **PASS** — current ownership/readback flow requires exact state | **PASS (fake iptables)** — repeated ON leaves one chain rule and one jump per supported family | **NOT VERIFIED** — no device run |
+| Superseded script cannot mutate after generation changes | **PASS** — generation guards precede mutation sites in generated ON/OFF scripts | **PASS (source-level test)** — `Iter63TtlGuardCoverageTest` passed; no real race was scheduled | **NOT VERIFIED** — no target-device race test |
+| Foreign collision is reported without endless churn | **NOT VERIFIED** — a durable `desired=true` conflict can be retried on later real triggers; quiet handling has not been established | **NOT VERIFIED** — the selected suite does not measure repeated trigger cadence | **NOT VERIFIED** — no v73 run measures repeated attempts |
 
 ## Verification actually obtained
 
-- Reviewed source and test files, including `TtlScript.kt`, `TtlVerify.kt`, `NetworkTtl.kt`, `TtlRunner.kt`, `TtlOwnershipReadbackRegressionTest.kt`, `Iter63TtlGuardCoverageTest.kt`, and `TtlRunnerConcurrencyTest.kt`.
-- No TTL shell was executed and no unit test/build/lint completed. The previously attempted Gradle unit-test task stopped before test execution because only Java 11 is installed while Gradle 9.1.0 requires Java 17+; `ANDROID_HOME` is unset and the configured SDK path is host-specific/unavailable here. Do not treat the test definitions as PASS results.
+- The selected subset was compiled with Kotlin `K2JVMCompiler` 2.0.21 (`-jvm-target 11`) and run with JUnit 4.13.2: **`OK (44 tests)`** on the tree containing test-refresh commit `4328e1e`.
+- Test classes: `TtlOwnershipReadbackRegressionTest`, `TtlScriptTest`, `TtlRulesTest`, `Iter50TtlArgvTest`, `Iter51TtlFamilyTest`, `Iter63TtlGuardCoverageTest`, `TtlRunnerConcurrencyTest`, and `Iter68TtlApplyTraceTest`. Compiled production subset: `TtlScript.kt`, `TtlVerify.kt`, `TtlRules.kt`, `TtlRunner.kt`, and `Toggles45.kt`, plus `Iter50Stand` and the listed tests.
+- `Iter50Stand` runs generated production scripts through the host `/bin/sh` with fake `iptables`/`ip6tables` and an in-memory rule table. It does **not** call the host firewall or an Android device. Some guard/apply-log assertions are source-level or use synthetic runner outcomes; `NetworkTtl` Android integration was not compiled by this harness.
+- Full `./gradlew :app:testDebugUnitTest`, APK build, and lint remain **NOT VERIFIED**. Gradle 9.1.0 needs JVM 17+, while this environment has Java 11 only. The configured SDK path is host-specific/unavailable; `/home/user/android-sdk` has platform-tools/licenses but no installed platforms/build-tools.
+- No v73 installation, real device-side `iptables`/`ip6tables` readback, packet TTL measurement, or CI workflow result is claimed.

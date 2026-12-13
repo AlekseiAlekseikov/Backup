@@ -1,5 +1,15 @@
 # WORKLOG — iter54 (JIT, доставка, TTL, звук, окна, логи, тумблеры)
 
+## Task 2 TTL — ownership/readback tests (2026-10-22)
+
+Отчёт: `docs/agent/REPORT_v73_task2_ttl.md`. Реализация Task 2 уже находится в истории ветки
+(commit `ae6a54a`). В follow-up-работе обновил устаревшие assertions в `TtlScriptTest.kt` под
+текущую token-chain/final-readback модель; добавлены проверки на fake `/bin/sh`/iptables.
+`Refresh TTL script tests for ownership readback` (`4328e1e`). Ручная изолированная компиляция
+Kotlin 2.0.21 (`-jvm-target 11`) + JUnit 4.13.2, 8 выбранных классов → **`OK (44 tests)`**.
+Это не Gradle/APK/device-проверка; полный `:app:testDebugUnitTest` остаётся заблокирован JDK 11
+(Gradle 9.1.0 требует 17+) и отсутствующим полноценным Android SDK.
+
 ## Task 1 JIT — реализация (2026-10-22)
 
 Подробный отчёт: `docs/agent/REPORT_task1_jit_implementation.md`. Реализация — commit `490e87a`
