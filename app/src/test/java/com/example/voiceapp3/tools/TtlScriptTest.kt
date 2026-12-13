@@ -1,23 +1,17 @@
 package com.example.voiceapp3.tools
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * iter33h G1 — клик TTL не устанавливал правило, потому что в скрипт уходило ИМЯ переменной
- * (`enable=$enableBit`) вместо значения.
- *
- * iter33k §3 — скрипт переписан на ПРАВИЛА СО СКОУПОМ (глобальное правило ломало CarPlay),
- * измерение по проводу (tcpdump) убрано: проверка — счётчики правил.
- *
- * iter33m §1 — удаление БЕЗ word-splitting (`while IFS= read -r spec`), скоуп ТОЛЬКО `-o <uplink>`
- * (fallback `! -o p2p0`/`exclude_carplay` удалён: групповой `p2p-p2p0-0` он не покрывал и ломал
- * CarPlay), санация `TTL_SANITIZED`, честный итог OFF (`TTL_V4=0 && TTL_V6=0`).
+ * TTL script contract tests. The old iter33 assertions for `TTL_SANITIZED`, `TTL_ADD_COUNT`, and
+ * direct POSTROUTING rules were retired when ownership moved to token-derived chains and final
+ * readback. These assertions follow the current generated script and fake-shell behavior.
  */
 class TtlScriptTest {
 
-    // 1. Значение подставляется, имя переменной в скрипте не остаётся.
     @Test
     fun enableValueSubstituted() {
         val on = TtlScript.build(true)
@@ -29,7 +23,6 @@ class TtlScriptTest {
         assertFalse("старое условие по enableBit запрещено", off.contains("if [ \"\$enableBit\""))
     }
 
-    // 2. Одна сводка на клик + честная отметка, что провод не измерялся.
     @Test
     fun resultLinePresent() {
         val s = TtlScript.build(true)
@@ -40,34 +33,37 @@ class TtlScriptTest {
         assertTrue("финальная строка TTL_CHECK обязана остаться", s.contains("TTL_CHECK:"))
     }
 
-    // 3. Честная причина, когда ни маршрута, ни ip нет.
     @Test
     fun routeSourceReason() {
         val s = TtlScript.build(true)
-        assertTrue(s.contains("ROUTE_SRC=none reason=no_ip_binary"))
-        assertTrue(s.contains("ROUTE_SRC=none reason=no_default_route"))
+        assertTrue("сначала читается маршрут к контрольному адресу", s.contains("ip route get 1.1.1.1"))
+        assertTrue("есть fallback на default route", s.contains("ip route show default"))
+        assertTrue("при отсутствии uplink печатается причина",
+            s.contains("TTL_TRY variant=none") && s.contains("reason=no_uplink"))
+        assertTrue("неуспех scope отражает отсутствие uplink",
+            s.contains("TTL_SCOPE result=failed") && s.contains("reason=no_uplink"))
     }
 
-    // 4. iter33m §1.1 — удаление правил БЕЗ word-splitting.
     @Test
     fun delAllHasNoWordSplitting() {
         val off = TtlScript.build(false)
-        assertTrue("нужен цикл while IFS= read -r spec (без разбиения по пробелам):\n$off",
-            off.contains("while IFS= read -r spec"))
-        assertTrue("спецификатор правила отдаёт sed '-A POSTROUTING ' → ''",
-            off.contains("sed -n 's/^-A POSTROUTING //p'"))
-        assertTrue("удаление точным спецификатором", off.contains("-D POSTROUTING \$spec"))
-        assertFalse("word-splitting через for spec in \$(…) запрещён", off.contains("for spec in \$(iptables"))
-        assertFalse("word-splitting через for spec in \$(…) запрещён (v6)", off.contains("for spec in \$(ip6tables"))
-        assertTrue("эталонный цикл -D … || break обязан остаться", off.contains("|| break"))
+        assertTrue("нужен построчный разбор спецификаций", off.contains("while IFS= read -r spec"))
+        assertTrue("спецификация проходит allowlist parser", off.contains("split_spec"))
+        assertTrue("удаление делегируется argv-safe helper", off.contains("del_jump"))
+        assertTrue("токены явно раскладываются на отдельные argv",
+            off.contains("set -- " + "$" + "spec"))
+        val executable = off.lineSequence()
+            .filterNot { it.trimStart().startsWith("#") }
+            .joinToString("\n")
+        assertFalse("динамический shell eval запрещён",
+            Regex("(?m)^\\s*eval\\b").containsMatchIn(executable))
     }
 
-    // 5. iter33m §1.2 — скоуп ТОЛЬКО uplink, вариант «всё кроме CarPlay» удалён.
     @Test
     fun scopeIsUplinkOnly() {
         val s = TtlScript.build(true)
-        assertTrue("правило ставится с -o \$UPLINK", s.contains("-o \$UPLINK"))
-        assertFalse("fallback 'всё кроме CarPlay' запрещён (ломал CarPlay)", s.contains("! -o \$CP_FIRST"))
+        assertTrue("правило ставится с -o uplink", s.contains("-o \$UPLINK"))
+        assertFalse("fallback 'всё кроме CarPlay' запрещён", s.contains("! -o \$CP_FIRST"))
         assertFalse("вариант exclude_carplay удалён", s.contains("exclude_carplay"))
         assertFalse("причина no_uplink_no_carplay удалена", s.contains("no_uplink_no_carplay"))
         assertTrue("uplink-CarPlay отбраковывается явно", s.contains("TTL_UPLINK_REJECT"))
@@ -76,63 +72,84 @@ class TtlScriptTest {
         assertTrue("вердикт учитывает uplink_only", s.contains("SCOPE_UPLINK_ONLY=yes"))
     }
 
-    // 6. Нет uplink — правило не ставится, тумблер получает честную причину.
     @Test
     fun noUplinkIsHonestFail() {
         val s = TtlScript.build(true)
         assertTrue("нужна попытка с variant=none", s.contains("TTL_TRY variant=none"))
         assertTrue("причина — no_uplink", s.contains("reason=no_uplink"))
-        assertTrue("скоуп печатает failed при отсутствии uplink",
-            s.contains("TTL_SCOPE result=failed"))
+        assertTrue("скоуп печатает failed при отсутствии uplink", s.contains("TTL_SCOPE result=failed"))
     }
 
-    // 7. Санация: сколько сняли + чужое правило в лог.
     @Test
-    fun sanitizeReportsRemovedCount() {
-        for (s in listOf(TtlScript.build(true), TtlScript.build(false))) {
-            assertTrue("нужна строка TTL_SANITIZED removed=", s.contains("TTL_SANITIZED removed="))
-            assertTrue("санация считает v4_removed", s.contains("v4_removed="))
-            assertTrue("санация считает v6_removed", s.contains("v6_removed="))
-            assertTrue("судьба правила печатается (TTL_DEL)", s.contains("TTL_DEL v4 spec="))
-            assertTrue("чужое правило ttl-set логируется", s.contains("TTL_FOREIGN"))
-        }
+    fun foreignRulesAreReportedWithoutLeakingOrMutatingTheirSpec() {
+        val st = Iter50Stand()
+        st.seedRule("iptables", "POSTROUTING", "-o wlan0 -j TTL --ttl-set 64")
+        val before4 = st.rules("iptables")
+
+        val (rc, out) = st.exec(TtlScript.build(false), "foreign_off.sh")
+
+        assertEquals("foreign rule is handled safely", 0, rc)
+        assertTrue("foreign rule is diagnosed", out.contains("TTL_FOREIGN family=v4 read=ok rules=1"))
+        assertEquals("foreign rule stays byte-for-byte intact", before4, st.rules("iptables"))
+        val trace = out.lineSequence().firstOrNull { it.startsWith("TTL_RULE_READBACK phase=final ") }.orEmpty()
+        assertTrue("final snapshot is available", trace.contains("snapshot_read_v4=ok"))
+        assertFalse("structured final trace does not leak raw rules", trace.contains("--ttl-set 64"))
     }
 
-    // 8. iter33m §1.3 — OFF честен только при нуле правил; VERIFY у OFF отдельным маркером.
     @Test
-    fun offVerdictNeedsZeroRules() {
-        val off = TtlScript.build(false)
-        assertTrue("TTL_OFF печатается только при выключении", off.contains("TTL_OFF v4="))
-        assertTrue("result=OK только при TTL_V4=0 и TTL_V6=0",
-            off.contains("TTL_OFF v4=\$TTL_V4 v6=\$TTL_V6 result="))
-        assertTrue("при выключении правило не добавляется",
-            !off.contains("mangle -A POSTROUTING -o "))
-        assertTrue("при включении правило добавляется ровно со скоупом uplink",
-            TtlScript.build(true).contains("mangle -A POSTROUTING \$SCOPE -j TTL --ttl-set 65"))
-        // OFF-маркер не должен выглядеть как «правило стоит»
-        assertTrue("VERIFY_V4=OFF_OK для выключения", off.contains("VERIFY_V4=OFF_OK"))
-        assertTrue("OFF_OK попадает в вердикт", off.contains("VERDICT=OFF_OK"))
-        val on = TtlScript.build(true)
-        assertTrue("для включения нужен VERIFY_V4=OK", on.contains("VERIFY_V4=OK"))
-        assertTrue("--ttl-set 65 остаётся значением правила", on.contains("--ttl-set 65"))
+    fun offVerdictNeedsNoForeignRules() {
+        val st = Iter50Stand()
+        st.seedRule("iptables", "POSTROUTING", "-o wlan0 -j TTL --ttl-set 64")
+        val before4 = st.rules("iptables")
+
+        val (rc, out) = st.exec(TtlScript.build(false), "off_foreign.sh")
+
+        assertEquals(0, rc)
+        val offLine = out.lineSequence().firstOrNull { it.startsWith("TTL_OFF ") }.orEmpty()
+        assertTrue("foreign TTL rule means partial, not successful OFF: $offLine",
+            offLine.contains("result=PARTIAL reason=foreign_rules_remain"))
+        assertFalse("foreign rule cannot be reported as removed", offLine.contains("result=OK"))
+        assertEquals("OFF never mutates the foreign rule", before4, st.rules("iptables"))
     }
 
-    // 9. iter33n §4.4 — после ON правило РОВНО одно: счётчик печатается, лишние копии снимаются.
     @Test
     fun onKeepsSingleRule() {
-        val on = TtlScript.build(true)
-        assertTrue("нужна строка TTL_ADD_COUNT n=", on.contains("TTL_ADD_COUNT n="))
-        assertTrue("дедупликация лишних копий", on.contains("dedupe()"))
-        assertTrue("снимаем копию через -D POSTROUTING \$SCOPE",
-            on.contains("-D POSTROUTING \$SCOPE -j TTL --ttl-set 65"))
+        val st = Iter50Stand()
+        val script = TtlScript.build(true)
+
+        val (rc1, out1) = st.exec(script, "on.sh")
+        assertEquals("first apply completes: $out1", 0, rc1)
+        assertTrue("first apply is read back for both families: $out1",
+            out1.contains("VERIFY_V4=OK") && out1.contains("VERIFY_V6=OK"))
+
+        val (rc2, out2) = st.exec(script, "on_repeat.sh")
+        assertEquals("reapply completes: $out2", 0, rc2)
+        assertTrue("reapply remains verified and is not a collision: $out2",
+            out2.contains("VERIFY_V4=OK") && out2.contains("VERIFY_V6=OK") &&
+                !out2.contains("CHAIN_COLLISION"))
+        assertEquals("one v4 chain rule and one jump remain", listOf(
+            "VAPP_TTL -m comment --comment voiceapp3:ttl:default -j TTL --ttl-set 65",
+            "POSTROUTING -o wlan0 -j VAPP_TTL"
+        ), st.rules("iptables"))
+        assertEquals("one v6 chain rule and one jump remain", listOf(
+            "VAPP_TTL -m comment --comment voiceapp3:ttl:default -j HL --hl-set 65",
+            "POSTROUTING -o wlan0 -j VAPP_TTL"
+        ), st.rules("ip6tables"))
     }
 
-    // 10. iter33m/n §1.3 — OFF печатает OK при нуле правил (парс-баг v6=null исправлен).
     @Test
-    fun offMessageIsOkWhenNoRules() {
-        val off = TtlScript.build(false)
-        assertTrue("TTL_OFF result=OK строится из счётчиков",
-            off.contains("result=\$([ \"\$TTL_V4\" = \"0\" ]"))
-        assertTrue("VERIFY_V4/V6 = OFF_OK", off.contains("VERIFY_V4=OFF_OK") && off.contains("VERIFY_V6=OFF_OK"))
+    fun offMessageIsOkOnlyAfterEmptyReadback() {
+        val st = Iter50Stand()
+
+        val (rc, out) = st.exec(TtlScript.build(false), "off_empty.sh")
+
+        assertEquals("empty-table OFF completes", 0, rc)
+        val offLine = out.lineSequence().firstOrNull { it.startsWith("TTL_OFF ") }.orEmpty()
+        assertTrue("empty readback is explicitly confirmed: $offLine", offLine.contains("result=OK"))
+        assertTrue("both supported families are verified empty",
+            out.contains("VERIFY_V4=OFF_OK") && out.contains("VERIFY_V6=OFF_OK"))
+        assertTrue("final summary confirms OFF", out.contains("→ OFF_OK"))
+        assertEquals(emptyList<String>(), st.rules("iptables"))
+        assertEquals(emptyList<String>(), st.rules("ip6tables"))
     }
 }
