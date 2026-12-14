@@ -4,6 +4,7 @@ import android.app.Activity
 import android.graphics.PorterDuff
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -16,6 +17,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.example.voiceapp3.R
 import com.example.voiceapp3.car.HvacPanelState
+import com.example.voiceapp3.car.HvacReadContext
 import com.example.voiceapp3.handlers.VehicleModeModel
 import com.example.voiceapp3.handlers.VehicleModePreferences
 import com.example.voiceapp3.nav.NavTheme
@@ -23,6 +25,7 @@ import com.google.gson.JsonObject
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
@@ -43,7 +46,7 @@ import kotlin.math.roundToInt
  */
 class QuickPanel(
     private val activity: Activity,
-    private val readHvacState: () -> HvacPanelState,
+    private val readHvacState: (HvacReadContext) -> HvacPanelState,
     /** Отправка события в JS-мост, как у JS-вызова GeelyNative.onEvent. */
     private val send: (name: String, json: String) -> Unit,
 ) {
@@ -67,6 +70,8 @@ class QuickPanel(
         Thread(r, "quick-hvac-bridge").apply { isDaemon = true }
     }
     private var hvacPolling: ScheduledFuture<*>? = null
+    private val hvacPollSequence = AtomicLong(0L)
+    @Volatile private var panelSessionId = 0L
 
     private var palette: NavTheme = NavTheme.byId(null)
     private var selBg: Int = SEL_SEPIA.first
@@ -121,6 +126,7 @@ class QuickPanel(
     }
 
     private fun show() {
+        panelSessionId += 1L
         visible = true
         resetState()
         rebuild()
@@ -149,9 +155,10 @@ class QuickPanel(
 
     private fun startHvacPolling() {
         if (hvacPolling != null || out.isShutdown) return
+        out.execute { refreshHvacSnapshot("panel_open") }
         hvacPolling = out.scheduleWithFixedDelay(
-            { refreshHvacSnapshot() },
-            0L,
+            { refreshHvacSnapshot("poll") },
+            HVAC_REFRESH_MS,
             HVAC_REFRESH_MS,
             TimeUnit.MILLISECONDS,
         )
@@ -159,11 +166,15 @@ class QuickPanel(
 
     private fun refreshHvacSoon() {
         if (!visible || out.isShutdown) return
-        out.schedule({ refreshHvacSnapshot() }, HVAC_ACTION_READBACK_DELAY_MS, TimeUnit.MILLISECONDS)
+        out.schedule(
+            { refreshHvacSnapshot("post_action") },
+            HVAC_ACTION_READBACK_DELAY_MS,
+            TimeUnit.MILLISECONDS,
+        )
     }
 
     /** Читаем prefs/VHAL вне UI-потока, затем обновляем видимую панель только по фактам. */
-    private fun refreshHvacSnapshot() {
+    private fun refreshHvacSnapshot(trigger: String) {
         if (!visible) return
         val modes = runCatching {
             VehicleModeModel.driveLabel(VehicleModePreferences.savedDrive(activity)) to
@@ -171,8 +182,16 @@ class QuickPanel(
         }.onFailure {
             Log.w(TAG, "mode prefs read failed; retaining last displayed confirmed selection", it)
         }.getOrNull()
+        val readContext = HvacReadContext(
+            trigger = trigger,
+            panelVisible = visible,
+            panelSessionId = panelSessionId,
+            pollSequence = hvacPollSequence.incrementAndGet(),
+            wallTimeMillis = System.currentTimeMillis(),
+            elapsedRealtimeMillis = SystemClock.elapsedRealtime(),
+        )
         val snapshot = try {
-            readHvacState()
+            readHvacState(readContext)
         } catch (_: Throwable) {
             // v69 cleared failed readback to no-data instead of showing a stale fact.
             null

@@ -61,7 +61,7 @@ class MainActivity : AppCompatActivity() {
             quickPanelVehiclePropertyHelper = null
         }
         HvacPanelStateReader(helper) { diagnostic ->
-            Log.i("QuickPanelHvac", diagnostic.toLogLine())
+            AppLog.i("QuickPanelHvac", diagnostic.toLogLine())
         }
     }
 
@@ -163,7 +163,7 @@ class MainActivity : AppCompatActivity() {
         // же мост onEvent, что и вызовы из прежней HTML-панели.
         bridge.quickPanel = com.example.voiceapp3.ui.QuickPanel(
             activity = this,
-            readHvacState = { quickPanelHvacStateReader.read() },
+            readHvacState = { context -> quickPanelHvacStateReader.read(context) },
         ) { name, json ->
             bridge.onEvent(name, json)
         }

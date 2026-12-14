@@ -11,6 +11,8 @@ data class VehicleIntReadback(
     val status: Int?,
     val areaId: Int?,
     val errorCode: String? = null,
+    /** Runtime wrapper type returned by CarPropertyValue, if a value object existed. */
+    val valueType: String? = null,
 ) {
     /** Diagnostic age only; callers decide policy, so stable ON_CHANGE snapshots are not rejected. */
     val ageMillis: Long?

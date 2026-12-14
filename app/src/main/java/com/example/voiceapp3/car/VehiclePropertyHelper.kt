@@ -125,6 +125,7 @@ class VehiclePropertyHelper(context: Context) {
                         status = value.status,
                         areaId = value.areaId,
                         errorCode = errorCode,
+                        valueType = value.value?.javaClass?.simpleName ?: "null",
                     )
                 }
             }
@@ -148,8 +149,57 @@ class VehiclePropertyHelper(context: Context) {
             rawValue = readback.rawValue,
             sampleTimestampNanos = readback.sampleTimestampNanos,
             readTimestampNanos = readback.readTimestampNanos,
+            status = readback.status,
+            areaId = readback.areaId,
+            valueType = readback.valueType,
             errorCode = readback.errorCode,
         )
+    }
+
+    /** Diagnostic-only typed GET; QuickPanel does not use this candidate to render windshield status. */
+    fun getBooleanPropertyReadback(propertyId: Int, areaId: Int): HvacBooleanReadback {
+        val pm = propertyManager
+        if (pm == null) {
+            return HvacBooleanReadback(
+                rawValue = null,
+                readTimestampNanos = SystemClock.elapsedRealtimeNanos(),
+                errorCode = "manager_unavailable",
+            )
+        }
+        return try {
+            val value = pm.getProperty(Boolean::class.javaObjectType, propertyId, areaId)
+            val readNanos = SystemClock.elapsedRealtimeNanos()
+            when {
+                value == null -> HvacBooleanReadback(
+                    rawValue = null,
+                    readTimestampNanos = readNanos,
+                    errorCode = "no_value",
+                )
+                else -> {
+                    val raw = value.value as? Boolean
+                    val errorCode = when {
+                        !vhalStatusIsAvailable(value.status) -> "vhal_status_${value.status}"
+                        raw == null -> "value_not_boolean"
+                        else -> null
+                    }
+                    HvacBooleanReadback(
+                        rawValue = raw,
+                        sampleTimestampNanos = value.timestamp,
+                        readTimestampNanos = readNanos,
+                        status = value.status,
+                        areaId = value.areaId,
+                        valueType = value.value?.javaClass?.simpleName ?: "null",
+                        errorCode = errorCode,
+                    )
+                }
+            }
+        } catch (error: Throwable) {
+            HvacBooleanReadback(
+                rawValue = null,
+                readTimestampNanos = SystemClock.elapsedRealtimeNanos(),
+                errorCode = "get_failed_${error.javaClass.simpleName}",
+            )
+        }
     }
 
     fun getBooleanPropertyOrNull(propertyId: Int, areaId: Int): Boolean? {
