@@ -564,6 +564,32 @@ private fun buildScript(enable: Boolean, reg: TtlOwnership.Registry?,
         val facts = verify.facts
         val ownChain = facts["own_chain"] ?: reg.chain ?: "unknown"
         val tokenId = facts["own_token"] ?: "unknown"
+        // The payload already has structured phase lines, but the full shell output is not
+        // logged (it can contain rule specs and foreign references). Emit only allow-listed
+        // branch/uplink/rc/readback facts extracted by TtlVerify.
+        AppLog.i(TAG, "TTL_SCRIPT_TRACE op=$opId source=$source gen=${desire.generation} " +
+            "gate=${facts["script_gate"] ?: "unknown"} generation_gate=${facts["script_generation_gate"] ?: "unknown"} " +
+            "gate_reason=${facts["script_gate_reason"] ?: "unknown"} " +
+            "uplink=${facts["script_uplink"] ?: "unknown"} scope=${facts["script_scope_result"] ?: "unknown"} " +
+            "uplink_only=${facts["script_scope_uplink_only"] ?: "unknown"} " +
+            "add_rule_v4_rc=${facts["script_add_rule_v4_rc"] ?: "unknown"} " +
+            "add_jump_v4_rc=${facts["script_add_jump_v4_rc"] ?: "unknown"} " +
+            "add_rule_v6_rc=${facts["script_add_rule_v6_rc"] ?: "unknown"} " +
+            "add_jump_v6_rc=${facts["script_add_jump_v6_rc"] ?: "unknown"} " +
+            "rollback_reason=${facts["script_rollback_reason"] ?: "unknown"} " +
+            "rollback_result=${facts["script_rollback_result"] ?: "unknown"} " +
+            "rollback_v4_jump_del_rc=${facts["script_rollback_v4_jump_del_rc"] ?: "unknown"} " +
+            "rollback_v4_flush_rc=${facts["script_rollback_v4_flush_rc"] ?: "unknown"} " +
+            "rollback_v4_chain_del_rc=${facts["script_rollback_v4_chain_del_rc"] ?: "unknown"} " +
+            "rollback_v4_state=${facts["script_rollback_v4_chain"] ?: "unknown"} " +
+            "rollback_v4_jumps=${facts["script_rollback_v4_jumps"] ?: "unknown"} " +
+            "rollback_v4_read_rc=${facts["script_rollback_v4_read_rc"] ?: "unknown"} " +
+            "rollback_v6_jump_del_rc=${facts["script_rollback_v6_jump_del_rc"] ?: "unknown"} " +
+            "rollback_v6_flush_rc=${facts["script_rollback_v6_flush_rc"] ?: "unknown"} " +
+            "rollback_v6_chain_del_rc=${facts["script_rollback_v6_chain_del_rc"] ?: "unknown"} " +
+            "rollback_v6_state=${facts["script_rollback_v6_chain"] ?: "unknown"} " +
+            "rollback_v6_jumps=${facts["script_rollback_v6_jumps"] ?: "unknown"} " +
+            "rollback_v6_read_rc=${facts["script_rollback_v6_read_rc"] ?: "unknown"}")
         AppLog.i(TAG, "TTL_APPLY_RESULT op=$opId source=$source want=$want " +
             "own_chain=$ownChain token_id=$tokenId gen=${desire.generation} " +
             "apply_gen=${facts["apply_gen"] ?: "unknown"} " +

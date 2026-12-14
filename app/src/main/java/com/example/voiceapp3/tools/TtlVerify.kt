@@ -55,6 +55,126 @@ internal object TtlVerify {
     private fun line(out: String, prefix: String): String =
         out.lineSequence().firstOrNull { it.startsWith(prefix) } ?: ""
 
+    private val SAFE_GATE_REASONS = setOf(
+        "no_uplink", "registry_unknown", "legacy_name_not_owned", "family_not_owned",
+        "v4_own_not_removed", "ownmark_not_persisted", "chain_exists_not_ours",
+        "v6_own_not_removed", "ownmark_absent", "partial_after_stop"
+    )
+    private val SAFE_CHAIN_STATES = setOf(
+        "absent", "empty", "ours", "ours_named", "collision", "unknown", "unproven"
+    )
+    private val SAFE_IFACE = Regex("[A-Za-z0-9_.:@-]{1,32}")
+
+    /** Extract only a single whitespace-delimited key/value token from a known script tag. */
+    private fun rawField(line: String?, key: String): String? = line?.let {
+        Regex("""(?:^|\s)${Regex.escape(key)}=([^\s]+)""").find(it)?.groupValues?.get(1)
+    }
+
+    private fun safeNumber(raw: String?, allowNegativeOne: Boolean = false, max: Int = 255): String {
+        val value = raw?.toIntOrNull() ?: return "unknown"
+        val minimum = if (allowNegativeOne) -1 else 0
+        return if (value in minimum..max) value.toString() else "unknown"
+    }
+
+    private fun safeEnum(raw: String?, allowed: Set<String>, fallback: String = "unknown"): String =
+        raw?.takeIf { it in allowed } ?: fallback
+
+    private fun scriptTraceFacts(expected: Boolean, out: String): Map<String, String> {
+        val tryLines = out.lineSequence().filter { it.startsWith("TTL_TRY ") }.toList()
+        val gateLine = tryLines.firstOrNull {
+            rawField(it, "action") == "skip_all" || rawField(it, "action") == "stop"
+        } ?: tryLines.firstOrNull {
+            rawField(it, "variant") == "uplink" || rawField(it, "variant") == "none"
+        }
+        val action = rawField(gateLine, "action")
+        val variant = rawField(gateLine, "variant")
+        val generationGate = when {
+            "VAPP_TTL_SUPERSEDED" in out -> "superseded"
+            "VAPP_TTL_GEN_UNWRITABLE" in out -> "unwritable"
+            listOf("VAPP_TTL_GEN_OK", "VAPP_TTL_GEN_INIT", "VAPP_TTL_GEN_ADOPT").any { it in out } -> "passed"
+            else -> "unknown"
+        }
+        val gate = when {
+            generationGate == "superseded" -> "superseded"
+            generationGate == "unwritable" -> "generation_unwritable"
+            action == "skip_all" -> "skip_all"
+            action == "stop" -> "stop"
+            variant == "uplink" -> "uplink"
+            variant == "none" -> "no_uplink"
+            gateLine == null && !expected -> "off"
+            else -> "unknown"
+        }
+        val gateReasonRaw = rawField(gateLine, "reason")
+        val gateReason = if (gateReasonRaw == null) "none" else safeEnum(gateReasonRaw, SAFE_GATE_REASONS)
+        val scopeLine = out.lineSequence().lastOrNull { it.startsWith("TTL_SCOPE ") }
+        val rawUplink = rawField(scopeLine, "uplink")
+        val uplink = when {
+            rawUplink == "none" -> "none"
+            rawUplink != null && SAFE_IFACE.matches(rawUplink) -> rawUplink
+            else -> "unknown"
+        }
+        val rollbackReasonLine = out.lineSequence().lastOrNull {
+            it.startsWith("TTL_ROLLBACK reason=")
+        }
+        val rollbackResultLine = out.lineSequence().lastOrNull {
+            it.startsWith("TTL_ROLLBACK result=")
+        }
+        val rollbackVerifyLine = out.lineSequence().lastOrNull {
+            it.startsWith("TTL_ROLLBACK_VERIFY ")
+        }
+        fun addRc(family: String, kind: String): String {
+            val prefix = if (kind == "jump") "TTL_ADD family=$family jump " else "TTL_ADD family=$family chain="
+            val addLine = out.lineSequence().lastOrNull {
+                it.startsWith(prefix) && (kind == "jump" || rawField(it, "marker") != null)
+            }
+            return safeNumber(rawField(addLine, "rc"))
+        }
+        fun rollbackRc(family: String, key: String): String {
+            val rollbackLine = out.lineSequence().lastOrNull {
+                it.startsWith("TTL_ROLLBACK family=$family ")
+            }
+            return safeNumber(rawField(rollbackLine, key))
+        }
+        fun rollbackVerify(family: String, key: String, allowed: Set<String>? = null): String {
+            val value = rawField(rollbackVerifyLine, "${family}_$key")
+            return if (allowed != null) safeEnum(value, allowed) else safeNumber(value, allowNegativeOne = true, max = 999)
+        }
+        val scopeResult = safeEnum(rawField(scopeLine, "result"), setOf("scoped", "unscoped", "failed"))
+        val scopeUplinkOnly = safeEnum(rawField(scopeLine, "uplink_only"), setOf("yes", "no"))
+
+        val rollbackReasonRaw = rawField(rollbackReasonLine, "reason")
+        val rollbackResultRaw = rawField(rollbackResultLine, "result")
+
+        return mapOf(
+            "script_gate" to gate,
+            "script_generation_gate" to generationGate,
+            "script_gate_reason" to gateReason,
+            "script_uplink" to uplink,
+            "script_scope_result" to scopeResult,
+            "script_scope_uplink_only" to scopeUplinkOnly,
+            "script_add_rule_v4_rc" to addRc("v4", "rule"),
+            "script_add_jump_v4_rc" to addRc("v4", "jump"),
+            "script_add_rule_v6_rc" to addRc("v6", "rule"),
+            "script_add_jump_v6_rc" to addRc("v6", "jump"),
+            "script_rollback_reason" to if (rollbackReasonRaw == null) "none" else
+                safeEnum(rollbackReasonRaw, setOf("incomplete")),
+            "script_rollback_result" to if (rollbackResultRaw == null) "none" else
+                safeEnum(rollbackResultRaw, setOf("proved", "unproven")),
+            "script_rollback_v4_jump_del_rc" to rollbackRc("v4", "jump_del_rc"),
+            "script_rollback_v4_flush_rc" to rollbackRc("v4", "chain_flush_rc"),
+            "script_rollback_v4_chain_del_rc" to rollbackRc("v4", "chain_del_rc"),
+            "script_rollback_v4_chain" to rollbackVerify("v4", "chain", SAFE_CHAIN_STATES),
+            "script_rollback_v4_jumps" to rollbackVerify("v4", "jumps"),
+            "script_rollback_v4_read_rc" to rollbackVerify("v4", "read_rc"),
+            "script_rollback_v6_jump_del_rc" to rollbackRc("v6", "jump_del_rc"),
+            "script_rollback_v6_flush_rc" to rollbackRc("v6", "chain_flush_rc"),
+            "script_rollback_v6_chain_del_rc" to rollbackRc("v6", "chain_del_rc"),
+            "script_rollback_v6_chain" to rollbackVerify("v6", "chain", SAFE_CHAIN_STATES),
+            "script_rollback_v6_jumps" to rollbackVerify("v6", "jumps"),
+            "script_rollback_v6_read_rc" to rollbackVerify("v6", "read_rc")
+        )
+    }
+
     /**
      * Разбор результата ОДНОГО применения.
      *
@@ -277,6 +397,7 @@ internal object TtlVerify {
             else -> "TTL_V4=0 TTL_V6=0 VERIFY=$v4Verify/$v6Verify verdict=$ttlVerdict TTL_OFF result=OK"
         }
 
+        val traceFacts = scriptTraceFacts(expected, out)
         return Parsed(
             verdict = verdict,
             detail = detail,
@@ -322,7 +443,7 @@ internal object TtlVerify {
                 "read_v6" to (read6 ?: "?"),
                 "ttl_off" to offLine.ifEmpty { "-" },
                 "ttl_own" to ownLine.ifEmpty { "-" }
-            )
+            ) + traceFacts
         )
     }
 }

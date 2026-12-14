@@ -104,6 +104,196 @@ class TtlOwnershipReadbackRegressionTest {
     }
 
     @Test
+    fun scriptPhaseTraceKeepsOnlyAllowlistedGateUplinkAndRcFacts() {
+        val chain = "VAPP_TTL_e9f8a568"
+        val output = listOf(
+            "TTL_TRY variant=uplink scope=-o_rmnet_data0 carplay=none",
+            "TTL_ADD family=v4 chain=$chain marker=1 rc=0",
+            "TTL_ADD family=v4 jump scope=-o_rmnet_data0 rc=4",
+            "TTL_ADD family=v6 chain=$chain marker=1 rc=0",
+            "TTL_ADD family=v6 jump scope=-o_rmnet_data0 rc=0",
+            "TTL_ROLLBACK reason=incomplete rc4=0/4 rc6=0/4",
+            "TTL_ROLLBACK family=v4 jump_del_rc=1 chain_flush_rc=4 chain_del_rc=2",
+            "TTL_ROLLBACK family=v6 jump_del_rc=1 chain_flush_rc=0 chain_del_rc=0",
+            "TTL_ROLLBACK_VERIFY v4_chain=ours v4_jumps=0 v4_read_rc=0 " +
+                "v6_chain=absent v6_jumps=0 v6_read_rc=0",
+            "TTL_ROLLBACK result=unproven v4_chain=$chain v4_jumps=1",
+            "TTL_SCOPE result=unscoped scoped=no uplink_only=no " +
+                "uplink=rmnet_data0 rule=do_not_log"
+        ).joinToString("\n")
+
+        val facts = TtlVerify.parse(expected = true, out = output, registryChain = chain).facts
+
+        assertEquals("uplink", facts["script_gate"])
+        assertEquals("none", facts["script_gate_reason"])
+        assertEquals("rmnet_data0", facts["script_uplink"])
+        assertEquals("unscoped", facts["script_scope_result"])
+        assertEquals("no", facts["script_scope_uplink_only"])
+        assertEquals("0", facts["script_add_rule_v4_rc"])
+        assertEquals("4", facts["script_add_jump_v4_rc"])
+        assertEquals("0", facts["script_add_rule_v6_rc"])
+        assertEquals("0", facts["script_add_jump_v6_rc"])
+        assertEquals("incomplete", facts["script_rollback_reason"])
+        assertEquals("unproven", facts["script_rollback_result"])
+        assertEquals("4", facts["script_rollback_v4_flush_rc"])
+        assertEquals("2", facts["script_rollback_v4_chain_del_rc"])
+        assertEquals("ours", facts["script_rollback_v4_chain"])
+        assertEquals("0", facts["script_rollback_v4_jumps"])
+        assertEquals("0", facts["script_rollback_v6_read_rc"])
+
+        val traceValues = facts.filterKeys { it.startsWith("script_") }.values
+        assertFalse("raw chain/rule text is excluded from trace facts: $traceValues",
+            traceValues.any { chain in it || "--ttl-set" in it || "--hl-set" in it || "rule=" in it })
+
+        val unsafeUplink = TtlVerify.parse(
+            expected = true,
+            out = "TTL_SCOPE result=failed scoped=no uplink_only=no " +
+                "uplink=rmnet_data0;touch"
+        ).facts["script_uplink"]
+        assertEquals("unsafe interface tokens are not copied into logs", "unknown", unsafeUplink)
+
+        val noRoute = TtlVerify.parse(
+            expected = true,
+            out = "TTL_TRY variant=none reason=no_uplink\n" +
+                "TTL_SCOPE result=failed scoped=no uplink_only=no uplink=none"
+        ).facts
+        assertEquals("no_uplink", noRoute["script_gate"])
+        assertEquals("no_uplink", noRoute["script_gate_reason"])
+        assertEquals("none", noRoute["script_uplink"])
+
+        val superseded = TtlVerify.parse(
+            expected = true,
+            out = "VAPP_TTL_SUPERSEDED gen=41 file=/data/private/ttl_slot_gen cur=42"
+        ).facts
+        assertEquals("superseded", superseded["script_generation_gate"])
+        assertEquals("superseded", superseded["script_gate"])
+        assertFalse("generation file path is not copied into the trace",
+            superseded.filterKeys { it.startsWith("script_") }.values.any { "/data/" in it })
+    }
+
+    @Test
+    fun confirmedOwnedRulesWithoutPostroutingJumpsAreRepairedScopedAndIdempotent() {
+        val st = stand()
+        val token = "e9f8a568"
+        val chain = "VAPP_TTL_$token"
+        val uplink = "rmnet_data0"
+        val foreignChain = "VENDOR_CHAIN"
+        val foreignRule4 = "$foreignChain -m comment --comment vendor:rule -j RETURN"
+        val foreignJump4 = "POSTROUTING -o eth0 -j $foreignChain"
+        val foreignRule6 = "$foreignChain -m comment --comment vendor:rule -j RETURN"
+        val foreignJump6 = "POSTROUTING -o eth0 -j $foreignChain"
+
+        // Match the observed failure shape: token-owned TTL/HL rules exist, but neither family
+        // has a POSTROUTING jump. The unrelated chain and its reference must survive unchanged.
+        st.seedRule(
+            "iptables", chain,
+            "-m comment --comment \"voiceapp3:ttl:$token\" -j TTL --ttl-set 65"
+        )
+        st.seedRule("ip6tables", chain,
+            "-m comment --comment \"voiceapp3:ttl:$token\" -j HL --hl-set 65")
+        st.seedRule("iptables", foreignChain, "-m comment --comment vendor:rule -j RETURN")
+        st.seedRule("iptables", "POSTROUTING", "-o eth0 -j $foreignChain")
+        st.seedRule("ip6tables", foreignChain, "-m comment --comment vendor:rule -j RETURN")
+        st.seedRule("ip6tables", "POSTROUTING", "-o eth0 -j $foreignChain")
+        assertFalse("fixture starts with no v4 jump to our chain",
+            st.rules("iptables").any { "-j $chain" in it || "-g $chain" in it })
+        assertFalse("fixture starts with no v6 jump to our chain",
+            st.rules("ip6tables").any { "-j $chain" in it || "-g $chain" in it })
+        val foreign4Before = st.rules("iptables").filter { foreignChain in it }
+        val foreign6Before = st.rules("ip6tables").filter { foreignChain in it }
+        assertEquals(listOf(foreignRule4, foreignJump4), foreign4Before)
+        assertEquals(listOf(foreignRule6, foreignJump6), foreign6Before)
+
+        fun assertForeignStateUnchanged() {
+            assertEquals("foreign v4 chain/reference is preserved", foreign4Before,
+                st.rules("iptables").filter { foreignChain in it })
+            assertEquals("foreign v6 chain/reference is preserved", foreign6Before,
+                st.rules("ip6tables").filter { foreignChain in it })
+            assertFalse("no flush/delete/remove is issued for the foreign chain: ${st.argv()}",
+                st.argv().any { call ->
+                    call.contains(" <-F> <$foreignChain>") ||
+                        call.contains(" <-X> <$foreignChain>") ||
+                        call.contains(" <-D> <$foreignChain>")
+                })
+        }
+
+        val env = mapOf("UPLINK_IFACE" to uplink)
+        val (rc, out) = st.exec(ownedScript(st, token, chain), "missing_jump_repair.sh", env)
+
+        assertEquals("repair script completed: $out", 0, rc)
+        assertTrue("ownership/generation gate accepted only the confirmed owned chains: $out",
+            out.contains("TTL_OWNERSHIP v4=ours v6=ours v6_supported=1") &&
+                out.contains("VAPP_TTL_GEN_INIT gen=41") &&
+                out.contains("chain=$chain token_id=$token apply_gen=41"))
+        assertTrue("selected uplink is used for this apply: $out",
+            out.contains("TTL_TRY variant=uplink scope=\"-o $uplink\""))
+        assertTrue("both jump-add commands report their own rc=0: $out",
+            out.contains("TTL_ADD family=v4 jump scope=\"-o $uplink\" rc=0") &&
+                out.contains("TTL_ADD family=v6 jump scope=\"-o $uplink\" rc=0"))
+        assertTrue("both supported families pass final verification: $out",
+            out.contains("VERIFY_V4=OK") && out.contains("VERIFY_V6=OK") &&
+                out.contains("TTL_CHECK:") && out.contains("SCOPED_OK"))
+        assertTrue("final structured readback proves one rule and one scoped jump per family: $out",
+            out.contains("TTL_RULE_READBACK phase=final chain=$chain token_id=$token apply_gen=41") &&
+                out.contains("snapshot_read_v4=ok") && out.contains("rule_count_v4=1") &&
+                out.contains("jump_count_v4=1") && out.contains("refs_out_v4=0") &&
+                out.contains("snapshot_read_v6=ok") && out.contains("rule_count_v6=1") &&
+                out.contains("jump_count_v6=1") && out.contains("refs_out_v6=0") &&
+                out.contains("owner_v4=owned") && out.contains("owner_v6=owned"))
+        assertTrue("scope readback names the selected uplink: $out",
+            out.contains("TTL_SCOPE result=scoped scoped=yes uplink_only=yes uplink=$uplink"))
+        val parsed = TtlVerify.parse(expected = true, out = out, registryChain = chain)
+        assertEquals("readback/parser verdict, not shell rc alone", TtlVerify.Verdict.OK,
+            parsed.verdict)
+        assertEquals(chain, parsed.facts["own_chain"])
+        assertEquals("1", parsed.facts["rule_count_v4"])
+        assertEquals("1", parsed.facts["jump_count_v4"])
+        assertEquals("1", parsed.facts["rule_count_v6"])
+        assertEquals("1", parsed.facts["jump_count_v6"])
+
+        val expected4 = listOf(
+            foreignRule4,
+            foreignJump4,
+            "$chain -m comment --comment voiceapp3:ttl:$token -j TTL --ttl-set 65",
+            "POSTROUTING -o $uplink -j $chain"
+        )
+        val expected6 = listOf(
+            foreignRule6,
+            foreignJump6,
+            "$chain -m comment --comment voiceapp3:ttl:$token -j HL --hl-set 65",
+            "POSTROUTING -o $uplink -j $chain"
+        )
+        assertEquals("v4 ends with exactly one own rule/jump plus untouched foreign state",
+            expected4, st.rules("iptables"))
+        assertEquals("v6 ends with exactly one own rule/jump plus untouched foreign state",
+            expected6, st.rules("ip6tables"))
+        assertForeignStateUnchanged()
+
+        val expectedJump4Call =
+            "ME=iptables <-w> <5> <-t> <mangle> <-A> <POSTROUTING> <-o> <$uplink> <-j> <$chain>"
+        val expectedJump6Call =
+            "ME=ip6tables <-w> <5> <-t> <mangle> <-A> <POSTROUTING> <-o> <$uplink> <-j> <$chain>"
+        val firstTrace = st.argv()
+        assertEquals("first v4 jump add uses separate argv and the selected uplink", 1,
+            firstTrace.count { it == expectedJump4Call })
+        assertEquals("first v6 jump add uses separate argv and the selected uplink", 1,
+            firstTrace.count { it == expectedJump6Call })
+
+        val (rc2, out2) = st.exec(ownedScript(st, token, chain), "missing_jump_repeat.sh", env)
+        assertEquals("repeat completes: $out2", 0, rc2)
+        assertTrue("repeat is verified for both supported families: $out2",
+            out2.contains("VERIFY_V4=OK") && out2.contains("VERIFY_V6=OK") &&
+                out2.contains("SCOPED_OK") && !out2.contains("CHAIN_COLLISION"))
+        assertEquals("repeat keeps v4 state idempotent", expected4, st.rules("iptables"))
+        assertEquals("repeat keeps v6 state idempotent", expected6, st.rules("ip6tables"))
+        assertEquals("one expected v4 jump add per apply", 2,
+            st.argv().count { it == expectedJump4Call })
+        assertEquals("one expected v6 jump add per apply", 2,
+            st.argv().count { it == expectedJump6Call })
+        assertForeignStateUnchanged()
+    }
+
+    @Test
     fun quotedRuleWithWrongTtlIsStillForeignAndNeverMutated() {
         val st = stand()
         val token = "e9f8a568"

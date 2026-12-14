@@ -113,6 +113,10 @@ class Iter68TtlApplyTraceTest {
         assertTrue(network.contains("rc=\$exitCode ok=\$ok"))
         assertTrue(network.contains("own_off_reached=\$ownOffReached"))
         assertTrue(network.contains("gen_file=«\$genFile» gen_seen=«"))
+        assertTrue("phase trace exposes only branch/uplink/rc/readback facts",
+            network.contains("TTL_SCRIPT_TRACE op=") && network.contains("generation_gate=") &&
+                network.contains("gate_reason=") && network.contains("add_jump_v4_rc=") &&
+                network.contains("rollback_v4_read_rc="))
         assertTrue(network.contains("applied=\${Toggles45.appliedLogValue(verifiedState)} state=\$verifiedState"))
 
         // Durable `applied` is written only after the verified outcome passes the runner's
