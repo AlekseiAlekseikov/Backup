@@ -1,57 +1,95 @@
-# Отчёт: статус обогрева лобового стекла
+# Отчёт: v73 — Task 3, readback обогрева лобового стекла
 
 - **Дата:** 2026-10-22
 - **Ветка:** `fix/v2`
-- **База изменений:** `7a8bd7edc4775dea5b0d8d4e16b96708ffa8e93c` (на момент начала работы локальная ветка и `origin/fix/v2` совпадали)
-- **Эталон v69:** `20ebfb6d66bb72c0a752825e9f98d06ec8851658` (`versionName=1.0.69`; Git-тег для v69 не найден)
+- **Исходная база:** `74b71abefaa7b5d9e5ca12eecf79f43ccab9b819`
+- **Коммит реализации:** `93fc9823b6329fefe54d44f8f3708eb9e6da9c01` (`Validate windshield heat QuickPanel readback`)
+- **Статус ГУ:** не проверено на целевом устройстве; процедура проверки приведена ниже.
 
-## Подтверждение поведения v69
+## Цель и границы задачи
 
-В эталонном `app/src/main/java/com/example/voiceapp3/car/HvacPanelStateReader.kt`:
+У QuickPanel должен быть достоверный read-only статус обогрева лобового. В качестве источника состояния используются только глобальные `GLASS_HEAT_ENABLE` и `GLASS_HEAT_SCENE`; неизвестный, недоступный или конфликтующий readback не должен превращаться в сохранённый `ON`. `WINDSHIELD_HEAT` допускается наблюдать как диагностический кандидат, но не использовать для отображаемого состояния без подтверждения поведения GET на целевом ГУ.
 
-- `readGlobalGlassHeatFlag()` в строках 158–166 декодирует `GLASS_HEAT_ENABLE` как `1 = on`, `0 = off`, а `GLASS_HEAT_SCENE` как `1 = on`, `4 = off`. При конфликте двух валидных global-readback источников результат `null`; иначе используется единственный валидный источник.
-- `app/src/main/java/com/example/voiceapp3/ui/QuickPanel.kt` очищает HVAC-снимок при скрытии панели (строки 132–140 эталонного файла) и после ошибки чтения возвращается к пустому снимку (строки 166–173). Статус UI поэтому не сохраняется как подтверждённый факт после скрытия/сбоя.
+SET-поведение обогрева, цифровые HVAC props, prefs и несвязанные функции в Task 3 не менялись. Проверка не должна специально отправлять SET-команды из VoiceApp.
 
-**Ограничение по неподтверждённому alias:** v69 также настраивал `WINDSHIELD_HEAT (0x10200C00)` и читал его напрямую (`HvacPanelStateReader.kt`, строки 64–80 и 112–120 эталона). Код v69 сам по себе не доказывает, что GET валиден на данном ГУ. Поэтому alias намеренно не восстановлен: статус берётся только из подтверждённых `GLASS_HEAT_ENABLE (0x2140A606)` и `GLASS_HEAT_SCENE (0x2140A605)`, как требуют актуальные ограничения задачи.
+## Реализация
 
-## Что изменено
+### Readback и декодирование
 
-- `HvacPanelStateReader.kt`: удалены сохранение последнего подтверждённого статуса и stale-состояние. Конфликт, отсутствие, невалидное значение или unreadable readback не превращаются в `on`/`off`; single-source разрешён, как в v69.
-- `VehiclePropertyHelper.kt`: добавлен отдельный read-only typed readback для двух global-флагов. Он проверяет VHAL status через общий `vhalStatusIsAvailable`, сохраняет VHAL timestamp и время чтения. Существующие nullable getters для остальных потребителей не менялись.
-- `QuickPanel.kt`: hide и ошибка чтения сбрасывают снимок; лобовое показывается как «нет данных» до нового подтверждённого readback. HVAC-команды и цифровые props не менялись; новых SET-вызовов нет.
-- `MainActivity.kt`: подключена структурированная диагностика при изменении данных/ошибки. Строка содержит source, ID и area, raw/decoded values, VHAL/read timestamps, age и unknown reason; текст исключения/персональные данные не записываются. Одинаковое состояние не логируется на каждом poll.
-- Тесты обновлены для mappings, conflict, single-source, missing/unreadable, отсутствия stale-retention, перехода raw `1/1 → 0/4`, alias exclusion и диагностического формата/дедупликации.
+| Свойство | ID | Area | Декодирование |
+|---|---:|---:|---|
+| `GLASS_HEAT_ENABLE` | `557884934` (`0x2140A606`) | `0` | `1 = ON`, `0 = OFF` |
+| `GLASS_HEAT_SCENE` | `557884933` (`0x2140A605`) | `0` | `1 = ON`, `4 = OFF` |
+| `WINDSHIELD_HEAT` | `270535680` (`0x10200C00`) | `117` | только `alias_probe`, не источник QuickPanel state |
 
-## Изменённые файлы
+- `VehiclePropertyHelper` добавляет typed INT32 readback с сырым значением, VHAL status, возвращённой area, runtime type, VHAL sample timestamp, временем чтения приложения и кодом ошибки. Существующие nullable getters для других потребителей сохранены.
+- Перед использованием основного readback проверяются VHAL status через `vhalStatusIsAvailable` (в текущей интеграции доступны статусы `0` и `3`), совпадение запрошенной и возвращённой area, допустимый runtime type, положительный sample timestamp и корректный порядок времён (`readTimestampNanos >= sampleTimestampNanos`). Возраст вычисляется и диагностируется; максимальный age-cutoff не вводился без подтверждения freshness-семантики на ГУ.
+- Для `enable` используются только raw `1/0`, для `scene` — `1/4`. Если оба пригодных источника противоречат друг другу, результат `unknown`; при одном пригодном источнике допускается его использование; при отсутствии пригодных источников также возвращается `unknown`. Невалидное новое чтение не сохраняет прежний `ON` как подтверждённый статус.
+- GET `WINDSHIELD_HEAT` выполняется только для диагностического evidence: `alias_probe=read_only_non_authoritative`. Он не участвует в вычислении `decoded`.
+
+### Контекст QuickPanel и диагностика
+
+- QuickPanel передаёт контекст чтения `panel_open`, `poll` и `post_action`, включая видимость панели, session ID, номер poll, wall-clock и elapsed-realtime timestamps.
+- Период poll — `1_500 ms`; post-action readback задерживается на `450 ms`. Диагностика выдаётся при изменении evidence/session, открытии панели, post-action событии и heartbeat примерно раз в `30 s`, а не на каждом одинаковом poll.
+- Структурированная строка имеет префикс `HVAC_WINDSHIELD_READBACK` и содержит ID/area, runtime types, status, raw/decoded values, timestamps/age, причины отказа и evidence alias GET. В `MainActivity` она отправляется через `AppLog.i("QuickPanelHvac", ...)`.
+- Префикс не включён в отдельный allowlist `LogKit.isDiagLine`; фактическое попадание/удобство извлечения строк из журналов на целевом ГУ не подтверждено. Для аппаратного прогона ниже указана адресная ADB-фильтрация по тегу `QuickPanelHvac`.
+
+## Изменённые файлы реализации и тестов
 
 1. `app/src/main/java/com/example/voiceapp3/MainActivity.kt`
 2. `app/src/main/java/com/example/voiceapp3/car/HvacPanelStateReader.kt`
-3. `app/src/main/java/com/example/voiceapp3/car/VehiclePropertyHelper.kt`
-4. `app/src/main/java/com/example/voiceapp3/ui/QuickPanel.kt`
-5. `app/src/test/java/com/example/voiceapp3/car/HvacPanelStateReaderTest.kt`
-6. `app/src/test/java/com/example/voiceapp3/ui/QuickPanelHvacContractTest.kt`
+3. `app/src/main/java/com/example/voiceapp3/car/VehicleIntReadback.kt`
+4. `app/src/main/java/com/example/voiceapp3/car/VehiclePropertyHelper.kt`
+5. `app/src/main/java/com/example/voiceapp3/ui/QuickPanel.kt`
+6. `app/src/test/java/com/example/voiceapp3/car/HvacPanelStateReaderTest.kt`
+7. `app/src/test/java/com/example/voiceapp3/ui/QuickPanelHvacContractTest.kt`
 
-Цифровые HVAC props, prefs, backups и несвязанные климатические контролы не менялись.
+## Проверки и ограничения
 
-## Проверки
+- **Изолированный JVM/JUnit harness: 21/21 PASS** — 16 тестов `HvacPanelStateReaderTest` и 5 `QuickPanelHvacContractTest`. Harness проверяет целевые reader/contract исходники со stubs для Android/Car API; это не полная Android-сборка и не аппаратный VHAL-тест.
+- `git diff --check`: **PASS** перед коммитом реализации.
+- **Android Gradle build/test/lint: NOT VERIFIED.** В текущем окружении Android SDK неполный; нет подтверждённой сборки APK из коммита Task 3.
+- **Установка и тест на целевом ГУ: NOT VERIFIED.** Не получен фактический VHAL capture для `OFF/ON`, не проверены Park/движение и не подтверждено отображение/экспорт строк в пользовательских журналах.
+- Наблюдение в reference APK или локальный JVM-тест сами по себе не доказывают, что GET семантически корректен на конкретном ГУ.
 
-- Фокусный прямой JVM/JUnit прогон: **15/15 PASS**. Компилировались реальные `Ex2Vehicle.kt`, `VehiclePropertyHelper.kt`, `HvacPanelStateReader.kt` и тесты; для Android/Car API использовались временные compile-time stubs, а не устройство. QuickPanel hide/read-failure дополнительно покрыты source-contract тестом.
-- `git diff --check`: **PASS**.
-- `./gradlew :app:testDebugUnitTest`: Gradle остановился до выполнения задач, поскольку Gradle 9.1 требует JDK 17+, а окружение использует JDK 11. Полный Android test/build/lint поэтому не подтверждён.
-- VHAL-снимок с `ENABLE=0`, `SCENE=4` подтверждает только состояние off в этом снимке. Отдельный unit-тест проверяет декодирование наблюдавшихся значений `1/1 → 0/4`, но не является доказательством, что такой переход реально выполняется автомобилем.
+## Процедура проверки на ГУ и сбора логов
 
-## Приёмка
+### Безопасность и сценарий
 
-| Критерий | Статус | Комментарий |
+1. Использовать APK, собранный из коммита реализации выше; записать версию APK/сборки и версию ПО ГУ.
+2. Работать только на стоящем автомобиле в безопасном месте, с `P`/стояночным тормозом. Не смотреть на экран и не взаимодействовать с приложением в движении.
+3. Не отправлять SET-команды обогрева из VoiceApp ради теста. Если переключение безопасно и уместно, менять состояние только штатным OEM-контролем; иначе наблюдать текущее состояние без принудительного переключения.
+4. По возможности держать зажигание и остальные условия постоянными. Для каждого состояния OEM `OFF`/`ON` открыть QuickPanel и оставить его открытым минимум на **35 секунд**; записать показание OEM и QuickPanel. Если выполняется обратный переход, сделать это только безопасным штатным способом.
+5. Закрытие и повторное открытие QuickPanel на стоянке создаёт `panel_open`; оставить панель открытой не менее 35 секунд, чтобы увидеть heartbeat. Изменения OEM-контроля могут быть видны на периодических poll; специально вызывать `post_action` командой VoiceApp не нужно.
+
+### ADB
+
+Начать захват до теста с подключённого компьютера:
+
+```sh
+adb devices
+adb logcat -v threadtime -s QuickPanelHvac:I > task3-windshield.log
+```
+
+После прогона остановить запись `Ctrl+C`. Буфер logcat очищать не нужно. В захвате искать `HVAC_WINDSHIELD_READBACK` и сохранять строки до/после каждого перехода.
+
+Через UI можно открыть **Инструменты → Отладка HVAC / SystemUI → Журналы приложения и Android → «Журнал VoiceApp»**; он показывает путь и хвост последних 200 строк. Встроенная кнопка **«Последний logcat»** фильтрует `CENTRAL_*` и ограничена последними 120 строками, поэтому она может не показать тег `QuickPanelHvac`.
+
+### Интерпретация
+
+- Сопоставить `enable_id/area/status/raw/decoded`, `scene_id/area/status/raw/decoded`, timestamps, age и `reason` с состоянием OEM.
+- `decoded=unknown` при невалидном status/area/type/timestamp, отсутствии значений или конфликте двух пригодных источников означает отсутствие подтверждённого readback, а не успешный OFF.
+- Убедиться, что значение `alias_*` для `0x10200C00` не меняет `decoded` QuickPanel.
+- В передаваемой выборке оставить только нужные строки диагностики и короткий контекст; не прикладывать VIN, регистрационный номер или полный несвязанный logcat.
+
+## Итог приёмки
+
+| Критерий | Статус | Основание / ограничение |
 |---|---|---|
-| Найден фактический v69 source и зафиксирован SHA | **PASS** | `20ebfb6d66bb72c0a752825e9f98d06ec8851658`; конкретные файлы/строки указаны выше |
-| Подтверждённые global mappings, conflict и single-source | **PASS** | Закреплено тестами |
-| Unknown при missing/unreadable и отсутствие stale-подмены | **PASS** | Reader и QuickPanel очищают статус; тесты проверяют отсутствие удержания |
-| `WINDSHIELD_HEAT (0x10200C00)` не используется как readback | **PASS** | GET-контракт не подтверждён, alias оставлен вне status reader |
-| Диагностика change/error-based с source, ID, raw/decoded, timestamp/age и причиной | **PASS** | Формат и отсутствие повторных timestamp-only строк проверены тестом |
-| HVAC SET/цифровые props и несвязанные prefs/функции не менялись | **PASS** | Изменения read-only и ограничены статусом/диагностикой |
-| Реальный park-to-motion переход на head unit | **NOT VERIFIED** | Доступный снимок переход не устанавливает; тест моделирует только значения |
-| Полный Android Gradle test/build/lint | **NOT VERIFIED** | Gradle не дошёл до задач из-за JDK 11; нужен JDK 17+ и доступный Android SDK |
-| Установка/проверка на ГУ | **NOT VERIFIED** | Не выполнялась |
-
-**Итог:** восстановлена подтверждённая v69-семантика статуса по global glass-heat readbacks и сбросу stale display. Неподтверждённый прямой GET alias намеренно исключён. Реальное поведение при движении и Android-сборка остаются непроверенными.
+| Глобальные IDs и декодирование `enable 1/0`, `scene 1/4` | **PASS в коде/JVM** | Закреплено reader-тестами; поведение целевого VHAL не проверено |
+| Area/status/type/timing gates | **PASS в коде/JVM** | Валидируется перед декодированием; age cutoff намеренно отсутствует |
+| Unknown при invalid/conflicting readback без stale ON | **PASS в коде/JVM** | Reader и regression tests |
+| Alias `WINDSHIELD_HEAT` не определяет UI state | **PASS в коде/JVM** | Только диагностический кандидат |
+| Контекстные и ограниченные по частоте логи | **PASS в code/contract tests** | Устройство и пользовательский log export не проверены |
+| Изменение SET-поведения | **НЕ МЕНЯЛОСЬ** | Изменения ограничены readback/диагностикой и QuickPanel snapshot |
+| Android build / install / VHAL на ГУ | **NOT VERIFIED** | Требуются полноценный SDK, APK и безопасный аппаратный прогон |
