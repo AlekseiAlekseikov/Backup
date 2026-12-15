@@ -242,6 +242,85 @@ class HvacPanelStateReaderTest {
     }
 
     @Test
+    fun sampleAgeAtLimitIsUsableButOneMillisecondOverIsNot() {
+        fun readback(ageMillis: Long) = HvacIntReadback(
+            rawValue = 1,
+            sampleTimestampNanos = 1_000_000_000L,
+            readTimestampNanos = 1_000_000_000L + ageMillis * 1_000_000L,
+            status = 0,
+            areaId = 0,
+            valueType = "Integer",
+        )
+
+        assertTrue(readback(HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS).isUsableForArea(0))
+        assertFalse(readback(HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS + 1L).isUsableForArea(0))
+    }
+
+    @Test
+    fun staleOnReadbacksBecomeUnknownAndAreLoggedWhileFreshOffWins() {
+        val props = FakeProperties()
+        val sampleNanos = 10_000_000_000L
+        fun intReadback(raw: Int, ageMillis: Long) = HvacIntReadback(
+            rawValue = raw,
+            sampleTimestampNanos = sampleNanos,
+            readTimestampNanos = sampleNanos + ageMillis * 1_000_000L,
+            status = 0,
+            areaId = 0,
+            valueType = "Integer",
+        )
+        props.intReadbacks[ids.glassHeatEnable to 0] =
+            intReadback(1, HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS)
+        props.intReadbacks[ids.glassHeatScene to 0] =
+            intReadback(1, HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS)
+        props.booleanReadbacks[Ex2Vehicle.WINDSHIELD_HEAT to Ex2Vehicle.HVAC_AREA] =
+            HvacBooleanReadback(
+                rawValue = true,
+                sampleTimestampNanos = sampleNanos,
+                readTimestampNanos = sampleNanos + (HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS + 1L) * 1_000_000L,
+                status = 0,
+                areaId = Ex2Vehicle.HVAC_AREA,
+                valueType = "Boolean",
+            )
+
+        val diagnostics = mutableListOf<HvacGlassHeatDiagnostic>()
+        val reader = HvacPanelStateReader(props, ids, diagnostics::add)
+        val context = HvacReadContext(
+            trigger = "panel_open",
+            panelSessionId = 1,
+            pollSequence = 1,
+            elapsedRealtimeMillis = 1_000L,
+        )
+
+        val atBoundary = reader.read(context)
+        assertEquals(true, atBoundary.windshieldHeatOn)
+        assertEquals(1, diagnostics.size)
+
+        // The same ON sample becomes unknown once its age crosses the conservative UI limit.
+        props.intReadbacks[ids.glassHeatEnable to 0] =
+            intReadback(1, HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS + 1L)
+        props.intReadbacks[ids.glassHeatScene to 0] =
+            intReadback(1, HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS + 1L)
+        val stale = reader.read(context.copy(trigger = "poll", pollSequence = 2, elapsedRealtimeMillis = 1_500L))
+        assertNull(stale.windshieldHeatOn)
+        assertEquals("нет данных (устарело)", stale.windshieldHeatLabel())
+        assertEquals("stale_sample_age", diagnostics.last().enable.readbackReason)
+        assertEquals("stale_sample_age", diagnostics.last().scene.readbackReason)
+        assertEquals("stale_sample_age_probe_only", diagnostics.last().aliasCandidate.readbackReason)
+        assertEquals("enable_stale_sample_age+scene_stale_sample_age", diagnostics.last().reason)
+        assertEquals(2, diagnostics.size) // freshness change is emitted before the 30s heartbeat
+        assertTrue(diagnostics.last().toLogLine().contains("freshness_max_age_ms=30000"))
+        assertTrue(diagnostics.last().toLogLine().contains("decoded=unknown"))
+
+        // A fresh OFF value remains authoritative over an old ON from the other property.
+        props.intReadbacks[ids.glassHeatScene to 0] = intReadback(4, 10L)
+        val freshOff = reader.read(context.copy(trigger = "poll", pollSequence = 3, elapsedRealtimeMillis = 2_000L))
+        assertEquals(false, freshOff.windshieldHeatOn)
+        assertEquals("выкл.", freshOff.windshieldHeatLabel())
+        assertEquals("stale_sample_age", diagnostics.last().enable.readbackReason)
+        assertEquals("scene_only", diagnostics.last().reason)
+    }
+
+    @Test
     fun ecarxSupportedStatusThreeIsAcceptedAsAvailable() {
         val props = FakeProperties().apply {
             intReadbacks[ids.glassHeatEnable to 0] = HvacIntReadback(

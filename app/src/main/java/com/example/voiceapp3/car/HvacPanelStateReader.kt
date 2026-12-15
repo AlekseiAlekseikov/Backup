@@ -3,6 +3,14 @@ package com.example.voiceapp3.car
 import com.timhss.capyenergy.telemetry.vhalStatusIsAvailable
 
 /**
+ * Консервативный срок свежести HVAC-readback для отображения в QuickPanel.
+ * Это политика UI, а не подтверждённый контракт VHAL: целевую семантику timestamp
+ * всё ещё нужно проверить на автомобиле. После срока значение становится unknown,
+ * но никогда не остаётся подтверждённым ON.
+ */
+internal const val HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS = 30_000L
+
+/**
  * Фактический снимок климата для QuickPanel. null означает, что VHAL не дал
  * достоверного readback; null намеренно не подменяется prefs, последней командой
  * или значением «выключено».
@@ -11,6 +19,8 @@ data class HvacPanelState(
     val airflowDirection: Int? = null,
     val recirculationOn: Boolean? = null,
     val windshieldHeatOn: Boolean? = null,
+    /** Причина unknown/stale, не используется как замена Boolean-факту. */
+    val windshieldHeatReadbackReason: String? = null,
     val rearGlassHeatOn: Boolean? = null,
     val maxDefrostOn: Boolean? = null,
     val steeringWheelHeatLevel: Int? = null,
@@ -28,6 +38,24 @@ data class HvacPanelState(
         6 -> "ноги + стекло"
         7 -> "лицо + ноги + стекло"
         else -> "неизвестное значение ($airflowDirection)"
+    }
+
+    /**
+     * UI-подпись явно отделяет устаревший/недоступный факт
+     * от подтверждённого OFF.
+     */
+    fun windshieldHeatLabel(): String {
+        if (windshieldHeatOn != null) return HvacPanelState.onOffLabel(windshieldHeatOn)
+        val reason = windshieldHeatReadbackReason.orEmpty()
+        return when {
+            "stale_sample_age" in reason -> "нет данных (устарело)"
+            "conflicting_readbacks" in reason -> "нет данных (конфликт источников)"
+            "unavailable" in reason ||
+                "vhal_status_" in reason ||
+                "get_failed" in reason ||
+                "no_value" in reason -> "нет данных (VHAL недоступен)"
+            else -> "нет данных"
+        }
     }
 
     companion object {
@@ -76,11 +104,12 @@ data class HvacIntReadback(
     val usable: Boolean
         get() = rawValue != null && errorCode == null
 
-    /** Reject malformed/missing VHAL timing; sample-age expiry awaits target freshness-semantics evidence. */
+    /** Reject malformed, mismatched, or over-age VHAL samples before they can confirm ON/OFF. */
     fun isUsableForArea(expectedAreaId: Int): Boolean =
         usable && status != null && vhalStatusIsAvailable(status) && areaId == expectedAreaId &&
             (valueType == null || valueType == "Integer") &&
-            sampleTimestampNanos?.let { it > 0L } == true && ageMillis != null
+            sampleTimestampNanos?.let { it > 0L } == true &&
+            ageMillis?.let { it <= HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS } == true
 
     val ageMillis: Long?
         get() {
@@ -111,7 +140,8 @@ data class HvacBooleanReadback(
     fun isUsableForArea(expectedAreaId: Int): Boolean =
         usable && status != null && vhalStatusIsAvailable(status) && areaId == expectedAreaId &&
             (valueType == null || valueType == "Boolean") &&
-            sampleTimestampNanos?.let { it > 0L } == true && ageMillis != null
+            sampleTimestampNanos?.let { it > 0L } == true &&
+            ageMillis?.let { it <= HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS } == true
 
     val ageMillis: Long?
         get() {
@@ -201,6 +231,7 @@ data class HvacGlassHeatDiagnostic(
             "panel_visible=${readContext.panelVisible} panel_session=${readContext.panelSessionId} " +
             "poll_seq=${readContext.pollSequence} wall_ms=${readContext.wallTimeMillis} " +
             "elapsed_ms=${readContext.elapsedRealtimeMillis} " +
+            "freshness_max_age_ms=$HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS " +
             "enable_id=${enable.propertyId.toHexId()} enable_area_requested=${enable.requestedAreaId} " +
             "enable_area_returned=${enable.returnedAreaId ?: "none"} " +
             "enable_type=${enable.propertyType} enable_value_type=${enable.valueType ?: "unknown"} " +
@@ -273,12 +304,17 @@ data class HvacPanelPropertyIds(
     }
 }
 
+private data class HvacGlassHeatResolution(
+    val decodedOn: Boolean?,
+    val reason: String,
+)
+
 /**
  * Read-only HVAC snapshot. Windshield status follows the existing v69 source policy:
  * use global GLASS_HEAT_ENABLE / GLASS_HEAT_SCENE INT32 readbacks, resolve a
- * single valid source, report conflicts/missing data as unknown, and never
- * retain a previous value as current. Reference-alias GET is probe-only and cannot
- * drive UI status; both raw mappings still require target-vehicle validation.
+ * single fresh/valid source, report conflicts/missing/stale data as unknown, and never
+ * retain a previous value as current. Reference-alias GET remains probe-only and cannot
+ * drive UI status; both raw mappings and the conservative age limit still need target validation.
  */
 class HvacPanelStateReader(
     private val properties: HvacPanelPropertySource,
@@ -326,7 +362,8 @@ class HvacPanelStateReader(
                 ids.recirculation to Ex2Vehicle.TEMP_ROW1_LEFT,
                 ids.vendorRecirculation to AREA_GLOBAL,
             ),
-            windshieldHeatOn = windshieldHeat,
+            windshieldHeatOn = windshieldHeat.decodedOn,
+            windshieldHeatReadbackReason = windshieldHeat.reason,
             // REAR_DEFROST — отдельное окно/зона 2. AOSP ELECTRIC_DEFROSTER
             // на этом ГУ читался постоянно false, поэтому не используем его как fallback.
             rearGlassHeatOn = firstBoolean(ids.rearGlassHeat to Ex2Vehicle.WINDSHIELD_REAR),
@@ -350,7 +387,7 @@ class HvacPanelStateReader(
     )
 
     /** EX2 status flags are independent readbacks: enable uses 1/0; scene uses 1/4. */
-    private fun readGlobalGlassHeatFlag(readContext: HvacReadContext): Boolean? {
+    private fun readGlobalGlassHeatFlag(readContext: HvacReadContext): HvacGlassHeatResolution {
         val enableRead = properties.readIntReadback(ids.glassHeatEnable, AREA_GLOBAL)
         val sceneRead = properties.readIntReadback(ids.glassHeatScene, AREA_GLOBAL)
         // Investigative GET only: mirror the reference's Boolean ID/area, but never use it for UI status.
@@ -384,7 +421,7 @@ class HvacPanelStateReader(
             readContext = readContext,
         )
         emitDiagnosticIfChanged(diagnostic)
-        return state
+        return HvacGlassHeatResolution(decodedOn = state, reason = reason)
     }
 
     private fun HvacIntReadback.toEvidence(
@@ -431,6 +468,7 @@ class HvacPanelStateReader(
             areaId != requestedAreaId -> "area_mismatch"
             valueType != null && valueType != "Boolean" -> "value_type_mismatch"
             ageMillis == null -> "timestamp_unknown_probe_only"
+            ageMillis?.let { it > HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS } == true -> "stale_sample_age_probe_only"
             else -> "observed_probe_only"
         },
     )
@@ -452,6 +490,8 @@ class HvacPanelStateReader(
         read.readTimestampNanos == null -> "missing_read_timestamp"
         read.readTimestampNanos <= 0L -> "invalid_read_timestamp"
         read.readTimestampNanos < read.sampleTimestampNanos -> "sample_after_read"
+        read.ageMillis == null -> "invalid_sample_age"
+        read.ageMillis?.let { it > HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS } == true -> "stale_sample_age"
         decodedOn == null -> "invalid_raw_${read.rawValue}"
         else -> "valid"
     }

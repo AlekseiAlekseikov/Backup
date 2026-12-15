@@ -51,7 +51,10 @@ class QuickPanelHvacContractTest {
         val source = quickPanelSource()
         assertTrue(source.contains("hvacState = HvacPanelState()"))
         assertTrue(source.contains("val next = snapshot ?: HvacPanelState()"))
-        assertTrue(source.contains("HvacPanelState.onOffLabel(hvacState.windshieldHeatOn)"))
+        assertTrue(source.contains("val windshieldStateLabel = hvacState.windshieldHeatLabel()"))
+        assertTrue(source.contains("val on = current == true"))
+        assertTrue(source.contains("current == null -> palette.muted"))
+        assertTrue(source.contains("bg = if (on) HOT else palette.card2"))
         assertFalse(source.contains("windshieldHeatIsStale"))
         assertFalse(source.contains("last confirmed VHAL fact as stale"))
     }

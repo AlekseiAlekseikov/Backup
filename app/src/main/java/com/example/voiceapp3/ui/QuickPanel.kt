@@ -407,7 +407,7 @@ class QuickPanel(
             }
         }
         addGrid(heatBox, cells, cols = 3)
-        val windshieldStateLabel = HvacPanelState.onOffLabel(hvacState.windshieldHeatOn)
+        val windshieldStateLabel = hvacState.windshieldHeatLabel()
         heatStatus.text = "Состояние HVAC: лобовое — $windshieldStateLabel; " +
             "заднее — ${HvacPanelState.onOffLabel(hvacState.rearGlassHeatOn)}; руль — " +
             "${HvacPanelState.levelLabel(hvacState.steeringWheelHeatLevel)}\n" +
