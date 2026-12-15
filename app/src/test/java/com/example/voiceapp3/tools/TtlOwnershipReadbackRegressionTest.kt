@@ -33,6 +33,12 @@ class TtlOwnershipReadbackRegressionTest {
             genFile = File(st.dir, "ttl_slot_gen").absolutePath
         )
 
+    private fun seedCreationMarker(st: Iter50Stand, token: String, chain: String, families: String) {
+        val stateDir = File(st.dir, "state/ttlstate").apply { mkdirs() }
+        File(stateDir, "voiceapp3_ttl_own_$token")
+            .writeText("chain=$chain\ngen=$token\ncreated=1\n$families")
+    }
+
     @Test
     fun quotedOwnedRuleReadbackIsRecognizedAndReapplicationIsIdempotentAcrossBothFamilies() {
         val st = stand()
@@ -318,6 +324,131 @@ class TtlOwnershipReadbackRegressionTest {
             })
         assertEquals("foreign IPv4 rules are byte-for-byte preserved", before4, st.rules("iptables"))
         assertEquals("IPv6 is not partially installed after a v4 conflict", before6, st.rules("ip6tables"))
+    }
+
+    @Test
+    fun emptyV4ChainWithMatchingCreationMarkerIsRecoveredWithoutDeletingTheChain() {
+        val st = stand()
+        val token = "e9f8a568"
+        val chain = "VAPP_TTL_$token"
+        // The IPv4 chain exists but is empty. Its durable, family-specific creation marker is
+        // the only proof that lets the app reuse it; IPv6 is already owned by the rule marker.
+        File(st.dir, "state/chains.iptables").writeText("$chain\n")
+        st.seedRule(
+            "ip6tables", chain,
+            "-m comment --comment \"voiceapp3:ttl:$token\" -j HL --hl-set 65"
+        )
+        st.seedRule("ip6tables", "POSTROUTING", "-o wlan0 -j $chain")
+        seedCreationMarker(st, token, chain, "v4=created\nv6=created\n")
+
+        val (rc, out) = st.exec(ownedScript(st, token, chain), "empty_owned_recovery.sh")
+
+        assertEquals("script completed: $out", 0, rc)
+        assertTrue("creation marker proves the empty v4 chain: $out",
+            out.contains("TTL_OWNERSHIP v4=empty_owned v6=ours"))
+        assertTrue("empty chain is reused only after reference checks: $out",
+            out.contains("family=v4 state=empty_owned action=reuse basis=device_creation_marker"))
+        assertFalse("the owned v6 family is no longer blocked by the v4 empty chain: $out",
+            out.contains("reason=family_not_owned"))
+        assertTrue("both families pass factual readback: $out",
+            out.contains("VERIFY_V4=OK") && out.contains("VERIFY_V6=OK") &&
+                out.contains("SCOPED_OK"))
+        assertEquals("v4 gets exactly one marked TTL rule and one uplink jump",
+            listOf(
+                "$chain -m comment --comment voiceapp3:ttl:$token -j TTL --ttl-set 65",
+                "POSTROUTING -o wlan0 -j $chain"
+            ), st.rules("iptables"))
+        assertEquals("v6 remains idempotent with one rule and one jump", 2, st.rules("ip6tables").size)
+        assertFalse("recovery does not flush or delete even the proven empty chain: ${st.argv()}",
+            st.argv().any {
+                it.contains("ME=iptables") && it.contains("<$chain>") &&
+                    (it.contains("<-F>") || it.contains("<-X>"))
+            })
+        assertEquals("parser only reports success after final readback", TtlVerify.Verdict.OK,
+            TtlVerify.parse(expected = true, out = out, registryChain = chain).verdict)
+    }
+
+    @Test
+    fun matchingCreationMarkerAllowsOffToRemoveAnEmptyOwnedChain() {
+        val st = stand()
+        val token = "e9f8a568"
+        val chain = "VAPP_TTL_$token"
+        File(st.dir, "state/chains.iptables").writeText("$chain\n")
+        seedCreationMarker(st, token, chain, "v4=created\n")
+
+        val (rc, out) = st.exec(ownedScript(st, token, chain, enable = false), "empty_owned_off.sh")
+
+        assertEquals("script completed: $out", 0, rc)
+        assertTrue("OFF confirms the empty owned chain is gone: $out",
+            out.contains("TTL_OWN family=v4 state=absent") &&
+                out.contains("TTL_OFF own_v4=0 own_v6=0") && out.contains("result=OK"))
+        assertFalse("owned empty chain was removed",
+            File(st.dir, "state/chains.iptables").readLines().contains(chain))
+        assertFalse("empty chain was not left in the rules table",
+            st.rules("iptables").any { it.startsWith("$chain ") })
+        assertFalse("last family proof is cleared after removal",
+            File(st.dir, "state/ttlstate/voiceapp3_ttl_own_$token").exists())
+        assertEquals("OFF parser requires the same confirmed readback", TtlVerify.Verdict.OK,
+            TtlVerify.parse(expected = false, out = out, registryChain = chain).verdict)
+    }
+
+    @Test
+    fun emptyLegacyChainIsNeverReusedEvenWithACreationMarker() {
+        val st = stand()
+        val token = "e9f8a568"
+        val chain = TtlScript.LEGACY_CHAIN
+        File(st.dir, "state/chains.iptables").writeText("$chain\n")
+        seedCreationMarker(st, token, chain, "v4=created\n")
+        val before4 = st.rules("iptables")
+        val before6 = st.rules("ip6tables")
+
+        val (rc, out) = st.exec(
+            TtlScript.build(true, gen = token, ownChain = chain, legacyChain = chain),
+            "empty_legacy_marker.sh"
+        )
+
+        assertEquals("script exits safely: $out", 0, rc)
+        assertTrue("legacy empty chain remains unowned: $out",
+            out.contains("TTL_OWNERSHIP v4=empty") && out.contains("reason=family_not_owned"))
+        assertEquals("legacy chain state is untouched", before4, st.rules("iptables"))
+        assertEquals("IPv6 remains untouched after the gate", before6, st.rules("ip6tables"))
+        assertFalse("creation marker does not authorize legacy-chain adoption: ${st.argv()}",
+            st.argv().any {
+                it.contains("ME=iptables") && it.contains("<$chain>") &&
+                    (it.contains("<-F>") || it.contains("<-X>") || it.contains("<-A>"))
+            })
+    }
+
+    @Test
+    fun emptyV4ChainCannotBorrowTheV6CreationMarker() {
+        val st = stand()
+        val token = "e9f8a568"
+        val chain = "VAPP_TTL_$token"
+        File(st.dir, "state/chains.iptables").writeText("$chain\n")
+        st.seedRule(
+            "ip6tables", chain,
+            "-m comment --comment \"voiceapp3:ttl:$token\" -j HL --hl-set 65"
+        )
+        st.seedRule("ip6tables", "POSTROUTING", "-o wlan0 -j $chain")
+        // The marker proves only v6 creation, not v4 creation.
+        seedCreationMarker(st, token, chain, "v6=created\n")
+        val before4 = st.rules("iptables")
+        val before6 = st.rules("ip6tables")
+
+        val (rc, out) = st.exec(ownedScript(st, token, chain), "empty_v4_wrong_family_marker.sh")
+
+        assertEquals("script exits safely: $out", 0, rc)
+        assertTrue("v4 remains an unproven empty chain: $out",
+            out.contains("TTL_OWNERSHIP v4=empty v6=ours") &&
+                out.contains("owner_reason_v4=empty_chain_origin_unproven"))
+        assertTrue("no half-apply occurs: $out", out.contains("reason=family_not_owned"))
+        assertEquals("unproven v4 chain stays untouched", before4, st.rules("iptables"))
+        assertEquals("owned v6 is not changed during fail-closed skip", before6, st.rules("ip6tables"))
+        assertFalse("no v4 flush/delete is attempted: ${st.argv()}",
+            st.argv().any {
+                it.contains("ME=iptables") && it.contains("<$chain>") &&
+                    (it.contains("<-F>") || it.contains("<-X>"))
+            })
     }
 
     @Test

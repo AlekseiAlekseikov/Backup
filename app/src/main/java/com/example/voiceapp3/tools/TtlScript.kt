@@ -20,8 +20,11 @@ package com.example.voiceapp3.tools
  *    POSTROUTING, у которых target — ТОЧНО наше имя (сравнение токена после `-j`, не подстрока);
  *  • цепочка с другим содержимым — `collision`: НЕ чистим, НЕ удаляем, НЕ дополняем; семья
  *    пропускается с диагностикой (fail-safe: лучше не применить TTL, чем сломать чужое);
- *  • пустая цепочка с нашим именем — `empty`: происхождение не доказано (мог оставить и чужой
- *    код), поэтому тоже `action=keep`, семья пропускается;
+ *  • пустая цепочка с нашим именем — `empty` и `action=keep`, если происхождение не доказано;
+ *    единственное исключение — точный durable-маркер создания этой цепи ИМЕННО для этого
+ *    семейства (`chain`, `gen`, `v4=created`/`v6=created`) и существующая цепь. Тогда это
+ *    `empty_owned`: при ON цепь переиспользуется после проверки всех ссылок, при OFF снимается;
+ *    пустая цепь без такого маркера остаётся неизменной;
  *  • чтение различается: `READ=ok|failed`. При `failed` состояние НЕ называется `absent`, OFF
  *    получает `result=UNKNOWN`, а не «OK»;
  *  • ON подтверждается только при точном совпадении: ровно одна наша цепочка с ровно одним
@@ -229,7 +232,7 @@ ownmark_ok() {
   # наличие своей v4-цепи «доказывало» и одноимённую v6-цепь, которую мог создать кто-то другой
   # (аудит iter58). Теперь нужна строка создания ИМЕННО этого семейства и чтение тем же
   # инструментом, что и будет изменяться.
-  grep -q "^${D}{_ok_fam}=created" "${D}OWNMARK" 2>/dev/null || return 1
+  grep -qx "${D}{_ok_fam}=created" "${D}OWNMARK" 2>/dev/null || return 1
   # Маркер сам по себе не вечен: если цепь исчезла и была создана извне, файл ничего не
   # доказывает. Поэтому владение дополнительно требует, чтобы цепь СЕЙЧАС существовала.
   case "${D}{_ok_fam}" in
@@ -395,6 +398,7 @@ ownership_trace_fields() {
   case "${D}ot_state" in
     ours)       ot_owner=owned; ot_basis=registry_marker_exact_rule; ot_reason=verified_exact_marker_rule ;;
     ours_named) ot_owner=owned; ot_basis=device_creation_marker_exact_rule; ot_reason=verified_named_fallback ;;
+    empty_owned) ot_owner=owned; ot_basis=device_creation_marker; ot_reason=verified_empty_chain_origin ;;
     absent)     ot_owner=absent; ot_basis=none; ot_reason=chain_absent ;;
     empty)      ot_owner=keep; ot_basis=none; ot_reason=empty_chain_origin_unproven ;;
     unproven)   ot_owner=keep; ot_basis=none; ot_reason=ownership_unproven ;;
@@ -467,19 +471,32 @@ strip_owned_marker() {
   printf '%s\n' "${D}_som_norm"
 }
 
-# Состояние нашей цепочки: absent | empty | ours | collision | unknown.
+# Состояние нашей цепочки: absent | empty | empty_owned | ours | collision | unknown.
+# `empty_owned` требует durable-маркер создания с совпавшими chain/gen/семейством и readback
+# существующей цепи. Один токен в имени, одноимённая v6-цепь или пустое содержимое не подходят.
 # unknown — прочитать нельзя (нет бинарника/прав/lock): это НЕ «правил нет».
 chain_state() {
   tool=${D}1; want=${D}2
   # iter59 §6: «своя по имени» проверяется ТОЛЬКО для того семейства, чью таблицу читаем.
   nown=${D}NAMED_OWN_V4
-  case "${D}tool" in ip6tables) nown=${D}NAMED_OWN_V6 ;; esac
+  state_family=v4
+  case "${D}tool" in ip6tables) nown=${D}NAMED_OWN_V6; state_family=v6 ;; esac
   if ! out=${D}(${D}tool -w 5 -t mangle -S "${D}OUR" 2>/dev/null); then
     if ${D}tool -w 5 -t mangle -S >/dev/null 2>&1; then echo absent; else echo unknown; fi
     return
   fi
   n=${D}(printf '%s\n' "${D}out" | grep -c '^-A ')
-  if [ "${D}n" = "0" ]; then echo empty; return; fi
+  if [ "${D}n" = "0" ]; then
+    # An empty chain has no in-chain marker. Reuse is allowed only when the durable creation
+    # record proves this exact registry chain and this exact family. Otherwise keep it.
+    if [ "${D}REGISTRY_UNKNOWN" = "0" ] && [ "${D}OUR" != "${D}LEGACY" ] && \
+       ownmark_ok "${D}state_family"; then
+      echo empty_owned
+    else
+      echo empty
+    fi
+    return
+  fi
   if [ "${D}n" = "1" ]; then
     body=${D}(printf '%s\n' "${D}out" | grep '^-A ' | sed "s/^-A ${D}OUR //")
     # Без маркера владение НЕ доказано, даже при точном совпадении содержимого: такую цепочку
@@ -531,7 +548,7 @@ legacy_chain_report() {
     # ровно в том случае, когда владение этой цепью НЕ доказано. Доказанную свою цепь
     # «исторической» не называем, иначе отчёт противоречил бы сам себе.
     case "${D}(chain_state iptables "${D}RULE4")" in
-      ours|absent|empty) return 0 ;;
+      ours|absent|empty|empty_owned) return 0 ;;
     esac
   fi
   _gen_ok || exit 90
@@ -586,6 +603,10 @@ drop_family() {
   case "${D}st" in
     absent)  echo "TTL_OWN family=${D}fam state=absent action=none"; echo "${D}fam:none"; return 0 ;;
     empty)   echo "TTL_OWN family=${D}fam state=empty action=keep reason=empty_chain_origin_unproven"; echo "${D}fam:skip"; return 0 ;;
+    empty_owned)
+      # The per-family creation marker proves origin. Keep the empty chain for ON/reuse (after
+      # removing only our exact jumps and checking all references); OFF may remove it below.
+      : ;;
     collision) echo "TTL_OWN family=${D}fam state=collision action=keep reason=chain_content_not_ours"; echo "${D}fam:collision"; return 0 ;;
     # iter54 §6.1: тело совпало, но метки владения нет — происхождение НЕ доказано. Такую цепь
     # нельзя ни чистить, ни удалять, ни «мигрировать»: это может быть чужая цепь с тем же именем.
@@ -652,6 +673,15 @@ EOF_SPECS
     done
     echo "TTL_OWN family=${D}fam state=referenced action=keep refs=${D}refs_n reason=referenced_elsewhere note=\"цепочка очищена не полностью: на неё ссылаются из других мест\""
     echo "${D}fam:partial"; return 0
+  fi
+  if [ "${D}st" = "empty_owned" ] && [ "${D}ENABLE" = "1" ]; then
+    # ON recovery reuses a proven empty chain rather than flushing/deleting it. We have removed
+    # the exact old POSTROUTING jumps and proved there are no references from any other chain.
+    echo "TTL_OWN family=${D}fam state=empty_owned action=reuse basis=device_creation_marker jumps_deleted=${D}del_ok refs_other=0"
+    echo "${D}fam:empty_owned"; return 0
+  fi
+  if [ "${D}st" = "empty_owned" ]; then
+    echo "TTL_OWN family=${D}fam state=empty_owned action=remove_owned_empty basis=device_creation_marker"
   fi
   _gen_ok || exit 90
   ${D}tool -w 5 -t mangle -F "${D}OUR" 2>/dev/null; fl_rc=${D}?
@@ -827,6 +857,8 @@ elif [ "${D}ENABLE" = "1" ]; then
         case "${D}st_n" in
           ours|ours_named)
             echo "TTL_ADD family=v4 chain=${D}OUR action=reuse reason=chain_exists_ours state=${D}st_n" ;;
+          empty_owned)
+            echo "TTL_ADD family=v4 chain=${D}OUR action=reuse reason=verified_empty_chain_creation_marker state=${D}st_n" ;;
           *)
             echo "TTL_TRY action=stop reason=chain_exists_not_ours family=v4 state=${D}st_n rc_n=${D}rc_n " \
               "note=\"цепь с нашим именем уже существует и не доказана как наша: правило не дописывается\""
@@ -876,6 +908,8 @@ elif [ "${D}ENABLE" = "1" ]; then
           case "${D}st_n6" in
             ours|ours_named)
               echo "TTL_ADD family=v6 chain=${D}OUR action=reuse reason=chain_exists_ours state=${D}st_n6" ;;
+            empty_owned)
+              echo "TTL_ADD family=v6 chain=${D}OUR action=reuse reason=verified_empty_chain_creation_marker state=${D}st_n6" ;;
             *)
               echo "TTL_TRY action=stop reason=chain_exists_not_ours family=v6 state=${D}st_n6 rc_n=${D}rc_n6"
               TTL_STOP=1 ;;
@@ -1122,6 +1156,8 @@ if [ "${D}ENABLE" = "0" ]; then
     # iter53 §8.1: цепочку нельзя ни чистить, ни удалять, пока на неё ссылаются из других мест —
     # иначе сломается ЧУЖОЕ поведение. Это не «снято» и не «сломалось»: честный PARTIAL с причиной.
     echo "TTL_OFF own_v4=${D}OWN_V4 own_v6=${D}OWN_V6 foreign_v4=${D}FOREIGN_V4 foreign_v6=${D}FOREIGN_V6 result=PARTIAL reason=referenced_elsewhere action=keep refs_out4=${D}REFS_OUT4 refs_any4=${D}REFS_ANY4 refs_out6=${D}REFS_OUT6 refs_any6=${D}REFS_ANY6"
+  elif [ "${D}CS2_V4" = "empty_owned" ] || [ "${D}CS2_V6" = "empty_owned" ]; then
+    echo "TTL_OFF own_v4=${D}OWN_V4 own_v6=${D}OWN_V6 result=PARTIAL reason=owned_empty_chain_remains action=keep"
   fi
 fi
 

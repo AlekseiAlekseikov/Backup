@@ -61,7 +61,7 @@ internal object TtlVerify {
         "v6_own_not_removed", "ownmark_absent", "partial_after_stop"
     )
     private val SAFE_CHAIN_STATES = setOf(
-        "absent", "empty", "ours", "ours_named", "collision", "unknown", "unproven"
+        "absent", "empty", "empty_owned", "ours", "ours_named", "collision", "unknown", "unproven"
     )
     private val SAFE_IFACE = Regex("[A-Za-z0-9_.:@-]{1,32}")
 
