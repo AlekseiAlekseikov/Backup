@@ -62,6 +62,44 @@ class Iter67JitLearningPolicyTest {
     }
 
     @Test
+    fun evidenceGateContentionDefersWithoutCompilingUntilFreshRuntimeRead() {
+        val gate = JitEvidenceGate
+        val now = 1_800_000_000_000L
+        val storedDue = now + 17L * 60L * 1_000L
+        assertEquals(storedDue, JitLearningPolicy.firstDueAt(now, storedDue))
+        assertEquals(15L * 60L * 1_000L, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
+
+        assertTrue(gate.tryAcquire("verify_property"))
+        var compileCalls = 0
+        try {
+            val runtimeReadAcquired = gate.tryAcquire("runtime_config:fact_retry")
+            assertFalse("runtime-config read must fail closed rather than wait or reuse cached facts", runtimeReadAcquired)
+            assertEquals("verify_property", gate.currentOwner())
+            val runtimeReadPerformed = runtimeReadAcquired
+            val runtime = if (runtimeReadPerformed) readyRuntime() else null
+            val gateDecision = JitLearningPolicy.runtimeGate(true, runtime)
+            assertEquals(JitLearningPolicy.Gate.DEFER, gateDecision)
+            if (runtimeReadPerformed && gateDecision == JitLearningPolicy.Gate.READY) compileCalls++
+            assertEquals("no compile before a fresh runtime read succeeds", 0, compileCalls)
+            assertEquals("defer must preserve the already-saved due timestamp", storedDue,
+                JitLearningPolicy.firstDueAt(now + 1L, storedDue))
+        } finally {
+            assertTrue(gate.release("verify_property"))
+        }
+
+        assertTrue("retry can acquire and perform a fresh read after release",
+            gate.tryAcquire("runtime_config:fact_retry"))
+        try {
+            val freshRuntime = readyRuntime()
+            assertEquals(JitLearningPolicy.Gate.READY, JitLearningPolicy.runtimeGate(true, freshRuntime))
+            compileCalls++
+        } finally {
+            assertTrue(gate.release("runtime_config:fact_retry"))
+        }
+        assertEquals("compile is allowed only after the fresh ready read", 1, compileCalls)
+    }
+
+    @Test
     fun runtimeAndResourceParsersAreStrictAndOverflowSafe() {
         val runtime = JitLearningPolicy.parseRuntimeState(
             "JIT=true\nPROFILES=true\nINSTALL=speed-profile\nBG_DEXOPT=speed-profile\n",
@@ -239,6 +277,76 @@ class Iter67JitLearningPolicyTest {
         assertTrue(schedule.contains("readProfileRuntimeGate"))
         assertTrue(schedule.contains("DEFER_RETRY_DELAY_MS"))
         assertTrue(schedule.contains("due=preserved"))
+    }
+
+    @Test
+    fun runtimeReadContentionIsLoggedAndAutoRetryKeepsDueWithoutCompiling() {
+        val performance = source("src/main/java/com/example/voiceapp3/tools/AppPerformance.kt")
+        val runtimeReader = section(
+            performance,
+            "private data class JitRuntimeConfigRead(",
+            "fun recoverAdbd(reason: String)",
+        )
+        assertTrue(runtimeReader.contains("tryAcquire(evidenceOwner)"))
+        assertTrue(runtimeReader.contains("AdbClient.execute(command, 5_000)"))
+        assertFalse("runtime gate must not substitute LAST_JIT_FACT for a fresh four-property read",
+            runtimeReader.contains("LAST_JIT_FACT"))
+        assertTrue(runtimeReader.contains("released_before_observation"))
+        assertTrue(runtimeReader.contains("read_in_flight"))
+        assertTrue(runtimeReader.contains("gate_owner="))
+        assertTrue(runtimeReader.contains("\"timeout\""))
+        assertTrue(runtimeReader.contains("root_channel_unavailable"))
+        assertTrue(runtimeReader.contains("parse_unknown"))
+
+        val profileGate = section(
+            performance,
+            "private fun readProfileRuntimeGate(",
+            "private fun readProfileCompileGate(",
+        )
+        assertTrue(profileGate.contains("runtimeRead.reason"))
+        assertTrue(profileGate.contains("runtimeConfigReason = runtimeRead.reason"))
+        assertTrue(profileGate.contains("runtimeConfigGateOwner = runtimeRead.gateOwner"))
+
+        val schedule = section(
+            performance,
+            "private fun scheduleAutoJitRound(",
+            "private fun scheduleAutoJitRoundTask(",
+        )
+        assertTrue(schedule.contains("runtime_config_reason="))
+        assertTrue(schedule.contains("runtime_config_gate_owner="))
+        assertTrue(schedule.contains("retry_ms="))
+        assertTrue(schedule.contains("due=preserved due_at="))
+        assertTrue(schedule.contains("compile=not_started"))
+        val scheduleDefer = schedule.substringAfter("JitLearningPolicy.Gate.DEFER -> {")
+            .substringBefore("JitLearningPolicy.Gate.READY -> {")
+        assertFalse("defer must not rewrite the saved due timestamp", scheduleDefer.contains("Prefs2.putString"))
+
+        val runner = section(
+            performance,
+            "private fun runAutoJitRound(",
+            "private fun runProfileRoundLocked(",
+        )
+        assertTrue(runner.contains("runtime_config_reason="))
+        assertTrue(runner.contains("runtime_config_gate_owner="))
+        assertTrue(runner.contains("due=preserved"))
+        assertTrue(runner.contains("compile=not_started"))
+        val runnerDefer = runner.substringAfter("JitLearningPolicy.Gate.DEFER -> {")
+            .substringBefore("JitLearningPolicy.Gate.READY -> Unit")
+        assertFalse("defer must not rewrite the saved due timestamp", runnerDefer.contains("Prefs2.putString"))
+        assertTrue("defer schedules only the fixed retry", runnerDefer.contains("DEFER_RETRY_DELAY_MS"))
+        assertFalse("unknown runtime config cannot fall through to profile compilation",
+            runner.substringBefore("JitLearningPolicy.Gate.READY -> Unit").contains("compileStep("))
+
+        val retry = section(
+            performance,
+            "private fun scheduleJitFactRetry(",
+            "private fun reportLegacyAvasSnapshot(",
+        )
+        assertTrue(retry.contains("lastFactSource = \"cache\""))
+        assertTrue(retry.contains("lastFactSource = \"shell\""))
+        assertTrue(retry.contains("fact_source="))
+        assertTrue(retry.contains("fact_rc="))
+        assertTrue(retry.contains("fact_reason="))
     }
 
     @Test

@@ -110,15 +110,16 @@ class JitTask4RegressionTest {
             "fun click(",
             "fun watchdogStart(",
         )
-        assertTrue(click.contains("JitEvidenceGate.tryAcquire()"))
+        assertTrue(click.contains("val evidenceOwner = \"explicit_click\""))
+        assertTrue(click.contains("JitEvidenceGate.tryAcquire(evidenceOwner)"))
         assertTrue(click.contains("JitMech.click("))
         assertTrue(click.contains("operationId, generation, uiClickId, isCurrent, resetAutoRoundDue"))
-        assertTrue(click.contains("finally") && click.contains("JitEvidenceGate.release()"))
+        assertTrue(click.contains("finally") && click.contains("JitEvidenceGate.release(evidenceOwner)"))
         assertTrue("a read contention refuses the click before any property chain is sent",
             click.contains("no JIT property command sent"))
 
         val diagnostics = source("src/main/java/com/example/voiceapp3/tools/AppPerformance.kt")
-        assertTrue(diagnostics.contains("!JitEvidenceGate.tryAcquire()"))
+        assertTrue(diagnostics.contains("!JitEvidenceGate.tryAcquire(evidenceOwner)"))
         assertTrue(diagnostics.contains("JIT_RUNTIME_READ"))
     }
 
@@ -162,7 +163,8 @@ class JitTask4RegressionTest {
             "private fun logJitArtifactDiagnostics(",
             "fun refreshJitRuntimeAsync(",
         )
-        assertTrue(diagnostics.contains("JitEvidenceGate.tryAcquire()"))
+        assertTrue(diagnostics.contains("JitEvidenceGate.tryAcquire(evidenceOwner)"))
+        assertTrue(diagnostics.contains("JitEvidenceGate.release(evidenceOwner)"))
         assertTrue(diagnostics.contains("JitMechAndroid.selfMapsEvidence()"))
         assertTrue(diagnostics.contains("inspectOatArm64"))
         assertTrue(diagnostics.contains("runtime_activity=${evidence.activity}"))

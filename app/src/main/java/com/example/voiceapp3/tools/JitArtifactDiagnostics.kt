@@ -8,7 +8,6 @@ import java.io.InputStream
 import java.nio.file.AccessDeniedException
 import java.nio.file.Files
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Bounded, read-only summaries of ART/JIT evidence; these observations never prove global JIT state. */
 internal object JitArtifactDiagnostics {
@@ -311,13 +310,14 @@ internal object JitArtifactDiagnostics {
     private val WHITESPACE_RX = Regex("\\s+")
 }
 
-/** Non-blocking single-flight guard: JIT property/maps reads and explicit click writes never race. */
+/** Non-blocking single-flight gate for JIT evidence and explicit click writes; records the active source phase. */
 internal object JitEvidenceGate {
-    private val active = AtomicBoolean(false)
+    private val activeOwner = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
-    fun tryAcquire(): Boolean = active.compareAndSet(false, true)
-    fun release() { active.set(false) }
-    fun isBusy(): Boolean = active.get()
+    fun tryAcquire(owner: String): Boolean = activeOwner.compareAndSet(null, owner)
+    fun currentOwner(): String? = activeOwner.get()
+    fun release(owner: String): Boolean = activeOwner.compareAndSet(owner, null)
+    fun isBusy(): Boolean = activeOwner.get() != null
 
-    internal fun resetForTest() { active.set(false) }
+    internal fun resetForTest() { activeOwner.set(null) }
 }

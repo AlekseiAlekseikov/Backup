@@ -840,6 +840,8 @@ object AppPerformance {
         val reason: String,
         val memAvailableKb: Long? = null,
         val dataFreeBytes: Long? = null,
+        val runtimeConfigReason: String? = null,
+        val runtimeConfigGateOwner: String? = null,
     )
     private enum class PackageApproval { APPROVED, NOT_SELECTED, NOT_INSTALLED, DISABLED, UNKNOWN }
 
@@ -1044,7 +1046,11 @@ object AppPerformance {
             }
             JitLearningPolicy.Gate.DEFER -> {
                 AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=${runtimeGate.reason} source=$source " +
-                    "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
+                    "generation=${lease.generation} sequence=${lease.sequence} " +
+                    "runtime_config_reason=${runtimeGate.runtimeConfigReason ?: "none"} " +
+                    "runtime_config_gate_owner=${runtimeGate.runtimeConfigGateOwner ?: "none"} " +
+                    "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS} due=preserved due_at=$dueAt " +
+                    "compile=not_started")
                 scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS, lease.sequence)
             }
             JitLearningPolicy.Gate.READY -> {
@@ -1118,7 +1124,10 @@ object AppPerformance {
                 }
                 JitLearningPolicy.Gate.DEFER -> {
                     AppLog.w(TAG, "JIT_AUTO_ROUND deferred reason=${runtimeGate.reason} source=$source " +
-                        "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS}")
+                        "generation=$generation runtime_config_reason=${runtimeGate.runtimeConfigReason ?: "none"} " +
+                        "runtime_config_gate_owner=${runtimeGate.runtimeConfigGateOwner ?: "none"} " +
+                        "retry_ms=${JitLearningPolicy.DEFER_RETRY_DELAY_MS} due=preserved " +
+                        "compile=not_started")
                     scheduleAutoJitRoundTask(app, source, generation, JitLearningPolicy.DEFER_RETRY_DELAY_MS)
                     return
                 }
@@ -1505,8 +1514,14 @@ object AppPerformance {
             "on" -> Unit
             else -> return ProfileGateRead(JitLearningPolicy.Gate.DEFER, "pref_unknown")
         }
-        val runtime = readJitLearningRuntime(source)
-            ?: return ProfileGateRead(JitLearningPolicy.Gate.DEFER, "runtime_unknown")
+        val runtimeRead = readJitLearningRuntimeResult(source)
+        val runtime = runtimeRead.state
+            ?: return ProfileGateRead(
+                gate = JitLearningPolicy.Gate.DEFER,
+                reason = "runtime_unknown",
+                runtimeConfigReason = runtimeRead.reason,
+                runtimeConfigGateOwner = runtimeRead.gateOwner,
+            )
         if (runtime.useJit == false) return ProfileGateRead(JitLearningPolicy.Gate.CANCEL, "runtime_jit_off")
         if (runtime.useJit != true) return ProfileGateRead(JitLearningPolicy.Gate.DEFER, "runtime_jit_unknown")
         if (runtime.useJitProfiles == false) return ProfileGateRead(JitLearningPolicy.Gate.DEFER, "profile_saver_off")
@@ -1620,24 +1635,39 @@ object AppPerformance {
         return bytes
     }
 
-    private fun readJitLearningRuntime(source: String = "profile_gate"): JitLearningPolicy.RuntimeState? {
+    private data class JitRuntimeConfigRead(
+        val state: JitLearningPolicy.RuntimeState?,
+        val reason: String,
+        val gateOwner: String? = null,
+    )
+
+    private fun readJitLearningRuntime(source: String = "profile_gate"): JitLearningPolicy.RuntimeState? =
+        readJitLearningRuntimeResult(source).state
+
+    /** Preserve why a read was unknown so an auto-round defer is not confused with runtime OFF. */
+    private fun readJitLearningRuntimeResult(source: String): JitRuntimeConfigRead {
         val opId = LogKit.currentOp() ?: "none"
-        if (JitMech.busy()) {
-            AppLog.i(TAG, "JIT_RUNTIME_CONFIG source=$source op_id=$opId rc=not_run " +
-                "result=UNKNOWN reason=click_in_flight write=none")
-            return null
+        fun notRun(reason: String, gateOwner: String? = null): JitRuntimeConfigRead {
+            val timestampMs = System.currentTimeMillis()
+            val elapsedMs = android.os.SystemClock.elapsedRealtime()
+            AppLog.i(TAG, "JIT_RUNTIME_CONFIG source=$source op_id=$opId timestamp_ms=$timestampMs " +
+                "elapsed_ms=$elapsedMs read_ms=0 rc=not_run result=UNKNOWN reason=$reason " +
+                "gate_owner=${gateOwner ?: "none"} write=none")
+            return JitRuntimeConfigRead(null, reason, gateOwner)
         }
-        if (!JitEvidenceGate.tryAcquire()) {
-            AppLog.i(TAG, "JIT_RUNTIME_CONFIG source=$source op_id=$opId rc=not_run " +
-                "result=UNKNOWN reason=read_in_flight write=none")
-            return null
+
+        if (JitMech.busy()) {
+            return notRun("click_in_flight", JitEvidenceGate.currentOwner())
+        }
+        val evidenceOwner = "runtime_config:$source"
+        if (!JitEvidenceGate.tryAcquire(evidenceOwner)) {
+            val activeOwner = JitEvidenceGate.currentOwner() ?: "released_before_observation"
+            return notRun("read_in_flight", activeOwner)
         }
         val readStartedElapsed = android.os.SystemClock.elapsedRealtime()
         return try {
             if (JitMech.busy()) {
-                AppLog.i(TAG, "JIT_RUNTIME_CONFIG source=$source op_id=$opId rc=not_run " +
-                    "result=UNKNOWN reason=click_in_flight write=none")
-                return null
+                return notRun("click_in_flight", JitEvidenceGate.currentOwner())
             }
             val command = "echo JIT=\$(getprop dalvik.vm.usejit); " +
                 "echo PROFILES=\$(getprop dalvik.vm.usejitprofiles); " +
@@ -1655,21 +1685,31 @@ object AppPerformance {
                 .replace("\"", "\\\"")
                 .take(240)
             if (rc != 0) {
+                val exception = execution.exceptionOrNull()
+                val reason = when {
+                    exception != null && exception.javaClass.simpleName.contains("timeout", ignoreCase = true) -> "timeout"
+                    exception != null -> "exception_${exception.javaClass.simpleName}"
+                    output.contains("ERR_ADB_TIMEOUT", ignoreCase = true) -> "timeout"
+                    output.contains("ERR_ROOT_CHANNEL_UNAVAILABLE", ignoreCase = true) -> "root_channel_unavailable"
+                    output.contains("timeout", ignoreCase = true) -> "timeout"
+                    else -> "transport_error"
+                }
                 AppLog.w(TAG, "JIT_RUNTIME_CONFIG source=$source op_id=$opId timestamp_ms=$timestampMs " +
-                    "elapsed_ms=$elapsedMs read_ms=$readMs rc=$rc result=UNKNOWN " +
-                    "reason=${execution.exceptionOrNull()?.javaClass?.simpleName ?: "transport_error"} " +
-                    "raw=\"$raw\" write=none")
-                return null
+                    "elapsed_ms=$elapsedMs read_ms=$readMs rc=$rc result=UNKNOWN reason=$reason " +
+                    "gate_owner=$evidenceOwner raw=\"$raw\" write=none")
+                return JitRuntimeConfigRead(null, reason, evidenceOwner)
             }
             val state = JitLearningPolicy.parseRuntimeState(output)
+            val reason = if (state == null) "parse_unknown" else "none"
             AppLog.i(TAG, "JIT_RUNTIME_CONFIG source=$source op_id=$opId timestamp_ms=$timestampMs " +
                 "elapsed_ms=$elapsedMs read_ms=$readMs rc=$rc result=${if (state == null) "UNKNOWN" else "READ"} " +
+                "reason=$reason gate_owner=$evidenceOwner " +
                 "usejit=${state?.useJit ?: "unknown"} profiles=${state?.useJitProfiles ?: "unknown"} " +
                 "install_mode=${state?.installDexoptMode ?: "unknown"} " +
                 "bg_dexopt_mode=${state?.bgDexoptMode ?: "unknown"} raw=\"$raw\" write=none")
-            state
+            JitRuntimeConfigRead(state, reason, evidenceOwner)
         } finally {
-            JitEvidenceGate.release()
+            JitEvidenceGate.release(evidenceOwner)
         }
     }
 
@@ -1906,9 +1946,10 @@ object AppPerformance {
             if (JitMech.busy()) {
                 val nowMs = System.currentTimeMillis()
                 val elapsedMs = android.os.SystemClock.elapsedRealtime()
+                val gateOwner = JitEvidenceGate.currentOwner() ?: "none"
                 AppLog.i(TAG, "JIT_RUNTIME_FACT source=periodic cycle=$cycle started_from=$startedFrom " +
                     "timestamp_ms=$nowMs elapsed_ms=$elapsedMs read_ms=0 rc=not_run raw=\"\" " +
-                    "value=unknown reason=click_in_flight write=none")
+                    "value=unknown reason=click_in_flight gate_owner=$gateOwner write=none")
                 return
             }
             val readStartedAt = android.os.SystemClock.elapsedRealtime()
@@ -1949,18 +1990,38 @@ object AppPerformance {
      * значения pending-проверка только планируется с задержкой восстановления канала (не сразу).
      */
     private fun scheduleJitFactRetry(app: Context) {
+        var lastFactSource = "unknown"
+        var lastFactRc = "unknown"
+        var lastFactReason = "unknown"
         JitMech.retryFact(
             JitMechAndroid.AndroidScheduler,
             read = {
-                val cached = LAST_JIT_FACT?.value
-                val v = if (cached != null && cached != JitRef.Prop.UNKNOWN) cached else jitRuntimeFact(app, source = "fact_retry").value
-                when (v) { JitRef.Prop.TRUE -> true; JitRef.Prop.FALSE -> false; else -> null }
+                val cachedFact = LAST_JIT_FACT
+                val fact = if (cachedFact != null && cachedFact.value != JitRef.Prop.UNKNOWN) {
+                    lastFactSource = "cache"
+                    cachedFact
+                } else {
+                    lastFactSource = "shell"
+                    jitRuntimeFact(app, source = "fact_retry")
+                }
+                lastFactRc = fact.rc.toString()
+                lastFactReason = fact.reason
+                when (fact.value) {
+                    JitRef.Prop.TRUE -> true
+                    JitRef.Prop.FALSE -> false
+                    JitRef.Prop.UNKNOWN -> null
+                }
             },
             onKnown = { enabled ->
                 if (enabled) scheduleAutoJitRound(app, "fact_retry")
                 checkPendingZygoteVerify(app, "fact_retry")
             },
-            log = { line -> AppLog.i(TAG, line) }
+            log = { line ->
+                if (line.startsWith("JIT_FACT_RETRY attempt=") || line.startsWith("JIT_FACT_RETRY gave_up")) {
+                    AppLog.i(TAG, "$line fact_source=$lastFactSource fact_rc=$lastFactRc " +
+                        "fact_reason=$lastFactReason write=none")
+                } else AppLog.i(TAG, line)
+            },
         )
     }
 
@@ -2084,11 +2145,20 @@ object AppPerformance {
      */
     fun jitRuntimeFact(context: Context, source: String = "read_only"): JitRef.PropFact {
         val readStartedElapsed = android.os.SystemClock.elapsedRealtime()
+        val evidenceOwner = "runtime_fact:$source"
+        var contentionOwner: String? = null
         val fact = when {
-            JitMech.busy() -> JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "click_in_flight")
-            !JitEvidenceGate.tryAcquire() -> JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "read_in_flight")
+            JitMech.busy() -> {
+                contentionOwner = JitEvidenceGate.currentOwner() ?: "none"
+                JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "click_in_flight")
+            }
+            !JitEvidenceGate.tryAcquire(evidenceOwner) -> {
+                contentionOwner = JitEvidenceGate.currentOwner() ?: "released_before_observation"
+                JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "read_in_flight")
+            }
             else -> try {
                 if (JitMech.busy()) {
+                    contentionOwner = JitEvidenceGate.currentOwner() ?: "none"
                     JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "click_in_flight")
                 } else {
                     val (rc, out) = JitMechAndroid.AndroidShell.exec(
@@ -2100,7 +2170,7 @@ object AppPerformance {
             } catch (t: Throwable) {
                 JitRef.PropFact(JitRef.Prop.UNKNOWN, "", 1, "exception_${t.javaClass.simpleName}")
             } finally {
-                JitEvidenceGate.release()
+                JitEvidenceGate.release(evidenceOwner)
             }
         }
         val timestampMs = System.currentTimeMillis()
@@ -2109,6 +2179,11 @@ object AppPerformance {
         LAST_JIT_FACT = fact
         lastJitFactAt = timestampMs
         logJitIntentRuntimeState(context.applicationContext, source, fact, timestampMs, elapsedMs)
+        if (contentionOwner != null) {
+            AppLog.i(TAG, "JIT_RUNTIME_CONTENTION source=$source property=dalvik.vm.usejit " +
+                "timestamp_ms=$timestampMs elapsed_ms=$elapsedMs read_ms=$readMs " +
+                "reason=${fact.reason} gate_owner=$contentionOwner write=none")
+        }
         if (source != "boot" && source != "periodic") {
             val raw = fact.raw.replace("\\", "\\\\")
                 .replace("\n", "\\n").replace("\r", "\\r")
@@ -2116,7 +2191,8 @@ object AppPerformance {
             AppLog.i(TAG, "JIT_RUNTIME_READ source=$source property=dalvik.vm.usejit " +
                 "pid=${android.os.Process.myPid()} timestamp_ms=$timestampMs elapsed_ms=$elapsedMs " +
                 "read_ms=$readMs rc=${fact.rc} raw=\"$raw\" " +
-                "value=${jitRuntimeValue(fact.value)} reason=${fact.reason} write=none")
+                "value=${jitRuntimeValue(fact.value)} reason=${fact.reason} " +
+                "gate_owner=${contentionOwner ?: "none"} write=none")
         }
         return fact
     }
@@ -2134,11 +2210,14 @@ object AppPerformance {
     /** Bounded single-flight maps sample for this process; unknown/partial evidence stays unknown. */
     fun jitCodeCacheExecutable(): Boolean? {
         if (JitMech.busy()) {
-            AppLog.i(TAG, "JIT_MAPS skipped reason=click_in_flight write=none")
+            val gateOwner = JitEvidenceGate.currentOwner() ?: "none"
+            AppLog.i(TAG, "JIT_MAPS skipped reason=click_in_flight gate_owner=$gateOwner write=none")
             return null
         }
-        if (!JitEvidenceGate.tryAcquire()) {
-            AppLog.i(TAG, "JIT_MAPS skipped reason=read_in_flight write=none")
+        val evidenceOwner = "jit_maps"
+        if (!JitEvidenceGate.tryAcquire(evidenceOwner)) {
+            val gateOwner = JitEvidenceGate.currentOwner() ?: "released_before_observation"
+            AppLog.i(TAG, "JIT_MAPS skipped reason=read_in_flight gate_owner=$gateOwner write=none")
             return null
         }
         return try {
@@ -2152,7 +2231,7 @@ object AppPerformance {
                 "reason=${t.javaClass.simpleName} runtime_activity=insufficient_evidence write=none")
             null
         } finally {
-            JitEvidenceGate.release()
+            JitEvidenceGate.release(evidenceOwner)
         }
     }
 
@@ -2231,13 +2310,16 @@ object AppPerformance {
         val cycleField = cycle?.let { " cycle=$it" }.orEmpty()
         val timestampMs = System.currentTimeMillis()
         if (JitMech.busy()) {
+            val gateOwner = JitEvidenceGate.currentOwner() ?: "none"
             AppLog.i(TAG, "JIT_ARTIFACTS source=$source$cycleField pid=$pid timestamp_ms=$timestampMs " +
-                "status=skipped reason=click_in_flight write=none")
+                "status=skipped reason=click_in_flight gate_owner=$gateOwner write=none")
             return
         }
-        if (!JitEvidenceGate.tryAcquire()) {
+        val evidenceOwner = "jit_artifacts:$source"
+        if (!JitEvidenceGate.tryAcquire(evidenceOwner)) {
+            val gateOwner = JitEvidenceGate.currentOwner() ?: "released_before_observation"
             AppLog.i(TAG, "JIT_ARTIFACTS source=$source$cycleField pid=$pid timestamp_ms=$timestampMs " +
-                "status=skipped reason=read_in_flight write=none")
+                "status=skipped reason=read_in_flight gate_owner=$gateOwner write=none")
             return
         }
 
@@ -2265,7 +2347,7 @@ object AppPerformance {
                 oat = oat,
             ).also { LAST_JIT_PROCESS_EVIDENCE.set(it) }
         } finally {
-            JitEvidenceGate.release()
+            JitEvidenceGate.release(evidenceOwner)
         }
         val readMs = evidence.elapsedMs - readStartedElapsed
         val maps = evidence.maps

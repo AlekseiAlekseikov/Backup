@@ -131,11 +131,13 @@ object JitMechAndroid {
             return JitMech.Click(false, "stale_generation", null, false, null, null,
                 operationId = id, generation = generation, uiClickId = uiClickId)
         }
-        if (!JitEvidenceGate.tryAcquire()) {
+        val evidenceOwner = "explicit_click"
+        if (!JitEvidenceGate.tryAcquire(evidenceOwner)) {
             val reason = if (JitMech.busy()) "busy" else "evidence_busy"
+            val gateOwner = JitEvidenceGate.currentOwner() ?: "released_before_observation"
             log("JIT_CLICK op_id=${operationId ?: "unknown"} ui_click_id=${uiClickId ?: "unknown"} " +
                 "generation=${generation ?: "unknown"} refused=$reason want=$want read=none write=none " +
-                "(read-only evidence probe in flight; no JIT property command sent)")
+                "gate_owner=$gateOwner (read-only evidence probe in flight; no JIT property command sent)")
             return JitMech.Click(false, reason, null, false, null, null,
                 operationId = operationId, generation = generation, uiClickId = uiClickId)
         }
@@ -158,7 +160,7 @@ object JitMechAndroid {
                 operationId, generation, uiClickId, isCurrent, resetAutoRoundDue,
             )
         } finally {
-            JitEvidenceGate.release()
+            JitEvidenceGate.release(evidenceOwner)
         }
     }
 
@@ -196,14 +198,16 @@ object JitMechAndroid {
     fun verify(app: Context): JitMech.Verify {
         val prefs = DualPrefs(app)
         if (!prefs.contains(JitMech.KEY_PEDIDO)) return JitMech.verify(prefs, AndroidShell, log)
-        if (!JitEvidenceGate.tryAcquire()) {
+        val evidenceOwner = "verify_property"
+        if (!JitEvidenceGate.tryAcquire(evidenceOwner)) {
             val pedido = prefs.getBool(JitMech.KEY_PEDIDO)
             val operationId = prefs.getString(JitMech.KEY_OPERATION_ID)
             val generation = prefs.getString(JitMech.KEY_GENERATION)
             val uiClickId = prefs.getString(JitMech.KEY_UI_CLICK_ID)
+            val gateOwner = JitEvidenceGate.currentOwner() ?: "released_before_observation"
             log("JIT_VERIFY op_id=${operationId ?: "unknown"} generation=${generation ?: "unknown"} " +
                 "ui_click_id=${uiClickId ?: "unknown"} skipped reason=evidence_busy read=none " +
-                "pedido=${pedido ?: "unknown"} pending_preserved=true write=none")
+                "gate_owner=$gateOwner pedido=${pedido ?: "unknown"} pending_preserved=true write=none")
             return JitMech.Verify(
                 getprop = null,
                 pedido = pedido,
@@ -219,7 +223,7 @@ object JitMechAndroid {
         return try {
             JitMech.verify(prefs, AndroidShell, log)
         } finally {
-            JitEvidenceGate.release()
+            JitEvidenceGate.release(evidenceOwner)
         }
     }
 
