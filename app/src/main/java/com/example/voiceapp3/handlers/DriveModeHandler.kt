@@ -1,26 +1,17 @@
 package com.example.voiceapp3.handlers
 
 import android.content.Context
-import android.util.Log
 import com.example.voiceapp3.IntentHandler
 import com.example.voiceapp3.PredictionResult
 import com.example.voiceapp3.car.Ex2Vehicle
 import com.example.voiceapp3.car.VehiclePropertyHelper
+import com.example.voiceapp3.tools.AppLog
 
 /**
- * Режимы вождения EX2: только эко, комфорт, спорт.
+ * Режимы вождения EX2: эко, комфорт, спорт.
  *
- * Дампы с ГУ:
- *   557850837 (0x214020D5) RW
- *     эко      570491137
- *     комфорт  570491138
- *     спорт    570491139
- *
- * 557846540 в тех же дампах всегда 0 — запись в него принимается,
- * машина не переключается. Сюда больше не пишем.
- *
- * GET сразу после SET часто ещё старое число, хотя ГУ уже переключился.
- * Успех = запись прошла.
+ * Запрос приложения — это intent, а не подтверждённое состояние автомобиля. Сохранённый режим
+ * обновляется только из валидного typed VHAL readback; недоступное/старое чтение не затирает факт.
  */
 class DriveModeHandler(
     private val vehiclePropertyHelper: VehiclePropertyHelper,
@@ -42,26 +33,18 @@ class DriveModeHandler(
             .replace('ё', 'е')
         val rawMode = (prediction.entities["mode"] as? String) ?: detectMode(text)
         val mode = VehicleModeModel.normalizeDrive(rawMode)
-        Log.i(TAG, "cmd='${prediction.text}' mode=$mode")
         if (mode == null) {
-            Log.w(TAG, "не понял режим: '$text'")
+            AppLog.w(TAG, "mode_intent source=app property_id=0x214020D5 " +
+                "result=skip reason=unrecognized_drive_mode")
             return false
         }
-        val value = VehicleModeModel.driveValue(mode) ?: return false
         val written = VehicleModePreferences.selectDrive(context, vehiclePropertyHelper, mode)
-        if (!written) {
-            Log.w(TAG, "drive mode $mode value=$value не записалось")
-            return false
-        }
+        if (!written) return false
+
         val readback = vehiclePropertyHelper.getVehicleIntPropertyReadback(Ex2Vehicle.DRIVE_MODE, 0)
         VehicleModePreferences.syncAppModeReadback(
             context, Ex2Vehicle.DRIVE_MODE, readback, trigger = "drive_mode_handler",
         )
-        Log.i(TAG, "drive mode $mode property_id=0x214020D5 raw=$value " +
-            "readback=${readback.rawValue ?: "unavailable"} status=${readback.status ?: "unknown"} " +
-            "area=${readback.areaId ?: "unknown"} sample_ts_ns=${readback.sampleTimestampNanos ?: "unavailable"} " +
-            "read_ts_ns=${readback.readTimestampNanos ?: "unavailable"} " +
-            "age_ms=${readback.ageMillis ?: "unknown"} error=${readback.errorCode ?: "none"}")
         return true
     }
 

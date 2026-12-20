@@ -32,7 +32,7 @@ internal object VehicleModePreferences {
     /** Serializes app commands, callbacks, and polling observations into one decision stream. */
     private val applyLock = Any()
     private val syncTracker = VehicleModeSyncTracker()
-    private val lastSkipLogAtNanos = mutableMapOf<String, Long>()
+    private val modeLogGate = VehicleModeLogGate()
     private var lastMotionContext = MotionContext(null, null, VehicleModeModel.MotionState.UNKNOWN, null)
 
     fun savedDrive(context: Context): String? = readDriveMode(context, migrateLegacy = false)
@@ -40,97 +40,67 @@ internal object VehicleModePreferences {
     fun savedRecup(context: Context): String? = readRecupMode(context, migrateLegacy = false)
 
     /**
-     * Persist an explicit app choice before writing the VHAL. A short in-memory intent marker
-     * protects that write from an old readback; a newer external VHAL event or a later poll wins.
+     * An explicit app choice is a process-local intent, not a confirmed preference. The saved
+     * value changes only after a matching trustworthy VHAL sample or a newer external fact.
      */
-    fun selectDrive(context: Context, helper: VehiclePropertyHelper, raw: String): Boolean {
-        val mode = VehicleModeModel.normalizeDrive(raw) ?: return false
-        synchronized(applyLock) {
-            val value = VehicleModeModel.driveValue(mode) ?: return false
-            val intentAt = SystemClock.elapsedRealtimeNanos()
-            if (!saveMode(context, DRIVE_KEY, mode, "drive")) {
-                logAppWrite(
-                    propertyId = Ex2Vehicle.DRIVE_MODE,
-                    rawValue = value,
-                    mode = mode,
-                    intentAtNanos = intentAt,
-                    writeAccepted = false,
-                    readback = null,
-                    readbackAttempted = false,
-                    confirmation = VehicleModeSyncTracker.Decision(
-                        VehicleModeSyncTracker.Action.SKIP_INVALID,
-                        "selection_not_persisted",
-                        "app",
-                    ),
-                    observedAtNanos = intentAt,
-                    motion = lastMotionContext,
-                )
-                return false
-            }
-            syncTracker.recordAppIntent(Ex2Vehicle.DRIVE_MODE, value, mode, intentAt)
-            val written = Ex2Vehicle.setInt(helper, Ex2Vehicle.DRIVE_MODE, 0, value)
-            val observedAt = SystemClock.elapsedRealtimeNanos()
-            val confirmation = syncTracker.completeAppWrite(
-                propertyId = Ex2Vehicle.DRIVE_MODE,
-                expectedRawValue = value,
-                writeAccepted = written,
-            )
-            logAppWrite(
-                propertyId = Ex2Vehicle.DRIVE_MODE,
-                rawValue = value,
-                mode = mode,
-                intentAtNanos = intentAt,
-                writeAccepted = written,
-                readback = null,
-                readbackAttempted = false,
-                confirmation = confirmation,
-                observedAtNanos = observedAt,
-                motion = lastMotionContext,
-            )
-            return written
-        }
-    }
+    fun selectDrive(context: Context, helper: VehiclePropertyHelper, raw: String): Boolean =
+        selectMode(
+            context = context,
+            helper = helper,
+            raw = raw,
+            propertyId = Ex2Vehicle.DRIVE_MODE,
+            normalize = VehicleModeModel::normalizeDrive,
+            toValue = VehicleModeModel::driveValue,
+        )
 
-    fun selectRecup(context: Context, helper: VehiclePropertyHelper, raw: String): Boolean {
-        val mode = VehicleModeModel.normalizeRecup(raw) ?: return false
+    fun selectRecup(context: Context, helper: VehiclePropertyHelper, raw: String): Boolean =
+        selectMode(
+            context = context,
+            helper = helper,
+            raw = raw,
+            propertyId = Ex2Vehicle.RECUP_MODE,
+            normalize = VehicleModeModel::normalizeRecup,
+            toValue = VehicleModeModel::recupValue,
+        )
+
+    private fun selectMode(
+        context: Context,
+        helper: VehiclePropertyHelper,
+        raw: String,
+        propertyId: Int,
+        normalize: (String?) -> String?,
+        toValue: (String?) -> Int?,
+    ): Boolean {
+        val mode = normalize(raw) ?: return false
         synchronized(applyLock) {
-            val value = VehicleModeModel.recupValue(mode) ?: return false
+            val value = toValue(mode) ?: return false
+            val confirmedBefore = storedModeForProperty(context, propertyId, migrateLegacy = false)
             val intentAt = SystemClock.elapsedRealtimeNanos()
-            if (!saveMode(context, RECUP_KEY, mode, "recup")) {
-                logAppWrite(
-                    propertyId = Ex2Vehicle.RECUP_MODE,
-                    rawValue = value,
-                    mode = mode,
-                    intentAtNanos = intentAt,
-                    writeAccepted = false,
-                    readback = null,
-                    readbackAttempted = false,
-                    confirmation = VehicleModeSyncTracker.Decision(
-                        VehicleModeSyncTracker.Action.SKIP_INVALID,
-                        "selection_not_persisted",
-                        "app",
-                    ),
-                    observedAtNanos = intentAt,
-                    motion = lastMotionContext,
-                )
-                return false
-            }
-            syncTracker.recordAppIntent(Ex2Vehicle.RECUP_MODE, value, mode, intentAt)
-            val written = Ex2Vehicle.setInt(helper, Ex2Vehicle.RECUP_MODE, 0, value)
+            val operationId = modeOperationId(propertyId, intentAt)
+            syncTracker.recordAppIntent(propertyId, value, mode, intentAt)
+            AppLog.i(TAG, "mode_intent op_id=$operationId source=app " +
+                "property_id=${propertyHex(propertyId)} requested=$mode raw=$value " +
+                "intent_ts_ns=$intentAt confirmed_before=${confirmedBefore ?: "unknown"} " +
+                "result=queued reason=explicit_selection")
+            val writeStartedAt = SystemClock.elapsedRealtimeNanos()
+            val writeOutcome = runCatching { Ex2Vehicle.setInt(helper, propertyId, 0, value) }
+            val written = writeOutcome.getOrDefault(false)
+            val writeError = writeOutcome.exceptionOrNull()?.javaClass?.simpleName
             val observedAt = SystemClock.elapsedRealtimeNanos()
             val confirmation = syncTracker.completeAppWrite(
-                propertyId = Ex2Vehicle.RECUP_MODE,
+                propertyId = propertyId,
                 expectedRawValue = value,
                 writeAccepted = written,
             )
             logAppWrite(
-                propertyId = Ex2Vehicle.RECUP_MODE,
+                propertyId = propertyId,
                 rawValue = value,
                 mode = mode,
                 intentAtNanos = intentAt,
+                writeStartedAtNanos = writeStartedAt,
                 writeAccepted = written,
-                readback = null,
-                readbackAttempted = false,
+                writeError = writeError,
+                confirmedBeforeMode = confirmedBefore,
                 confirmation = confirmation,
                 observedAtNanos = observedAt,
                 motion = lastMotionContext,
@@ -269,17 +239,21 @@ internal object VehicleModePreferences {
         val timestamp = event.timestampNanos
         val ageMs = timestamp?.let { ((observedAt - it).coerceAtLeast(0L) / 1_000_000L) }
         val motion = readMotionContext(helper)
-        val key = "${event.propertyId}:callback_unavailable:${event.reason}"
-        if (shouldLogSkip(key, observedAt)) {
-            AppLog.w(TAG, "vhal_sync source=vhal_callback trigger=$trigger " +
-                "property_id=${propertyHex(event.propertyId)} raw=unavailable decoded=unavailable " +
-                "status=${event.status ?: "unknown"} area=${event.areaId ?: "unknown"} " +
-                "sample_ts_ns=${timestamp ?: "unavailable"} observed_ts_ns=$observedAt " +
-                "age_ms=${ageMs ?: "unknown"} motion=${motion.state.name.lowercase()} " +
-                "motion_age_ms=${motionAgeMs(motion, observedAt)} " +
-                "speed=${motion.speed ?: "unavailable"} gear=${motion.gear ?: "unavailable"} " +
-                "result=skip reason=${event.reason};prefs=retained")
-        }
+        val gate = modeLogGate.observe(
+            propertyId = event.propertyId,
+            fingerprint = "callback_unavailable|${event.status}|${event.areaId}|${event.reason}",
+            nowNanos = observedAt,
+        )
+        if (!gate.shouldLog) return@synchronized
+        AppLog.w(TAG, "vhal_sync source=vhal_callback trigger=$trigger " +
+            "property_id=${propertyHex(event.propertyId)} raw=unavailable decoded=unavailable " +
+            "status=${event.status ?: "unknown"} area=${event.areaId ?: "unknown"} " +
+            "sample_ts_ns=${timestamp ?: "unavailable"} observed_ts_ns=$observedAt " +
+            "age_ms=${ageMs ?: "unknown"} motion=${motion.state.name.lowercase()} " +
+            "motion_age_ms=${motionAgeMs(motion, observedAt)} " +
+            "speed=${motion.speed ?: "unavailable"} gear=${motion.gear ?: "unavailable"} " +
+            "aggregation=${gate.kind.name.lowercase()} coalesced=${gate.suppressedCount} " +
+            "result=skip reason=${event.reason} prefs=retained")
     }
 
     private fun syncModeObservation(
@@ -305,6 +279,7 @@ internal object VehicleModePreferences {
             candidateTimestampNanos = readback.sampleTimestampNanos,
         )
         var persisted = false
+        var persistenceConfirmed = false
         var result = "skip"
         var reason = decision.reason
 
@@ -316,6 +291,8 @@ internal object VehicleModePreferences {
                     reason = "unrecognized_vhal_raw"
                 } else if (storedMode == mode) {
                     reason = "prefs_already_match_vhal"
+                    result = "confirmed_unchanged"
+                    persistenceConfirmed = true
                 } else {
                     persisted = saveMode(
                         context,
@@ -323,15 +300,34 @@ internal object VehicleModePreferences {
                         mode,
                         "vhal_${labelForProperty(propertyId)}",
                     )
+                    persistenceConfirmed = persisted
                     result = if (persisted) "prefs_updated" else "prefs_write_failed"
                     if (!persisted) reason = "prefs_write_not_confirmed"
                 }
             }
             VehicleModeSyncTracker.Action.APP_WRITE_CONFIRMED -> {
-                result = "app_write_confirmed"
+                if (!readback.usable || mode == null) {
+                    reason = readback.errorCode ?: "invalid_app_write_confirmation"
+                    result = "confirmation_rejected"
+                } else if (storedMode == mode) {
+                    reason = decision.reason
+                    result = "app_write_confirmed"
+                    persistenceConfirmed = true
+                } else {
+                    persisted = saveMode(
+                        context,
+                        keyForProperty(propertyId),
+                        mode,
+                        "app_confirmed_${labelForProperty(propertyId)}",
+                    )
+                    persistenceConfirmed = persisted
+                    result = if (persisted) "app_write_confirmed" else "prefs_write_failed"
+                    if (!persisted) reason = "prefs_write_not_confirmed"
+                }
             }
             VehicleModeSyncTracker.Action.SKIP_UNCHANGED -> {
-                reason = "prefs_already_match_vhal"
+                reason = decision.reason
+                persistenceConfirmed = readback.usable && mode != null && storedMode == mode
             }
             VehicleModeSyncTracker.Action.SKIP_APP_WRITE_PENDING -> {
                 reason = decision.reason
@@ -344,6 +340,10 @@ internal object VehicleModePreferences {
             }
         }
 
+        // Failed preference writes do not consume the VHAL sample: a later identical readback can
+        // retry persistence. Invalid facts never commit, and expired stale facts only clear intent.
+        syncTracker.acceptObservation(decision, persistenceConfirmed)
+
         val sampleTimestamp = readback.sampleTimestampNanos?.toString() ?: "unavailable"
         val readTimestamp = readback.readTimestampNanos?.toString() ?: "unavailable"
         val ageMs = readback.ageMillis?.toString() ?: "unknown"
@@ -354,13 +354,42 @@ internal object VehicleModePreferences {
             null -> "unknown"
             else -> "available_${readback.status}"
         }
-        val key = "$propertyId:${decision.action}:$reason"
-        val important = persisted || result == "app_write_confirmed" ||
-            decision.action == VehicleModeSyncTracker.Action.APPLY_VHAL
-        if (important || source.startsWith("vhal_callback") || shouldLogSkip(key, observedAtNanos)) {
-            AppLog.i(TAG, "vhal_mode source=$source trigger=$trigger " +
+        val confirmedAfter = when {
+            persisted -> mode
+            persistenceConfirmed -> mode ?: storedMode
+            else -> storedMode
+        }
+        val fingerprint = listOf(
+            source,
+            trigger,
+            decision.action.name,
+            decision.origin,
+            result,
+            reason,
+            statusText,
+            readback.areaId,
+            readback.rawValue,
+            mode,
+            storedMode,
+            confirmedAfter,
+        ).joinToString("|")
+        val confirmationEvent = decision.action == VehicleModeSyncTracker.Action.APP_WRITE_CONFIRMED &&
+            persistenceConfirmed
+        val gate = modeLogGate.observe(
+            propertyId = propertyId,
+            fingerprint = fingerprint,
+            nowNanos = observedAtNanos,
+            force = persisted || confirmationEvent,
+        )
+        if (gate.shouldLog) {
+            val operationId = decision.intentTimestampNanos?.let {
+                modeOperationId(propertyId, it)
+            } ?: "not_applicable"
+            val message = "vhal_mode op_id=$operationId source=$source trigger=$trigger " +
                 "property_id=${propertyHex(propertyId)} raw=${readback.rawValue ?: "unavailable"} " +
-                "decoded=${mode ?: "unrecognized"} status=$statusText area=${readback.areaId ?: "unknown"} " +
+                "decoded=${mode ?: "unrecognized"} confirmed_before=${storedMode ?: "unknown"} " +
+                "confirmed_after=${confirmedAfter ?: "unknown"} status=$statusText " +
+                "area=${readback.areaId ?: "unknown"} " +
                 "callback_raw=${callbackRawValue ?: "not_applicable"} " +
                 "sample_ts_ns=$sampleTimestamp read_ts_ns=$readTimestamp " +
                 "event_ts_ns=${eventTimestampNanos ?: "not_applicable"} " +
@@ -370,7 +399,13 @@ internal object VehicleModePreferences {
                 "motion_age_ms=${motionAgeMs(motion, observedAtNanos)} " +
                 "speed=${motion.speed ?: "unavailable"} gear=${motion.gear ?: "unavailable"} " +
                 "origin=${decision.origin} result=$result reason=$reason " +
-                "prefs=${if (persisted) "updated" else "retained"}")
+                "prefs=${if (persisted) "updated" else "retained"} " +
+                "aggregation=${gate.kind.name.lowercase()} coalesced=${gate.suppressedCount}"
+            if (readback.errorCode != null || mode == null || result == "prefs_write_failed") {
+                AppLog.w(TAG, message)
+            } else {
+                AppLog.i(TAG, message)
+            }
         }
         return persisted
     }
@@ -387,19 +422,24 @@ internal object VehicleModePreferences {
         reason: String,
         status: Int?,
     ) {
-        val key = "$propertyId:callback_skip:$reason"
-        if (!shouldLogSkip(key, observedAtNanos)) return
+        val gate = modeLogGate.observe(
+            propertyId = propertyId,
+            fingerprint = "callback_skip|$source|$trigger|$reason|$status|$rawValue|$decodedMode",
+            nowNanos = observedAtNanos,
+        )
+        if (!gate.shouldLog) return
         val ageMs = eventTimestampNanos?.let {
             ((observedAtNanos - it).coerceAtLeast(0L) / 1_000_000L)
         }
-        AppLog.w(TAG, "vhal_mode source=$source trigger=$trigger " +
+        AppLog.w(TAG, "vhal_mode op_id=not_applicable source=$source trigger=$trigger " +
             "property_id=${propertyHex(propertyId)} raw=${rawValue ?: "unavailable"} " +
             "decoded=${decodedMode ?: "unrecognized"} status=${status ?: "available_or_unreported"} " +
             "sample_ts_ns=${eventTimestampNanos ?: "unavailable"} observed_ts_ns=$observedAtNanos " +
             "age_ms=${ageMs ?: "unknown"} wall_ms=${System.currentTimeMillis()} " +
             "motion=${motion.state.name.lowercase()} " +
             "motion_age_ms=${motionAgeMs(motion, observedAtNanos)} speed=${motion.speed ?: "unavailable"} " +
-            "gear=${motion.gear ?: "unavailable"} result=skip reason=$reason;prefs=retained")
+            "gear=${motion.gear ?: "unavailable"} aggregation=${gate.kind.name.lowercase()} " +
+            "coalesced=${gate.suppressedCount} result=skip reason=$reason prefs=retained")
     }
 
     private fun logAppWrite(
@@ -407,34 +447,35 @@ internal object VehicleModePreferences {
         rawValue: Int,
         mode: String,
         intentAtNanos: Long,
+        writeStartedAtNanos: Long,
         writeAccepted: Boolean,
-        readback: Int?,
-        readbackAttempted: Boolean,
+        writeError: String?,
+        confirmedBeforeMode: String?,
         confirmation: VehicleModeSyncTracker.Decision,
         observedAtNanos: Long,
         motion: MotionContext,
     ) {
-        val readbackMode = modeForPropertyValue(propertyId, readback)
-        val readbackLabel = when {
-            !readbackAttempted -> "deferred"
-            readback == null -> "unavailable"
-            else -> readback.toString()
-        }
-        val readbackDecoded = if (readbackAttempted) readbackMode ?: "unrecognized" else "deferred"
-        val writeResult = when {
-            confirmation.reason == "selection_not_persisted" -> "not_attempted"
-            writeAccepted -> "accepted"
-            else -> "failed"
-        }
-        AppLog.i(TAG, "mode_write source=app property_id=${propertyHex(propertyId)} " +
+        val writeDurationMs =
+            (observedAtNanos - writeStartedAtNanos).coerceAtLeast(0L) / 1_000_000L
+        val operationId = modeOperationId(propertyId, intentAtNanos)
+        val result = if (writeAccepted) "write_accepted_awaiting_vhal" else "write_rejected"
+        val reason = writeError?.let { "set_exception_$it" } ?: confirmation.reason
+        val message = "mode_write op_id=$operationId source=app property_id=${propertyHex(propertyId)} " +
             "raw=$rawValue decoded=$mode intent_ts_ns=$intentAtNanos " +
-            "observed_ts_ns=$observedAtNanos vhal_sample_ts_ns=unavailable " +
-            "wall_ms=${System.currentTimeMillis()} write=$writeResult " +
-            "readback=$readbackLabel readback_decoded=$readbackDecoded " +
+            "confirmed_before=${confirmedBeforeMode ?: "unknown"} confirmed_after=${confirmedBeforeMode ?: "unknown"} " +
+            "write_started_ts_ns=$writeStartedAtNanos observed_ts_ns=$observedAtNanos " +
+            "write_duration_ms=$writeDurationMs wall_ms=${System.currentTimeMillis()} " +
+            "write=${if (writeAccepted) "accepted" else "rejected"} " +
+            "vehicle_confirmation=${if (writeAccepted) "pending" else "not_confirmed"} " +
+            "readback=deferred readback_decoded=deferred write_error=${writeError ?: "none"} " +
             "motion=${motion.state.name.lowercase()} motion_age_ms=${motionAgeMs(motion, observedAtNanos)} " +
             "speed=${motion.speed ?: "unavailable"} gear=${motion.gear ?: "unavailable"} " +
-            "result=${confirmation.action.name.lowercase()} reason=${confirmation.reason}")
+            "result=$result reason=$reason prefs=retained"
+        if (writeAccepted) AppLog.i(TAG, message) else AppLog.w(TAG, message)
     }
+
+    private fun modeOperationId(propertyId: Int, intentTimestampNanos: Long): String =
+        "mode-${propertyHex(propertyId).removePrefix("0x")}-${intentTimestampNanos}"
 
     private fun readLiveModes(helper: VehiclePropertyHelper): LiveModes = LiveModes(
         drive = VehicleModeReadback.from(
@@ -500,13 +541,6 @@ internal object VehicleModePreferences {
             ((observedAtNanos - it).coerceAtLeast(0L) / 1_000_000L).toString()
         } ?: "unknown"
 
-    private fun shouldLogSkip(key: String, nowNanos: Long): Boolean {
-        val last = lastSkipLogAtNanos[key]
-        if (last != null && nowNanos - last < SKIP_LOG_INTERVAL_NANOS) return false
-        lastSkipLogAtNanos[key] = nowNanos
-        return true
-    }
-
     private fun readDriveMode(context: Context, migrateLegacy: Boolean): String? =
         when (val current = readModeState(context, DRIVE_KEY)) {
             is Toggles45.Resolved.Value -> VehicleModeModel.normalizeDrive(current.v)
@@ -558,6 +592,5 @@ internal object VehicleModePreferences {
         return saved
     }
 
-    private const val SKIP_LOG_INTERVAL_NANOS = 10_000_000_000L
     private const val TAG = "CENTRAL_VehicleModes"
 }

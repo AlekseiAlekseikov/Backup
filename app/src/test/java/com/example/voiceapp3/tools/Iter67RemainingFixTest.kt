@@ -87,10 +87,17 @@ class Iter67RemainingFixTest {
         assertTrue("the selected driving mode is a backed-up user preference",
             Prefs2.isCriticalBackupKey("vehicle_mode"))
         assertEquals("sport", Prefs2.decodeExternalBackupValue("vehicle_mode", "string", "sport"))
+        listOf("eco", "comfort", "sport").forEach { mode ->
+            assertEquals(mode, Prefs2.decodeExternalBackupValue("vehicle_mode", "string", mode))
+        }
         assertNull(Prefs2.decodeExternalBackupValue("vehicle_mode", "string", "drift"))
+        assertFalse("an app intent is not a backed-up confirmed mode", Prefs2.isCriticalBackupKey("vehicle_mode_app_intent"))
         assertTrue("the selected recuperation level is a backed-up user preference",
             Prefs2.isCriticalBackupKey("recuperation_mode"))
         assertEquals("medium", Prefs2.decodeExternalBackupValue("recuperation_mode", "string", "medium"))
+        listOf("weak", "medium", "strong").forEach { mode ->
+            assertEquals(mode, Prefs2.decodeExternalBackupValue("recuperation_mode", "string", mode))
+        }
         assertNull(Prefs2.decodeExternalBackupValue("recuperation_mode", "string", "max"))
         assertFalse("arbitrary or secret-like keys are not backed up", Prefs2.isCriticalBackupKey("access_token"))
         assertFalse("JIT diagnostic state is not backed up", Prefs2.isCriticalBackupKey("jit_learning_next_round"))

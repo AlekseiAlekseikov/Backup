@@ -2,6 +2,7 @@ package com.example.voiceapp3.handlers
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,6 +28,7 @@ class VehicleModeSyncTrackerTest {
             assertEquals("motion is diagnostic context only: $motionContext",
                 VehicleModeSyncTracker.Action.APPLY_VHAL, driveResult.action)
             assertEquals("external_vhal", driveResult.origin)
+            assertTrue(drive.acceptObservation(driveResult, persistenceConfirmed = true))
 
             val recup = VehicleModeSyncTracker(appWriteGraceNanos = grace)
             val recupResult = recup.observe(
@@ -40,6 +42,7 @@ class VehicleModeSyncTrackerTest {
             )
             assertEquals("motion is diagnostic context only: $motionContext",
                 VehicleModeSyncTracker.Action.APPLY_VHAL, recupResult.action)
+            assertTrue(recup.acceptObservation(recupResult, persistenceConfirmed = true))
         }
     }
 
@@ -175,6 +178,7 @@ class VehicleModeSyncTrackerTest {
         assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, newest.action)
         stored = persistIfAuthoritative(stored, "sport", newest)
         assertEquals("sport", stored)
+        assertTrue(tracker.acceptObservation(newest, persistenceConfirmed = true))
 
         // A later app poll can still return an older cached CarPropertyValue sample.
         val outOfOrder = tracker.observe(
@@ -242,6 +246,8 @@ class VehicleModeSyncTrackerTest {
             candidateTimestampNanos = 105L,
         )
         assertEquals(VehicleModeSyncTracker.Action.APP_WRITE_CONFIRMED, confirmation.action)
+        assertTrue(tracker.acceptObservation(confirmation, persistenceConfirmed = true))
+        assertNull(tracker.pendingMode(recupProperty))
 
         val callbackEcho = tracker.observe(
             propertyId = recupProperty,
@@ -280,6 +286,7 @@ class VehicleModeSyncTrackerTest {
             candidateTimestampNanos = 90L,
         )
         assertEquals(VehicleModeSyncTracker.Action.SKIP_UNCHANGED, baseline.action)
+        assertTrue(tracker.acceptObservation(baseline, persistenceConfirmed = true))
         tracker.recordAppIntent(driveProperty, 570_491_137, "eco", issuedAtNanos = 100L)
 
         val stale = tracker.observe(
@@ -322,6 +329,103 @@ class VehicleModeSyncTrackerTest {
         )
         assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, result.action)
         assertEquals("fresh_vhal_value", result.reason)
+    }
+
+    @Test
+    fun acceptedAppWriteDoesNotReplaceConfirmedPreferenceBeforeReadback() {
+        val tracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        var confirmed = "comfort"
+        tracker.recordAppIntent(driveProperty, 570_491_137, "eco", issuedAtNanos = 100L)
+
+        val acceptedWrite = tracker.completeAppWrite(
+            propertyId = driveProperty,
+            expectedRawValue = 570_491_137,
+            writeAccepted = true,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_APP_WRITE_PENDING, acceptedWrite.action)
+        assertEquals("eco", tracker.pendingMode(driveProperty))
+        assertEquals("SET acceptance is intent, not confirmed state", "comfort", confirmed)
+
+        val oldReadback = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_138,
+            decodedMode = "comfort",
+            storedMode = confirmed,
+            eventTimestampNanos = null,
+            observedAtNanos = 200L,
+            candidateTimestampNanos = 95L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_APP_WRITE_PENDING, oldReadback.action)
+        assertFalse(tracker.acceptObservation(oldReadback, persistenceConfirmed = false))
+        assertEquals("comfort", confirmed)
+
+        val matchingFreshReadback = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_137,
+            decodedMode = "eco",
+            storedMode = confirmed,
+            eventTimestampNanos = null,
+            observedAtNanos = 160L,
+            candidateTimestampNanos = 150L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.APP_WRITE_CONFIRMED, matchingFreshReadback.action)
+        assertEquals("comfort", confirmed)
+        assertTrue(tracker.acceptObservation(matchingFreshReadback, persistenceConfirmed = true))
+        confirmed = "eco"
+        assertEquals("eco", confirmed)
+        assertNull(tracker.pendingMode(driveProperty))
+    }
+
+    @Test
+    fun failedPreferencePersistenceLeavesTheSameVhalSampleRetryable() {
+        val tracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        fun readback() = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_137,
+            decodedMode = "eco",
+            storedMode = "comfort",
+            eventTimestampNanos = null,
+            observedAtNanos = 600L,
+            candidateTimestampNanos = 500L,
+        )
+
+        val firstAttempt = readback()
+        assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, firstAttempt.action)
+        assertFalse("failed prefs write must not consume the sample",
+            tracker.acceptObservation(firstAttempt, persistenceConfirmed = false))
+
+        val retry = readback()
+        assertEquals(VehicleModeSyncTracker.Action.APPLY_VHAL, retry.action)
+        assertTrue(tracker.acceptObservation(retry, persistenceConfirmed = true))
+
+        val repeated = tracker.observe(
+            propertyId = driveProperty,
+            rawValue = 570_491_137,
+            decodedMode = "eco",
+            storedMode = "eco",
+            eventTimestampNanos = null,
+            observedAtNanos = 700L,
+            candidateTimestampNanos = 500L,
+        )
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_STALE_SAMPLE, repeated.action)
+    }
+
+    @Test
+    fun rejectedAppWriteLeavesConfirmedValueUntouched() {
+        val tracker = VehicleModeSyncTracker(appWriteGraceNanos = grace)
+        val confirmed = "comfort"
+        tracker.recordAppIntent(driveProperty, 570_491_137, "eco", issuedAtNanos = 100L)
+
+        val rejected = tracker.completeAppWrite(
+            propertyId = driveProperty,
+            expectedRawValue = 570_491_137,
+            writeAccepted = false,
+        )
+
+        assertEquals(VehicleModeSyncTracker.Action.SKIP_INVALID, rejected.action)
+        assertEquals("app_write_rejected", rejected.reason)
+        assertNull(tracker.pendingMode(driveProperty))
+        assertEquals("comfort", confirmed)
     }
 
     private fun persistIfAuthoritative(

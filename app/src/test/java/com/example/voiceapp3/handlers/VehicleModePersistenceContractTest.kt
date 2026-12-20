@@ -26,17 +26,33 @@ class VehicleModePersistenceContractTest {
         val selectDriveStart = prefs.indexOf("fun selectDrive(")
         val selectRecupStart = prefs.indexOf("fun selectRecup(", selectDriveStart)
         val selectDrive = prefs.substring(selectDriveStart, selectRecupStart)
-        assertTrue("app selection is durable before its VHAL command",
-            selectDrive.indexOf("saveMode(context, DRIVE_KEY") in 0 until selectDrive.indexOf("Ex2Vehicle.setInt"))
-        assertTrue(selectDrive.contains("syncTracker.recordAppIntent"))
-        assertTrue(selectDrive.contains("completeAppWrite"))
+        assertTrue(selectDrive.contains("propertyId = Ex2Vehicle.DRIVE_MODE"))
+        assertFalse("an app request is not written into the confirmed preference", selectDrive.contains("saveMode("))
+
+        val selectRecupEnd = prefs.indexOf("private fun selectMode(", selectRecupStart)
+        val selectRecup = prefs.substring(selectRecupStart, selectRecupEnd)
+        assertTrue(selectRecup.contains("propertyId = Ex2Vehicle.RECUP_MODE"))
+        assertFalse("recup intent is not written as confirmed state", selectRecup.contains("saveMode("))
+
+        val selectModeStart = prefs.indexOf("private fun selectMode(")
+        val selectModeEnd = prefs.indexOf("fun syncAppModeReadback(", selectModeStart)
+        val selectMode = prefs.substring(selectModeStart, selectModeEnd)
+        assertTrue(selectMode.contains("syncTracker.recordAppIntent"))
+        assertTrue(selectMode.contains("completeAppWrite"))
+        assertTrue(selectMode.contains("Ex2Vehicle.setInt"))
+        assertTrue("intent is registered before issuing SET",
+            selectMode.indexOf("recordAppIntent") in 0 until selectMode.indexOf("Ex2Vehicle.setInt"))
+        assertFalse("intent is process-local until a trustworthy readback confirms it",
+            selectMode.contains("saveMode("))
         assertTrue(prefs.contains("fun syncAppModeReadback("))
 
-        val selectRecupEnd = prefs.indexOf("fun syncLiveModesFromVhal(", selectRecupStart)
-        val selectRecup = prefs.substring(selectRecupStart, selectRecupEnd)
-        assertTrue("recup selection is durable before its VHAL command",
-            selectRecup.indexOf("saveMode(context, RECUP_KEY") in 0 until selectRecup.indexOf("Ex2Vehicle.setInt"))
-        assertTrue(selectRecup.contains("syncTracker.recordAppIntent"))
+        val observationStart = prefs.indexOf("private fun syncModeObservation(")
+        val observationEnd = prefs.indexOf("private fun logModeSkip(", observationStart)
+        val observation = prefs.substring(observationStart, observationEnd)
+        assertTrue(observation.contains("saveMode("))
+        assertTrue(observation.contains("syncTracker.acceptObservation(decision, persistenceConfirmed)"))
+        assertTrue("VHAL sample is acknowledged only after persistence/no-op confirmation",
+            observation.indexOf("saveMode(") in 0 until observation.indexOf("acceptObservation"))
         val driveHandler = source("src/main/java/com/example/voiceapp3/handlers/DriveModeHandler.kt")
         val recupHandler = source("src/main/java/com/example/voiceapp3/handlers/RecupModeHandler.kt")
         assertTrue(driveHandler.contains("VehicleModePreferences.syncAppModeReadback"))
@@ -125,7 +141,10 @@ class VehicleModePersistenceContractTest {
         assertTrue(prefs.contains("motion=" + '$' + "{motion.state.name.lowercase()}"))
         assertTrue(prefs.contains("origin=" + '$' + "{decision.origin}"))
         assertTrue(prefs.contains("result=" + '$' + "result reason=" + '$' + "reason"))
-        assertTrue(prefs.contains("mode_write source=app"))
+        assertTrue(prefs.contains("mode_intent op_id=${'$'}operationId source=app"))
+        assertTrue(prefs.contains("mode_write op_id=${'$'}operationId source=app"))
+        assertTrue(prefs.contains("write_duration_ms=${'$'}writeDurationMs"))
+        assertTrue(prefs.contains("vehicle_confirmation=${'$'}{if (writeAccepted) \"pending\" else \"not_confirmed\"}"))
     }
 
     @Test
@@ -136,6 +155,10 @@ class VehicleModePersistenceContractTest {
         assertTrue(panel.contains("if (drive != modeSel || recup != recupSel)"))
         assertTrue(panel.contains("private var modeSel: String? = null"))
         assertTrue(panel.contains("private var recupSel: String? = null"))
+        assertFalse("tap intent is not shown as confirmed selection", panel.contains("modeSel = value"))
+        assertFalse("recup tap intent is not shown as confirmed selection", panel.contains("recupSel = value"))
+        assertTrue(panel.contains("toast(\"Запрос режима: ${'$'}value\")"))
+        assertTrue(panel.contains("toast(\"Запрос рекуперации: ${'$'}value\")"))
         assertFalse(panel.contains("?: \"Комфорт\""))
         assertFalse(panel.contains("?: \"Средняя\""))
     }
@@ -166,6 +189,32 @@ class VehicleModePersistenceContractTest {
         assertTrue(prefs.contains("\"vehicle_mode\", \"recuperation_mode\", \"lock_car_audio_path\""))
         assertTrue(prefs.contains("\"vehicle_mode\" -> value in setOf(\"eco\", \"comfort\", \"sport\")"))
         assertTrue(prefs.contains("\"recuperation_mode\" -> value in setOf(\"weak\", \"medium\", \"strong\")"))
+    }
+
+    @Test
+    fun modeEventsUseTheBuiltInAppLogAndPollingIsChangeBased() {
+        val prefs = source("src/main/java/com/example/voiceapp3/handlers/VehicleModePreferences.kt")
+        val tracker = source("src/main/java/com/example/voiceapp3/handlers/VehicleModeSyncTracker.kt")
+        val gate = source("src/main/java/com/example/voiceapp3/handlers/VehicleModeLogGate.kt")
+        val appLog = source("src/main/java/com/example/voiceapp3/tools/AppLog.kt")
+        val logFiles = source("src/main/java/com/example/voiceapp3/tools/LogFiles.kt")
+        assertTrue(prefs.contains("AppLog.i(TAG, message)"))
+        assertTrue(prefs.contains("AppLog.w(TAG, message)"))
+        assertTrue(prefs.contains("VehicleModeLogGate()"))
+        assertTrue(prefs.contains("coalesced=${'$'}{gate.suppressedCount}"))
+        assertTrue(tracker.contains("fun acceptObservation(decision: Decision, persistenceConfirmed: Boolean)"))
+        assertTrue(gate.contains("DEFAULT_REPEAT_SUMMARY_INTERVAL_NANOS = 60_000_000_000L"))
+        assertTrue(gate.contains("DEFAULT_MAX_TRACKED_PROPERTIES = 2"))
+        assertTrue(appLog.contains("LogFiles.append(c, line)"))
+        assertTrue(appLog.contains("LogFiles.appendVerbose(c, line)"))
+        assertTrue(logFiles.contains("fun append(context: Context, line: String): Result"))
+
+        listOf("DriveModeHandler.kt", "RecupModeHandler.kt").forEach { name ->
+            val handler = source("src/main/java/com/example/voiceapp3/handlers/$name")
+            assertTrue(handler.contains("import com.example.voiceapp3.tools.AppLog"))
+            assertFalse("${name} no longer relies on logcat-only handler records",
+                handler.contains("android.util.Log"))
+        }
     }
 
     private fun propertyHex(propertyId: Int): String = "0x${propertyId.toString(16).uppercase()}"

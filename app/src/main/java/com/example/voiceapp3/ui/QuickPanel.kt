@@ -258,10 +258,10 @@ class QuickPanel(
             setPadding(dp(4f), dp(12f), dp(4f), dp(12f))
             background = rounded(if (on) p.btn else p.card2, 15f)
             setOnClickListener {
-                modeSel = value
-                buildModes()
-                toast("Режим: $value")
+                // Keep the confirmed highlight unchanged until a VHAL readback updates prefs.
+                toast("Запрос режима: $value")
                 dispatch("drive.mode", JsonObject().apply { addProperty("mode", value) })
+                refreshHvacSoon()
             }
         }
         box.addView(
@@ -295,10 +295,10 @@ class QuickPanel(
                 background = if (on) rounded(selBg, 9f) else null
                 if (on) elevation = dp(2f).toFloat()
                 setOnClickListener {
-                    recupSel = value
-                    buildRecup()
-                    toast(value)
+                    // The segmented selection reflects saved confirmed prefs, not this pending intent.
+                    toast("Запрос рекуперации: $value")
                     dispatch("drive.recup", JsonObject().apply { addProperty("value", value) })
+                    refreshHvacSoon()
                 }
             }
             recupBox.addView(
