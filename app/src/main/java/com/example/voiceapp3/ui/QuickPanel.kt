@@ -21,6 +21,7 @@ import com.example.voiceapp3.car.HvacReadContext
 import com.example.voiceapp3.handlers.VehicleModeModel
 import com.example.voiceapp3.handlers.VehicleModePreferences
 import com.example.voiceapp3.nav.NavTheme
+import com.example.voiceapp3.tools.AppLog
 import com.google.gson.JsonObject
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -38,9 +39,10 @@ import kotlin.math.roundToInt
  *
  * Каждое нажатие отправляет действие через JS-мост. Режим движения и
  * рекуперация показывают сохранённые подтверждённые значения и обновляются из prefs,
- * пока панель видима; HVAC-плитки отображают только readback VHAL/props. Если readback
- * лобового отсутствует, нечитаем или конфликтует, статус неизвестен (поведение v69);
- * prefs, намерение и default не подменяют факт. Панель перечитывает состояние, пока вкладка видима.
+ * пока панель видима; HVAC-плитки отображают только readback VHAL/props. Для лобового
+ * запрос пользователя показывается отдельным pending-маркером до совпадающего readback
+ * или ограниченного timeout и никогда не подменяет факт. Если readback отсутствует,
+ * нечитаем или конфликтует, статус неизвестен; панель перечитывает состояние, пока видима.
  *
  * Геометрию накрытия задаёт JS (`quick.frame`) по прямоугольнику #content.
  */
@@ -70,8 +72,20 @@ class QuickPanel(
         Thread(r, "quick-hvac-bridge").apply { isDaemon = true }
     }
     private var hvacPolling: ScheduledFuture<*>? = null
+    private var pendingWindshieldHeatTimeout: ScheduledFuture<*>? = null
     private val hvacPollSequence = AtomicLong(0L)
+    private val windshieldActionSequence = AtomicLong(0L)
     @Volatile private var panelSessionId = 0L
+
+    private data class PendingWindshieldHeatRequest(
+        val sequence: Long,
+        val requestedOn: Boolean,
+        val startedElapsedRealtimeMillis: Long,
+    )
+
+    private var pendingWindshieldHeatRequest: PendingWindshieldHeatRequest? = null
+    private var lastSnapshotFailureSignature: String? = null
+    private var lastSnapshotFailureElapsedRealtimeMillis: Long? = null
 
     private var palette: NavTheme = NavTheme.byId(null)
     private var selBg: Int = SEL_SEPIA.first
@@ -150,6 +164,8 @@ class QuickPanel(
         visible = false
         hvacPolling?.cancel(false)
         hvacPolling = null
+        pendingWindshieldHeatTimeout?.cancel(false)
+        pendingWindshieldHeatTimeout = null
         out.shutdownNow()
     }
 
@@ -191,10 +207,13 @@ class QuickPanel(
             elapsedRealtimeMillis = SystemClock.elapsedRealtime(),
         )
         val snapshot = try {
-            readHvacState(readContext)
-        } catch (_: Throwable) {
-            // v69 cleared failed readback to no-data instead of showing a stale fact.
-            null
+            readHvacState(readContext).also {
+                lastSnapshotFailureSignature = null
+                lastSnapshotFailureElapsedRealtimeMillis = null
+            }
+        } catch (error: Throwable) {
+            logSnapshotFailureIfChanged(error, readContext)
+            HvacPanelState(windshieldHeatReadbackReason = "get_failed_reader_${error.javaClass.simpleName}")
         }
         activity.runOnUiThread {
             if (!visible) return@runOnUiThread
@@ -206,12 +225,30 @@ class QuickPanel(
                     buildRecup()
                 }
             }
-            val next = snapshot ?: HvacPanelState()
-            if (next == hvacState) return@runOnUiThread
-            hvacState = next
-            buildAir()
+            val stateChanged = snapshot != hvacState
+            val pendingResolved = resolveWindshieldPendingFromReadback(snapshot)
+            if (!stateChanged && !pendingResolved) return@runOnUiThread
+            hvacState = snapshot
+            if (stateChanged) buildAir()
             buildHeat()
         }
+    }
+
+    private fun logSnapshotFailureIfChanged(error: Throwable, context: HvacReadContext) {
+        val signature = error.javaClass.simpleName.ifEmpty { "UnknownFailure" }
+        val elapsed = context.elapsedRealtimeMillis
+        val heartbeatDue = lastSnapshotFailureElapsedRealtimeMillis?.let {
+            elapsed < it || elapsed - it >= HVAC_DIAGNOSTIC_HEARTBEAT_MS
+        } ?: true
+        if (signature == lastSnapshotFailureSignature && !heartbeatDue && context.trigger != "panel_open") return
+        lastSnapshotFailureSignature = signature
+        lastSnapshotFailureElapsedRealtimeMillis = elapsed
+        logHvacEvent(
+            "HVAC_WINDSHIELD_SNAPSHOT_FAILURE source=quick_panel_reader trigger=${context.trigger} " +
+                "panel_session=${context.panelSessionId} poll_seq=${context.pollSequence} " +
+                "wall_ms=${context.wallTimeMillis} elapsed_ms=${context.elapsedRealtimeMillis} " +
+                "reason=reader_exception_$signature",
+        )
     }
 
     private fun resetState() {
@@ -360,7 +397,9 @@ class QuickPanel(
         val cells = HEAT_ITEMS.map { (name, label, icon) ->
             val current = heaterState(name)
             val on = current == true
+            val pending = name == "Лобовое стекло" && pendingWindshieldHeatRequest != null
             val stroke = when {
+                pending -> PENDING
                 current == null -> palette.muted
                 on -> HOT
                 else -> null
@@ -375,10 +414,14 @@ class QuickPanel(
                 // Не выводим подтверждённое «выкл.» из unknown: без readback просим «вкл.».
                 val requested = current != true
                 toast("Запрос: $name " + if (requested) "вкл" else "выкл")
-                dispatch("climate.heat", JsonObject().apply {
-                    addProperty("name", name)
-                    addProperty("on", requested)
-                })
+                if (name == "Лобовое стекло") {
+                    requestWindshieldHeat(requested)
+                } else {
+                    dispatch("climate.heat", JsonObject().apply {
+                        addProperty("name", name)
+                        addProperty("on", requested)
+                    })
+                }
                 refreshHvacSoon()
             }
         } + SEAT_ITEMS.map { (name, label) ->
@@ -407,7 +450,9 @@ class QuickPanel(
             }
         }
         addGrid(heatBox, cells, cols = 3)
-        val windshieldStateLabel = hvacState.windshieldHeatLabel()
+        val windshieldStateLabel = hvacState.windshieldHeatDisplayLabel(
+            pendingWindshieldHeatRequest?.requestedOn,
+        )
         heatStatus.text = "Состояние HVAC: лобовое — $windshieldStateLabel; " +
             "заднее — ${HvacPanelState.onOffLabel(hvacState.rearGlassHeatOn)}; руль — " +
             "${HvacPanelState.levelLabel(hvacState.steeringWheelHeatLevel)}\n" +
@@ -415,6 +460,113 @@ class QuickPanel(
             "пассажира — ${HvacPanelState.levelLabel(hvacState.passengerSeatHeatLevel)}; " +
             "макс. обдув — ${HvacPanelState.onOffLabel(hvacState.maxDefrostOn)}"
     }
+
+    private fun requestWindshieldHeat(requestedOn: Boolean) {
+        val request = PendingWindshieldHeatRequest(
+            sequence = windshieldActionSequence.incrementAndGet(),
+            requestedOn = requestedOn,
+            startedElapsedRealtimeMillis = SystemClock.elapsedRealtime(),
+        )
+        pendingWindshieldHeatTimeout?.cancel(false)
+        pendingWindshieldHeatRequest = request
+        buildHeat()
+        logHvacEvent(
+            "HVAC_WINDSHIELD_INTENT phase=queued action_seq=${request.sequence} " +
+                "requested_on=${requestedOn.asToken()} confirmed_before=${hvacState.windshieldHeatOn.asToken()} " +
+                "readback_reason=${safeToken(hvacState.windshieldHeatReadbackReason)} " +
+                "panel_session=$panelSessionId elapsed_ms=${request.startedElapsedRealtimeMillis} result=pending",
+        )
+        dispatch("climate.heat", JsonObject().apply {
+            addProperty("name", "Лобовое стекло")
+            addProperty("on", requestedOn)
+        }) { error ->
+            if (error == null) {
+                logHvacEvent(
+                    "HVAC_WINDSHIELD_DISPATCH phase=bridge_call action_seq=${request.sequence} " +
+                        "requested_on=${requestedOn.asToken()} result=bridge_callback_returned " +
+                        "note=not_vhal_confirmation",
+                )
+            } else {
+                activity.runOnUiThread {
+                    if (pendingWindshieldHeatRequest?.sequence == request.sequence) {
+                        clearPendingWindshieldHeatRequest()
+                        if (visible) buildHeat()
+                    }
+                    logHvacEvent(
+                        "HVAC_WINDSHIELD_ACTION_RESULT phase=dispatch action_seq=${request.sequence} " +
+                            "requested_on=${requestedOn.asToken()} result=dispatch_failed " +
+                            "reason=${error.javaClass.simpleName.ifEmpty { "UnknownFailure" }}",
+                    )
+                }
+            }
+        }
+        pendingWindshieldHeatTimeout = runCatching {
+            out.schedule(
+                {
+                    activity.runOnUiThread { expireWindshieldHeatRequest(request, "timeout") }
+                },
+                HVAC_WINDSHIELD_PENDING_TIMEOUT_MS,
+                TimeUnit.MILLISECONDS,
+            )
+        }.getOrNull()
+    }
+
+    /** The tile/label remains readback-backed; intent is removed only on matching readback. */
+    private fun resolveWindshieldPendingFromReadback(next: HvacPanelState): Boolean {
+        val pending = pendingWindshieldHeatRequest ?: return false
+        if (next.windshieldHeatOn != pending.requestedOn) return false
+        clearPendingWindshieldHeatRequest()
+        logHvacEvent(
+            "HVAC_WINDSHIELD_ACTION_RESULT phase=readback action_seq=${pending.sequence} " +
+                "requested_on=${pending.requestedOn.asToken()} actual_readback=${next.windshieldHeatOn.asToken()} " +
+                "readback_reason=${safeToken(next.windshieldHeatReadbackReason)} " +
+                "result=readback_matches_request note=readback_not_set_ack",
+        )
+        return true
+    }
+
+    private fun expireWindshieldHeatRequest(
+        request: PendingWindshieldHeatRequest,
+        reason: String,
+    ) {
+        if (pendingWindshieldHeatRequest?.sequence != request.sequence) return
+        clearPendingWindshieldHeatRequest()
+        if (visible) buildHeat()
+        logHvacEvent(
+            "HVAC_WINDSHIELD_ACTION_RESULT phase=terminal action_seq=${request.sequence} " +
+                "requested_on=${request.requestedOn.asToken()} " +
+                "latest_readback=${hvacState.windshieldHeatOn.asToken()} " +
+                "readback_reason=${safeToken(hvacState.windshieldHeatReadbackReason)} " +
+                "result=readback_not_confirmed reason=$reason",
+        )
+    }
+
+    private fun clearPendingWindshieldHeatRequest() {
+        pendingWindshieldHeatRequest = null
+        pendingWindshieldHeatTimeout?.cancel(false)
+        pendingWindshieldHeatTimeout = null
+    }
+
+    /** Queue file I/O off the UI thread; AppLog writes the event to main and verbose tiers. */
+    private fun logHvacEvent(message: String) {
+        if (out.isShutdown) return
+        runCatching {
+            out.execute { AppLog.iAndVerbose("QuickPanelHvac", message) }
+        }.onFailure { error ->
+            Log.w(TAG, "HVAC embedded-log enqueue failed reason=${error.javaClass.simpleName}")
+        }
+    }
+
+    private fun Boolean?.asToken(): String = when (this) {
+        true -> "on"
+        false -> "off"
+        null -> "unknown"
+    }
+
+    private fun safeToken(value: String?): String = value
+        ?.replace(Regex("[^A-Za-z0-9_.+-]"), "_")
+        ?.take(80)
+        ?: "none"
 
     private fun airflowValue(label: String): Int? = when (label) {
         "Лицо" -> 1
@@ -543,9 +695,30 @@ class QuickPanel(
             if (strokeColor != null && strokeDp > 0f) setStroke(dp(strokeDp), strokeColor)
         }
 
-    private fun dispatch(name: String, body: JsonObject) {
+    private fun dispatch(
+        name: String,
+        body: JsonObject,
+        onDispatchResult: ((Throwable?) -> Unit)? = null,
+    ) {
         val json = body.toString()
-        out.execute { send(name, json) }
+        if (onDispatchResult == null) {
+            out.execute { send(name, json) }
+            return
+        }
+        val task = Runnable {
+            val failure = try {
+                send(name, json)
+                null
+            } catch (error: Throwable) {
+                error
+            }
+            onDispatchResult(failure)
+        }
+        try {
+            out.execute(task)
+        } catch (error: Throwable) {
+            onDispatchResult(error)
+        }
     }
 
     /** Тост как `say()` в JS: тот же текст, та же роль подтверждения действия. */
@@ -560,9 +733,12 @@ class QuickPanel(
         private const val TAG = "QuickPanel"
         private const val HVAC_REFRESH_MS = 1_500L
         private const val HVAC_ACTION_READBACK_DELAY_MS = 450L
+        private const val HVAC_WINDSHIELD_PENDING_TIMEOUT_MS = 10_000L
+        private const val HVAC_DIAGNOSTIC_HEARTBEAT_MS = 30_000L
 
         /** Оранжевый акцент обогрева и сидений (#E86A33 в CSS). */
         val HOT: Int = 0xFFE86A33.toInt()
+        private val PENDING: Int = 0xFFFFC857.toInt()
         val WHITE: Int = 0xFFFFFFFF.toInt()
 
         /** (--sel, --onsel) по data-th шелла; ключ — id из NavTheme. */

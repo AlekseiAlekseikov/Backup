@@ -31,7 +31,7 @@ class QuickPanelHvacContractTest {
 
         assertTrue(source.contains("private val readHvacState: (HvacReadContext) -> HvacPanelState"))
         assertTrue(source.contains("val snapshot = try {\n            readHvacState(readContext)"))
-        assertTrue(source.contains("hvacState = next"))
+        assertTrue(source.contains("hvacState = snapshot"))
         assertTrue(source.contains("refreshHvacSnapshot(\"panel_open\")"))
         assertTrue(source.contains("refreshHvacSnapshot(\"post_action\")"))
         assertTrue(source.contains("refreshHvacSnapshot(\"poll\")"))
@@ -50,8 +50,8 @@ class QuickPanelHvacContractTest {
     fun windshieldUnknownIsNotRetainedAcrossHideOrFailedRead() {
         val source = quickPanelSource()
         assertTrue(source.contains("hvacState = HvacPanelState()"))
-        assertTrue(source.contains("val next = snapshot ?: HvacPanelState()"))
-        assertTrue(source.contains("val windshieldStateLabel = hvacState.windshieldHeatLabel()"))
+        assertTrue(source.contains("val stateChanged = snapshot != hvacState"))
+        assertTrue(source.contains("val windshieldStateLabel = hvacState.windshieldHeatDisplayLabel("))
         assertTrue(source.contains("val on = current == true"))
         assertTrue(source.contains("current == null -> palette.muted"))
         assertTrue(source.contains("bg = if (on) HOT else palette.card2"))
@@ -72,6 +72,11 @@ class QuickPanelHvacContractTest {
         assertTrue(readerSource.contains("readBooleanReadback(Ex2Vehicle.WINDSHIELD_HEAT, Ex2Vehicle.HVAC_AREA)"))
         assertTrue(readerSource.contains("aliasCandidate = aliasRead.toAliasEvidence"))
         assertTrue(readerSource.contains("val state = when {\n            enabled != null"))
+        assertTrue(readerSource.contains("sample_age_policy=diagnostic_only"))
+        assertTrue(readerSource.contains("ageMillis != null"))
+        assertFalse(readerSource.contains("MAX_SAMPLE_AGE"))
+        assertFalse(readerSource.contains("stale_sample_age"))
+        assertFalse(readerSource.contains("PERF_VEHICLE_SPEED"))
         assertFalse(readerSource.contains("val state = when {\n            aliasRead"))
     }
 
@@ -82,17 +87,35 @@ class QuickPanelHvacContractTest {
 
         assertTrue(panelSource.contains("readHvacState(readContext)"))
         assertTrue(activitySource.contains("HvacPanelStateReader(helper)"))
-        assertTrue(activitySource.contains("AppLog.i(\"QuickPanelHvac\", diagnostic.toLogLine())"))
+        assertTrue(activitySource.contains("AppLog.iAndVerbose(\"QuickPanelHvac\", diagnostic.toLogLine())"))
         assertTrue(activitySource.contains("readHvacState = { context -> quickPanelHvacStateReader.read(context) }"))
         assertFalse(activitySource.contains("            Log.i(\"QuickPanelHvac\","))
+
+        val appLogSource = sourceAt("src/main/java/com/example/voiceapp3/tools/AppLog.kt")
+        assertTrue(appLogSource.contains("fun iAndVerbose(tag: String, m: String)"))
+        assertTrue(appLogSource.contains("enqueueOrWriteLine(\"INFO\", tag, m, null)"))
+        assertTrue(appLogSource.contains("enqueueOrWriteVerboseLine(\"INFO\", tag, m)"))
+        assertTrue(appLogSource.contains("writeLegacy(c, line, th)"))
+        assertTrue(appLogSource.contains("LogFiles.append(c, line)"))
+        assertTrue(appLogSource.contains("LogFiles.appendVerbose(c, line)"))
+        assertTrue(appLogSource.contains("flushEarlyVerbose(appCtx)"))
     }
 
     @Test
-    fun clicksDoNotOptimisticallyAssignHvacState() {
+    fun clicksKeepWindshieldIntentPendingUntilReadbackAndNeverMutateConfirmedState() {
         val source = quickPanelSource()
         assertTrue(source.contains("val requested = current != true"))
+        assertTrue(source.contains("requestWindshieldHeat(requested)"))
+        assertTrue(source.contains("pendingWindshieldHeatRequest = request"))
+        assertTrue(source.contains("resolveWindshieldPendingFromReadback(snapshot)"))
+        assertTrue(source.contains("windshieldHeatDisplayLabel("))
+        assertTrue(source.contains("pending -> PENDING"))
+        assertTrue(source.contains("result=readback_matches_request"))
+        assertTrue(source.contains("result=readback_not_confirmed"))
+        assertTrue(source.contains("note=not_vhal_confirmation"))
         assertTrue(source.contains("val requested = hvacState.recirculationOn != true"))
         assertTrue(source.contains("val next = if (level == null) 1 else (level + 1) % 4"))
+        assertFalse(source.contains("hvacState.windshieldHeatOn = requested"))
         assertFalse(source.contains("airSel = value"))
         assertFalse(source.contains("heatOn[name] = now"))
         assertFalse(source.contains("seatLevel[name] = next"))

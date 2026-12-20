@@ -40,6 +40,7 @@ object AppLog {
     private const val MAX = 16L * 1024 * 1024
     private const val MAX_ARCHIVES = 2
     private const val EARLY_CAP = 512
+    private data class BufferedVerboseLine(val level: String, val tag: String, val message: String)
     private val df = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
     private val lock = Any()
 
@@ -56,6 +57,8 @@ object AppLog {
 
     /** Кольцевой буфер сообщений до init(). */
     private val early = ArrayDeque<String>(EARLY_CAP)
+    /** Отдельная bounded очередь для verbose-tier событий до инициализации файлового sink. */
+    private val earlyVerbose = ArrayDeque<BufferedVerboseLine>(EARLY_CAP)
 
     // ───────────────────── init ─────────────────────
     @JvmStatic fun init(c: Context) {
@@ -102,6 +105,7 @@ object AppLog {
                     val logDir = LogFiles.prepare(appCtx)
                     Log.i(TAG_BASE, "AppLog.daily path=$logDir name=${LogFiles.fileNameFor(System.currentTimeMillis())}")
                 }
+                flushEarlyVerbose(appCtx)
                 Log.i(TAG_BASE, "AppLog.init path=$primaryPath ok=true")
             } catch (t: Throwable) {
                 initErr = t
@@ -181,6 +185,12 @@ object AppLog {
     // ───────────── обычные уровни ─────────────
     // Все методы не требуют Context (используют сохранённый из init).
     @JvmStatic fun i(tag: String, m: String) { Log.i(tag, m); enqueueOrWrite("INFO", tag, m, null) }
+    /** Write one useful event to both the primary AppLog path and the bounded verbose tier. */
+    @JvmStatic fun iAndVerbose(tag: String, m: String) {
+        Log.i(tag, m)
+        enqueueOrWriteLine("INFO", tag, m, null)
+        enqueueOrWriteVerboseLine("INFO", tag, m)
+    }
     @JvmStatic fun w(tag: String, m: String, th: Throwable? = null) { Log.w(tag, m, th); enqueueOrWrite("WARN", tag, m, th) }
     @JvmStatic fun e(tag: String, m: String, th: Throwable? = null) {
         Log.e(tag, m, th)
@@ -257,6 +267,17 @@ object AppLog {
         return writeRaw(lvl, tag, msg, th)
     }
 
+    private fun enqueueOrWriteVerboseLine(lvl: String, tag: String, msg: String): LogFiles.Result {
+        if (!inited) synchronized(lock) {
+            if (!inited) {
+                earlyVerbose.addLast(BufferedVerboseLine(lvl, tag, msg))
+                while (earlyVerbose.size > EARLY_CAP) earlyVerbose.removeFirst()
+                return LogFiles.Result.fail("buffered_before_init")
+            }
+        }
+        return writeVerboseRaw(lvl, tag, msg)
+    }
+
     private fun flushEarly() {
         // Вызывается из synchronized(lock), уже держим лок.
         var thrown: Throwable? = null
@@ -271,6 +292,13 @@ object AppLog {
         } catch (t: Throwable) { thrown = t }
         try { out.close() } catch (_: Throwable) {}
         if (thrown != null) Log.e(TAG_BASE, "flushEarly: ${thrown.message}")
+    }
+
+    private fun flushEarlyVerbose(context: Context) {
+        val queued = synchronized(lock) { earlyVerbose.toList().also { earlyVerbose.clear() } }
+        queued.forEach { entry ->
+            writeVerboseRaw(entry.level, entry.tag, entry.message, context)
+        }
     }
 
     // ─── iter43 §1.1: лимита скорости на основной журнал БОЛЬШЕ НЕТ ────────────────────────
@@ -379,20 +407,30 @@ object AppLog {
      * ([LogFiles.append]). `false` — строка не попала в датированный sink: её пропустил бюджет,
      * она осталась в буфере до init, либо запись не удалась/не подтверждена.
      */
+    private fun writeVerboseRaw(
+        lvl: String,
+        tag: String,
+        msg: String,
+        context: Context? = ctx,
+    ): LogFiles.Result {
+        val c = context ?: return LogFiles.Result.fail("no_context")
+        val line = formatLine(lvl, tag, msg, null)
+        val result = runCatching { LogFiles.appendVerbose(c, line) }
+            .getOrElse { error -> LogFiles.Result.fail("io:" + error.javaClass.simpleName) }
+        if (result.written) {
+            verboseWritten.incrementAndGet()
+        } else {
+            verboseFailed.incrementAndGet()
+            writeFailures.incrementAndGet()
+            announceFailure("verbose", result)
+        }
+        return result
+    }
+
     private fun writeRaw(lvl: String, tag: String, msg: String, th: Throwable?): LogFiles.Result {
         val c = ctx ?: return LogFiles.Result.fail("no_context")
         // §2.4 iter42: низкоуровневые ADB-трассы — в отдельный verbose-tier, мимо основного журнала.
-        if (isVerboseLine(msg)) {
-            val line = formatLine(lvl, tag, msg, null)
-            val r = runCatching { LogFiles.appendVerbose(c, line) }
-                .getOrElse { t -> LogFiles.Result.fail("io:" + t.javaClass.simpleName) }
-            if (r.written) verboseWritten.incrementAndGet() else {
-                verboseFailed.incrementAndGet()
-                writeFailures.incrementAndGet()
-                announceFailure("verbose", r)
-            }
-            return r
-        }
+        if (isVerboseLine(msg)) return writeVerboseRaw(lvl, tag, msg, c)
 
         val line = formatLine(lvl, tag, msg, null)
         val lineBytes = line.toByteArray(Charsets.UTF_8).size

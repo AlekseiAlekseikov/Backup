@@ -61,7 +61,7 @@ class MainActivity : AppCompatActivity() {
             quickPanelVehiclePropertyHelper = null
         }
         HvacPanelStateReader(helper) { diagnostic ->
-            AppLog.i("QuickPanelHvac", diagnostic.toLogLine())
+            AppLog.iAndVerbose("QuickPanelHvac", diagnostic.toLogLine())
         }
     }
 

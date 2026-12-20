@@ -70,6 +70,25 @@ class HvacPanelStateReaderTest {
     }
 
     @Test
+    fun pendingIntentLabelStaysSeparateFromConfirmedOrUnknownReadback() {
+        val confirmedOff = HvacPanelState(windshieldHeatOn = false)
+        val pendingOn = confirmedOff.windshieldHeatDisplayLabel(pendingRequestedOn = true)
+
+        assertTrue(pendingOn.contains("ожидает подтверждения"))
+        assertTrue(pendingOn.contains("запрос: вкл."))
+        assertTrue(pendingOn.contains("readback: выкл."))
+        assertFalse(pendingOn.contains("readback: вкл."))
+        assertEquals(false, confirmedOff.windshieldHeatOn)
+
+        val unavailable = HvacPanelState(
+            windshieldHeatReadbackReason = "enable_get_failed_IllegalStateException",
+        ).windshieldHeatDisplayLabel(pendingRequestedOn = true)
+        assertTrue(unavailable.contains("ожидает подтверждения"))
+        assertTrue(unavailable.contains("readback: нет данных (VHAL недоступен)"))
+        assertEquals("вкл.", HvacPanelState(windshieldHeatOn = true).windshieldHeatDisplayLabel(null))
+    }
+
+    @Test
     fun aospDirectionReadbackWinsAndCompositeWindshieldModeIsDecoded() {
         val props = FakeProperties().apply {
             ints[ids.fanDirection to 117] = 6
@@ -242,7 +261,7 @@ class HvacPanelStateReaderTest {
     }
 
     @Test
-    fun sampleAgeAtLimitIsUsableButOneMillisecondOverIsNot() {
+    fun monotonicReadbackTimestampAgeHasNoGenericExpiryThreshold() {
         fun readback(ageMillis: Long) = HvacIntReadback(
             rawValue = 1,
             sampleTimestampNanos = 1_000_000_000L,
@@ -252,12 +271,15 @@ class HvacPanelStateReaderTest {
             valueType = "Integer",
         )
 
-        assertTrue(readback(HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS).isUsableForArea(0))
-        assertFalse(readback(HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS + 1L).isUsableForArea(0))
+        assertTrue(readback(30_000L).isUsableForArea(0))
+        assertTrue(readback(30_001L).isUsableForArea(0))
+        // Supplied device capture included otherwise-valid samples older than 20 million ms.
+        assertTrue(readback(20_700_000L).isUsableForArea(0))
+        assertFalse(readback(20_700_000L).copy(readTimestampNanos = 999_999_999L).isUsableForArea(0))
     }
 
     @Test
-    fun staleOnReadbacksBecomeUnknownAndAreLoggedWhileFreshOffWins() {
+    fun oldOnSamplesRemainUsableAndConflictingValuesStayUnknown() {
         val props = FakeProperties()
         val sampleNanos = 10_000_000_000L
         fun intReadback(raw: Int, ageMillis: Long) = HvacIntReadback(
@@ -268,15 +290,13 @@ class HvacPanelStateReaderTest {
             areaId = 0,
             valueType = "Integer",
         )
-        props.intReadbacks[ids.glassHeatEnable to 0] =
-            intReadback(1, HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS)
-        props.intReadbacks[ids.glassHeatScene to 0] =
-            intReadback(1, HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS)
+        props.intReadbacks[ids.glassHeatEnable to 0] = intReadback(1, 20_364_590L)
+        props.intReadbacks[ids.glassHeatScene to 0] = intReadback(1, 1_750_201L)
         props.booleanReadbacks[Ex2Vehicle.WINDSHIELD_HEAT to Ex2Vehicle.HVAC_AREA] =
             HvacBooleanReadback(
                 rawValue = true,
                 sampleTimestampNanos = sampleNanos,
-                readTimestampNanos = sampleNanos + (HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS + 1L) * 1_000_000L,
+                readTimestampNanos = sampleNanos + 20_364_591L * 1_000_000L,
                 status = 0,
                 areaId = Ex2Vehicle.HVAC_AREA,
                 valueType = "Boolean",
@@ -291,33 +311,37 @@ class HvacPanelStateReaderTest {
             elapsedRealtimeMillis = 1_000L,
         )
 
-        val atBoundary = reader.read(context)
-        assertEquals(true, atBoundary.windshieldHeatOn)
+        val oldOn = reader.read(context)
+        assertEquals(true, oldOn.windshieldHeatOn)
+        assertEquals("вкл.", oldOn.windshieldHeatLabel())
+        assertEquals(1, diagnostics.size)
+        assertEquals("valid", diagnostics.last().enable.readbackReason)
+        assertEquals("valid", diagnostics.last().scene.readbackReason)
+        assertEquals("observed_probe_only", diagnostics.last().aliasCandidate.readbackReason)
+        assertTrue(diagnostics.last().toLogLine().contains("sample_age_policy=diagnostic_only"))
+        assertTrue(diagnostics.last().toLogLine().contains("enable_age_ms=20364590"))
+
+        // Age-only drift does not invent an expiry transition or produce poll noise.
+        props.intReadbacks[ids.glassHeatEnable to 0] = intReadback(1, 20_395_231L)
+        props.intReadbacks[ids.glassHeatScene to 0] = intReadback(1, 1_780_845L)
+        val stillOn = reader.read(context.copy(trigger = "poll", pollSequence = 2, elapsedRealtimeMillis = 1_500L))
+        assertEquals(true, stillOn.windshieldHeatOn)
         assertEquals(1, diagnostics.size)
 
-        // The same ON sample becomes unknown once its age crosses the conservative UI limit.
-        props.intReadbacks[ids.glassHeatEnable to 0] =
-            intReadback(1, HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS + 1L)
-        props.intReadbacks[ids.glassHeatScene to 0] =
-            intReadback(1, HVAC_GLASS_HEAT_MAX_SAMPLE_AGE_MS + 1L)
-        val stale = reader.read(context.copy(trigger = "poll", pollSequence = 2, elapsedRealtimeMillis = 1_500L))
-        assertNull(stale.windshieldHeatOn)
-        assertEquals("нет данных (устарело)", stale.windshieldHeatLabel())
-        assertEquals("stale_sample_age", diagnostics.last().enable.readbackReason)
-        assertEquals("stale_sample_age", diagnostics.last().scene.readbackReason)
-        assertEquals("stale_sample_age_probe_only", diagnostics.last().aliasCandidate.readbackReason)
-        assertEquals("enable_stale_sample_age+scene_stale_sample_age", diagnostics.last().reason)
-        assertEquals(2, diagnostics.size) // freshness change is emitted before the 30s heartbeat
-        assertTrue(diagnostics.last().toLogLine().contains("freshness_max_age_ms=30000"))
-        assertTrue(diagnostics.last().toLogLine().contains("decoded=unknown"))
-
-        // A fresh OFF value remains authoritative over an old ON from the other property.
+        // A newer/younger OFF candidate does not silently overrule a conflicting valid ON.
         props.intReadbacks[ids.glassHeatScene to 0] = intReadback(4, 10L)
-        val freshOff = reader.read(context.copy(trigger = "poll", pollSequence = 3, elapsedRealtimeMillis = 2_000L))
-        assertEquals(false, freshOff.windshieldHeatOn)
-        assertEquals("выкл.", freshOff.windshieldHeatLabel())
-        assertEquals("stale_sample_age", diagnostics.last().enable.readbackReason)
-        assertEquals("scene_only", diagnostics.last().reason)
+        val conflict = reader.read(context.copy(trigger = "poll", pollSequence = 3, elapsedRealtimeMillis = 2_000L))
+        assertNull(conflict.windshieldHeatOn)
+        assertEquals("нет данных (конфликт источников)", conflict.windshieldHeatLabel())
+        assertEquals("conflicting_readbacks", diagnostics.last().reason)
+        assertTrue(diagnostics.last().toLogLine().contains("decoded=unknown reason=conflicting_readbacks"))
+
+        // When both valid properties report OFF, old sample age still does not become OFF/unknown policy.
+        props.intReadbacks[ids.glassHeatEnable to 0] = intReadback(0, 20_500_000L)
+        props.intReadbacks[ids.glassHeatScene to 0] = intReadback(4, 20_499_999L)
+        val oldOff = reader.read(context.copy(trigger = "poll", pollSequence = 4, elapsedRealtimeMillis = 2_500L))
+        assertEquals(false, oldOff.windshieldHeatOn)
+        assertEquals("выкл.", oldOff.windshieldHeatLabel())
     }
 
     @Test
@@ -447,7 +471,7 @@ class HvacPanelStateReaderTest {
     }
 
     @Test
-    fun postActionReadbackIsLoggedEvenWhenTheVhalEvidenceDidNotChange() {
+    fun unchangedPostActionDoesNotDuplicateBoundedReadbackDiagnostics() {
         val props = FakeProperties().apply {
             ints[ids.glassHeatEnable to 0] = 1
             ints[ids.glassHeatScene to 0] = 1
@@ -465,12 +489,15 @@ class HvacPanelStateReaderTest {
 
         assertEquals(true, reader.read(context).windshieldHeatOn)
         reader.read(context.copy(trigger = "poll", pollSequence = 2, elapsedRealtimeMillis = 1_500L))
+        reader.read(context.copy(trigger = "post_action", pollSequence = 3, elapsedRealtimeMillis = 2_000L))
         assertEquals(1, diagnostics.size)
 
-        reader.read(context.copy(trigger = "post_action", pollSequence = 3, elapsedRealtimeMillis = 2_000L))
+        // A post-action readback still emits immediately when it contains a meaningful state change.
+        props.ints[ids.glassHeatScene to 0] = 4
+        assertNull(reader.read(context.copy(trigger = "post_action", pollSequence = 4, elapsedRealtimeMillis = 2_500L)).windshieldHeatOn)
         assertEquals(2, diagnostics.size)
         assertTrue(diagnostics.last().toLogLine().contains("trigger=post_action"))
-        assertEquals("sources_agree", diagnostics.last().reason)
+        assertEquals("conflicting_readbacks", diagnostics.last().reason)
     }
 
     @Test
