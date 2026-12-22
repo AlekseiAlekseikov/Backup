@@ -33,6 +33,13 @@ class Iter50Stand {
         printf 'ME=%s' "${'$'}(basename "${'$'}0")" >> "${'$'}ARGV_LOG"
         for a in ${'$'}@; do printf ' <%s>' "${'$'}a" >> "${'$'}ARGV_LOG"; done
         printf '\n' >> "${'$'}ARGV_LOG"
+        # The production script probes comment-match availability with this read-only help call.
+        # Model it explicitly; otherwise the fake exits through its command parser and every
+        # test incorrectly sees comment support as unavailable.
+        if [ "${'$'}{1:-}" = "-m" ] && [ "${'$'}{2:-}" = "comment" ] && [ "${'$'}{3:-}" = "-h" ]; then
+          [ -f "${'$'}STATE/no_comment.${'$'}(basename "${'$'}0")" ] && exit 2
+          echo "comment match help"; exit 0
+        fi
         for a in ${'$'}@; do
           case "${'$'}a" in
             *" "*|*"	"*) echo "GLUED_ARGV:<${'$'}a>" >&2; exit 90 ;;
@@ -91,13 +98,25 @@ class Iter50Stand {
               fi ;;
           -A|-I) if [ "${'$'}chain" != "POSTROUTING" ]; then grep -qx "${'$'}chain" "${'$'}CHAINS" || { echo "No chain" >&2; exit 1; }; fi
                  if [ -f "${'$'}STATE/fail_add.${'$'}(basename "${'$'}0")" ]; then echo "Resource temporarily unavailable" >&2; exit 4; fi
+                 # rc=0 is not application proof: allow tests to model a successful return with
+                 # an absent/mismatched final readback.
+                 [ -f "${'$'}STATE/no_apply.${'$'}(basename "${'$'}0")" ] && exit 0
                  # iter55 §6.1: ядро без `-m comment` — отказ ровно на этом матче.
                  case " ${'$'}rest " in *" -m comment "*) [ -f "${'$'}STATE/no_comment.${'$'}(basename "${'$'}0")" ] && { echo "No chain/target/match by that name." >&2; exit 2; } ;; esac
                  echo "${'$'}chain ${'$'}rest" >> "${'$'}RULES" ;;
           -D) [ -f "${'$'}STATE/fail_del.${'$'}(basename "${'$'}0")" ] && { echo "Bad rule (does a matching rule exist in that chain?)." >&2; exit 1; }
               line="${'$'}chain ${'$'}rest"
-              grep -qxF -- "${'$'}line" "${'$'}RULES" || { echo "Bad rule (does a matching rule exist in that chain?)." >&2; exit 1; }
-              awk -v l="${'$'}line" 'BEGIN{d=0} { if(!d && ${'$'}0==l){d=1; next} print }' "${'$'}RULES" > "${'$'}RULES.t"
+              # iptables -S quotes the comment argument even when the argv used to add/delete
+              # the rule contains an unquoted token. Compare the fake table in that canonical
+              # form so the harness models real -S/-D behavior for quoted ownership markers.
+              want=${'$'}(printf '%s\n' "${'$'}line" | sed -E 's/--comment "([^"]*)"/--comment \1/g')
+              : > "${'$'}RULES.t"; deleted=0
+              while IFS= read -r existing; do
+                normalized=${'$'}(printf '%s\n' "${'$'}existing" | sed -E 's/--comment "([^"]*)"/--comment \1/g')
+                if [ "${'$'}deleted" = "0" ] && [ "${'$'}normalized" = "${'$'}want" ]; then deleted=1; continue; fi
+                printf '%s\n' "${'$'}existing" >> "${'$'}RULES.t"
+              done < "${'$'}RULES"
+              if [ "${'$'}deleted" != "1" ]; then rm -f "${'$'}RULES.t"; echo "Bad rule (does a matching rule exist in that chain?)." >&2; exit 1; fi
               mv "${'$'}RULES.t" "${'$'}RULES" ;;
           -C) line="${'$'}chain ${'$'}rest"; grep -qxF -- "${'$'}line" "${'$'}RULES" ;;
           *) exit 1 ;;
@@ -248,6 +267,9 @@ class Iter50Stand {
 
     /** Смоделировать отказ добавления правила (`-A`). */
     fun failAdd(family: String) { File(stateDir, "fail_add.$family").writeText("1") }
+
+    /** Simulate an iptables command that returns rc=0 but does not change the table. */
+    fun noApply(family: String) { File(stateDir, "no_apply.$family").writeText("1") }
 
     /** Смоделировать отказ удаления правила (`-D`). */
     fun failDelete(family: String) { File(stateDir, "fail_del.$family").writeText("1") }

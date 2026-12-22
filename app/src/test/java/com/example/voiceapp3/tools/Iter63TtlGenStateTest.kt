@@ -39,10 +39,38 @@ class Iter63TtlGenStateTest {
                 *" "*|*"	"*) echo "GLUED:<${'$'}a>" >&2; exit 90 ;;
               esac
             done
-            case "${'$'}1" in
-              -S) echo "-P POSTROUTING ACCEPT"; [ -s "$table" ] && sed "s/^/-A POSTROUTING /" "$table" ;;
-              -A) echo "${'$'}3" >> "$table" ;;
-              -N) : ;;
+            op=
+            chain=
+            while [ "${'$'}#" -gt 0 ]; do
+              case "${'$'}1" in
+                -S|-A|-N|-D|-F|-X)
+                  op="${'$'}1"; shift; chain="${'$'}{1:-}"
+                  [ "${'$'}#" -gt 0 ] && shift
+                  break ;;
+                *) shift ;;
+              esac
+            done
+            case "${'$'}op" in
+              -S)
+                case "${'$'}chain" in
+                  POSTROUTING)
+                    echo "-P POSTROUTING ACCEPT"
+                    grep '^POSTROUTING ' "$table" 2>/dev/null | sed 's/^/-A /' ;;
+                  "")
+                    echo "-P POSTROUTING ACCEPT"
+                    if [ -f "$state/chains" ]; then
+                      while IFS= read -r c; do [ -n "${'$'}c" ] && echo "-N ${'$'}c"; done < "$state/chains"
+                    fi
+                    [ -s "$table" ] && sed 's/^/-A /' "$table" ;;
+                  *)
+                    grep -qxF -- "${'$'}chain" "$state/chains" 2>/dev/null || exit 1
+                    echo "-N ${'$'}chain"
+                    grep "^${'$'}chain " "$table" 2>/dev/null | sed 's/^/-A /' ;;
+                esac ;;
+              -N)
+                grep -qxF -- "${'$'}chain" "$state/chains" 2>/dev/null && exit 1
+                printf '%s\n' "${'$'}chain" >> "$state/chains" ;;
+              -A) printf '%s %s\n' "${'$'}chain" "${'$'}*" >> "$table" ;;
               -X|-F|-D) : ;;
             esac
             exit 0
@@ -59,6 +87,7 @@ class Iter63TtlGenStateTest {
         pb.environment()["PATH"] = bin.absolutePath + ":" + (System.getenv("PATH") ?: "/usr/bin:/bin")
         pb.environment()["VAPP_STATE"] = state.absolutePath
         pb.environment()["VAPP_GEN_FILE"] = genFile.absolutePath
+        pb.environment()["VAPP_TTL_STATE"] = File(state, "ttlstate").apply { mkdirs() }.absolutePath
         val p = pb.start()
         val out = p.inputStream.bufferedReader().readText()
         p.waitFor(120, TimeUnit.SECONDS)

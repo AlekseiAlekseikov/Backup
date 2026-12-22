@@ -42,8 +42,9 @@ class Iter50TtlArgvTest {
         assertEquals(0, rcOff)
         assertFalse("OFF не получил склеенный argv: $outOff", outOff.contains("GLUED_ARGV"))
         assertTrue(
-            "удаление выполнено, а не «отказано»: $outOff",
-            outOff.contains("TTL_DEL family=v4 spec=\"-o wlan0 -j VAPP_TTL\" rc=0")
+            "owned jump and rule removal are separately confirmed: $outOff",
+            outOff.contains("TTL_DEL family=v4 jump=owned rc=0") &&
+                outOff.contains("TTL_DEL family=v4 rule=owned rc=0 basis=ours")
         )
         assertTrue("OFF подтверждён", outOff.contains("result=OK"))
         assertEquals("наши правила сняты", emptyList<String>(), st.rules("iptables"))
@@ -52,8 +53,9 @@ class Iter50TtlArgvTest {
         val del = st.argv().firstOrNull { it.contains("<-D>") }
         assertTrue("вызов -D был", del != null)
         assertTrue(
-            "argv раздельные: <-o> <wlan0> <-j> <VAPP_TTL>, получено: $del",
-            del!!.contains("<-D> <POSTROUTING> <-o> <wlan0> <-j> <VAPP_TTL>")
+            "argv keeps interface, marker, and target as separate arguments: $del",
+            del!!.contains("<-D> <POSTROUTING> <-o> <wlan0> <-m> <comment> <--comment> " +
+                "<voiceapp3:ttl:default> <-j> <VAPP_TTL>")
         )
     }
 
@@ -68,7 +70,7 @@ class Iter50TtlArgvTest {
             // iter53 §8.1: правило несёт метку владения (comment), иначе владение недоказуемо.
             listOf(
                 "VAPP_TTL -m comment --comment voiceapp3:ttl:default -j TTL --ttl-set 65",
-                "POSTROUTING -o wlan0 -j VAPP_TTL"
+                "POSTROUTING -o wlan0 -m comment --comment voiceapp3:ttl:default -j VAPP_TTL"
             ),
             st.rules("iptables")
         )
@@ -112,7 +114,7 @@ class Iter50TtlArgvTest {
             // iter53 §8.1: правило несёт метку владения (comment), иначе владение недоказуемо.
             listOf(
                 "VAPP_TTL -m comment --comment voiceapp3:ttl:default -j TTL --ttl-set 65",
-                "POSTROUTING -o wlan0 -j VAPP_TTL"
+                "POSTROUTING -o wlan0 -m comment --comment voiceapp3:ttl:default -j VAPP_TTL"
             ),
             st.rules("iptables")
         )
@@ -144,13 +146,16 @@ class Iter50TtlArgvTest {
         // не изменяется вовсе (проверка отказа по сложной спецификации до неё не доходит).
         st.seedRule("iptables", "VAPP_TTL", "-m comment --comment voiceapp3:ttl:default -j TTL --ttl-set 65")
         st.seedRule("iptables", "POSTROUTING", "-o wlan0 -m comment --comment \"a b\" -j VAPP_TTL")
+        val before = st.rules("iptables")
         val (_, out) = st.exec(off(), "off.sh")
-        assertTrue(
-            "сложная спецификация не исполняется: $out",
-            out.contains("rc=refused reason=quoted_spec_needs_owner") ||
-                out.contains("rc=refused reason=spec_outside_our_format")
-        )
-        assertFalse("чужой переход не удалён", st.rules("iptables").none { it.contains("comment") })
+        assertTrue("unproven marked-looking jump blocks cleanup: $out",
+            out.contains("TTL_REF_KEEP family=v4 action=keep reason=ownership_unproven"))
+        assertTrue("OFF is partial, not applied, while the foreign reference remains: $out",
+            out.contains("result=PARTIAL reason=referenced_elsewhere") && !out.contains("result=OK"))
+        assertEquals("the owner rule and quoted foreign jump remain unchanged", before,
+            st.rules("iptables"))
+        assertFalse("the foreign jump is never deleted: ${st.argv()}",
+            st.argv().any { it.contains("<-D> <POSTROUTING>") })
     }
 
     @Test

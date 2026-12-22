@@ -45,18 +45,24 @@ class TtlScriptTest {
     }
 
     @Test
-    fun delAllHasNoWordSplitting() {
+    fun ownedJumpDeletionUsesValidatedArgumentsWithoutDynamicEval() {
         val off = TtlScript.build(false)
-        assertTrue("нужен построчный разбор спецификаций", off.contains("while IFS= read -r spec"))
-        assertTrue("спецификация проходит allowlist parser", off.contains("split_spec"))
-        assertTrue("удаление делегируется argv-safe helper", off.contains("del_jump"))
-        assertTrue("токены явно раскладываются на отдельные argv",
-            off.contains("set -- " + "$" + "spec"))
+        assertTrue("jump specs are read one line at a time", off.contains("while IFS= read -r spec"))
+        assertTrue("only exact marked jumps pass the allowlist parser", off.contains("owned_jump_iface()"))
+        assertTrue("deletion uses the dedicated argv-safe helper", off.contains("del_owned_jump()"))
+        assertTrue("the parsed interface is constrained before argv construction",
+            off.contains("*[!A-Za-z0-9_.:@-]*") && off.contains("[ \"\$1\" = \"-o\" ]"))
+        assertTrue("controlled tokenization disables pathname expansion",
+            off.contains("set -f") && off.contains("IFS=' '") && off.contains("set -- \$_oj_base"))
+        assertTrue("the serialized spec is passed as one quoted helper argument",
+            off.contains("del_owned_jump \"\$tool\" \"\$spec\""))
         val executable = off.lineSequence()
             .filterNot { it.trimStart().startsWith("#") }
             .joinToString("\n")
-        assertFalse("динамический shell eval запрещён",
+        assertFalse("dynamic shell eval is prohibited",
             Regex("(?m)^\\s*eval\\b").containsMatchIn(executable))
+        assertFalse("chain-wide flush/delete commands are prohibited",
+            executable.contains(" -F ") || executable.contains(" -X "))
     }
 
     @Test
@@ -127,13 +133,13 @@ class TtlScriptTest {
         assertTrue("reapply remains verified and is not a collision: $out2",
             out2.contains("VERIFY_V4=OK") && out2.contains("VERIFY_V6=OK") &&
                 !out2.contains("CHAIN_COLLISION"))
-        assertEquals("one v4 chain rule and one jump remain", listOf(
+        assertEquals("one v4 chain rule and one marked uplink jump remain", listOf(
             "VAPP_TTL -m comment --comment voiceapp3:ttl:default -j TTL --ttl-set 65",
-            "POSTROUTING -o wlan0 -j VAPP_TTL"
+            "POSTROUTING -o wlan0 -m comment --comment voiceapp3:ttl:default -j VAPP_TTL"
         ), st.rules("iptables"))
-        assertEquals("one v6 chain rule and one jump remain", listOf(
+        assertEquals("one v6 chain rule and one marked uplink jump remain", listOf(
             "VAPP_TTL -m comment --comment voiceapp3:ttl:default -j HL --hl-set 65",
-            "POSTROUTING -o wlan0 -j VAPP_TTL"
+            "POSTROUTING -o wlan0 -m comment --comment voiceapp3:ttl:default -j VAPP_TTL"
         ), st.rules("ip6tables"))
     }
 

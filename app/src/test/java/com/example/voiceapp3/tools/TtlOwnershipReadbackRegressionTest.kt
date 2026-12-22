@@ -48,12 +48,14 @@ class TtlOwnershipReadbackRegressionTest {
             "iptables", chain,
             "-m comment --comment \"voiceapp3:ttl:$token\" -j TTL --ttl-set 65"
         )
-        st.seedRule("iptables", "POSTROUTING", "-o wlan0 -j $chain")
+        st.seedRule("iptables", "POSTROUTING",
+            "-o wlan0 -m comment --comment voiceapp3:ttl:$token -j $chain")
         st.seedRule(
             "ip6tables", chain,
             "-m comment --comment \"voiceapp3:ttl:$token\" -j HL --hl-set 65"
         )
-        st.seedRule("ip6tables", "POSTROUTING", "-o wlan0 -j $chain")
+        st.seedRule("ip6tables", "POSTROUTING",
+            "-o wlan0 -m comment --comment voiceapp3:ttl:$token -j $chain")
 
         val (rc, out) = st.exec(ownedScript(st, token, chain), "quoted_readback.sh")
 
@@ -86,7 +88,7 @@ class TtlOwnershipReadbackRegressionTest {
             "v4 contains one exact rule and one exact jump after reapply",
             listOf(
                 "$chain -m comment --comment voiceapp3:ttl:$token -j TTL --ttl-set 65",
-                "POSTROUTING -o wlan0 -j $chain"
+                "POSTROUTING -o wlan0 -m comment --comment voiceapp3:ttl:$token -j $chain"
             ),
             st.rules("iptables")
         )
@@ -94,7 +96,7 @@ class TtlOwnershipReadbackRegressionTest {
             "v6 contains one exact rule and one exact jump after reapply",
             listOf(
                 "$chain -m comment --comment voiceapp3:ttl:$token -j HL --hl-set 65",
-                "POSTROUTING -o wlan0 -j $chain"
+                "POSTROUTING -o wlan0 -m comment --comment voiceapp3:ttl:$token -j $chain"
             ),
             st.rules("ip6tables")
         )
@@ -107,6 +109,112 @@ class TtlOwnershipReadbackRegressionTest {
                 !out2.contains("CHAIN_COLLISION"))
         assertEquals("v4 remains idempotent", 2, st.rules("iptables").size)
         assertEquals("v6 remains idempotent", 2, st.rules("ip6tables").size)
+    }
+
+    @Test
+    fun duplicateOwnedRulesAndJumpsAreReducedToOneVerifiedScopedInstance() {
+        val st = stand()
+        val token = "d0b1c2d3"
+        val chain = "VAPP_TTL_$token"
+        for (family in listOf("iptables", "ip6tables")) {
+            val target = if (family == "iptables") "TTL --ttl-set 65" else "HL --hl-set 65"
+            val rule = "-m comment --comment voiceapp3:ttl:$token -j $target"
+            val jump = "-o wlan0 -m comment --comment voiceapp3:ttl:$token -j $chain"
+            repeat(2) {
+                st.seedRule(family, chain, rule)
+                st.seedRule(family, "POSTROUTING", jump)
+            }
+        }
+
+        val (rc, out) = st.exec(ownedScript(st, token, chain), "duplicate_owned_state.sh")
+
+        assertEquals("script completed: $out", 0, rc)
+        assertTrue("duplicate rules are classified as owned before cleanup: $out",
+            out.contains("TTL_OWNERSHIP v4=ours_duplicate v6=ours_duplicate"))
+        assertEquals("both duplicate v4 jumps were removed before one was re-added", 2,
+            out.lineSequence().count { it == "TTL_DEL family=v4 jump=owned rc=0" })
+        assertEquals("both duplicate v6 jumps were removed before one was re-added", 2,
+            out.lineSequence().count { it == "TTL_DEL family=v6 jump=owned rc=0" })
+        assertTrue("final readback confirms exactly one rule and jump per family: $out",
+            out.contains("VERIFY_V4=OK") && out.contains("VERIFY_V6=OK") &&
+                out.contains("rule_count_v4=1") && out.contains("jump_count_v4=1") &&
+                out.contains("expected_jump_count_v4=1") &&
+                out.contains("rule_count_v6=1") && out.contains("jump_count_v6=1") &&
+                out.contains("expected_jump_count_v6=1") && out.contains("SCOPED_OK"))
+        assertEquals("v4 ends with one rule and one marked jump", 2, st.rules("iptables").size)
+        assertEquals("v6 ends with one rule and one marked jump", 2, st.rules("ip6tables").size)
+    }
+
+    @Test
+    fun invalidUplinkIsRejectedBeforeAnyTableMutation() {
+        val st = stand()
+        val sentinel = File(st.dir, "invalid_iface_command_ran")
+        val injected = "wlan0;touch ${sentinel.absolutePath}"
+
+        val (rc, out) = st.exec(
+            TtlScript.build(true), "invalid_uplink.sh", mapOf("UPLINK_IFACE" to injected)
+        )
+
+        assertEquals("script terminates safely: $out", 0, rc)
+        assertTrue("invalid interface has an explicit rejection reason: $out",
+            out.contains("TTL_UPLINK_REJECT reason=invalid_iface") &&
+                out.contains("reason=no_uplink"))
+        assertFalse("uplink text was never executed as shell: ${sentinel.absolutePath}", sentinel.exists())
+        assertFalse("no chain/rule/jump mutation was sent: ${st.argv()}",
+            st.argv().any { it.contains("<-N>") || it.contains("<-A>") || it.contains("<-D>") })
+        assertFalse("invalid uplink cannot yield applied success: $out", out.contains("SCOPED_OK"))
+    }
+
+    @Test
+    fun rcZeroWithoutTableChangeFailsReadbackAndRollsBackOtherFamily() {
+        val st = stand()
+        val token = "c0ffee42"
+        val chain = "VAPP_TTL_$token"
+        st.noApply("iptables")
+
+        val (rc, out) = st.exec(ownedScript(st, token, chain), "rc_zero_mismatched_readback.sh")
+
+        assertEquals("script completed with a factual terminal report: $out", 0, rc)
+        assertTrue("the command returned zero even though its state did not change: $out",
+            out.contains("TTL_ADD family=v4 chain=$chain marker=1 rc=0") &&
+                out.lineSequence().any { it.startsWith("TTL_ADD family=v4 jump ") && it.endsWith("rc=0") })
+        assertTrue("the mismatch triggers rollback, not an applied verdict: $out",
+            out.contains("TTL_ROLLBACK result=proved") &&
+                out.contains("TTL_CHECK:") && out.contains("APPLY_FAILED") &&
+                !out.contains("SCOPED_OK"))
+        assertTrue("final readback proves no v4 rule/jump survived: $out",
+            out.contains("rule_count_v4=0") && out.contains("jump_count_v4=0") &&
+                out.contains("VERIFY_V4=FAIL"))
+        assertTrue("the v6 half is also rolled back to an empty readback: $out",
+            out.contains("VERIFY_V6=FAIL") && out.contains("rule_count_v6=0") &&
+                out.contains("jump_count_v6=0"))
+        assertTrue("no rule or jump survives either family",
+            st.rules("iptables").isEmpty() && st.rules("ip6tables").isEmpty())
+        assertEquals("parser rejects rc=0 without final applied readback", TtlVerify.Verdict.FAILED,
+            TtlVerify.parse(expected = true, out = out, registryChain = chain).verdict)
+    }
+
+    @Test
+    fun partialIpv6ApplyDoesNotLeaveIpv4HalfApplied() {
+        val st = stand()
+        val token = "faceb00c"
+        val chain = "VAPP_TTL_$token"
+        st.failAdd("ip6tables")
+
+        val (rc, out) = st.exec(ownedScript(st, token, chain), "family_partial_rollback.sh")
+
+        assertEquals("script completes with a final readback report: $out", 0, rc)
+        assertTrue("IPv6 add failure is recorded per family: $out",
+            out.contains("TTL_ADD family=v6 chain=$chain marker=1 rc=4"))
+        assertTrue("partial apply triggers a verified rollback: $out",
+            out.contains("TTL_ROLLBACK result=proved") && out.contains("APPLY_FAILED") &&
+                !out.contains("SCOPED_OK"))
+        assertTrue("neither family is left with a rule or jump: $out",
+            out.contains("VERIFY_V4=FAIL") && out.contains("VERIFY_V6=FAIL") &&
+                out.contains("rule_count_v4=0") && out.contains("jump_count_v4=0") &&
+                out.contains("rule_count_v6=0") && out.contains("jump_count_v6=0"))
+        assertTrue("both tables are empty after rollback",
+            st.rules("iptables").isEmpty() && st.rules("ip6tables").isEmpty())
     }
 
     @Test
@@ -261,13 +369,13 @@ class TtlOwnershipReadbackRegressionTest {
             foreignRule4,
             foreignJump4,
             "$chain -m comment --comment voiceapp3:ttl:$token -j TTL --ttl-set 65",
-            "POSTROUTING -o $uplink -j $chain"
+            "POSTROUTING -o $uplink -m comment --comment voiceapp3:ttl:$token -j $chain"
         )
         val expected6 = listOf(
             foreignRule6,
             foreignJump6,
             "$chain -m comment --comment voiceapp3:ttl:$token -j HL --hl-set 65",
-            "POSTROUTING -o $uplink -j $chain"
+            "POSTROUTING -o $uplink -m comment --comment voiceapp3:ttl:$token -j $chain"
         )
         assertEquals("v4 ends with exactly one own rule/jump plus untouched foreign state",
             expected4, st.rules("iptables"))
@@ -276,9 +384,11 @@ class TtlOwnershipReadbackRegressionTest {
         assertForeignStateUnchanged()
 
         val expectedJump4Call =
-            "ME=iptables <-w> <5> <-t> <mangle> <-A> <POSTROUTING> <-o> <$uplink> <-j> <$chain>"
+            "ME=iptables <-w> <5> <-t> <mangle> <-A> <POSTROUTING> <-o> <$uplink> <-m> <comment> " +
+                "<--comment> <voiceapp3:ttl:$token> <-j> <$chain>"
         val expectedJump6Call =
-            "ME=ip6tables <-w> <5> <-t> <mangle> <-A> <POSTROUTING> <-o> <$uplink> <-j> <$chain>"
+            "ME=ip6tables <-w> <5> <-t> <mangle> <-A> <POSTROUTING> <-o> <$uplink> <-m> <comment> " +
+                "<--comment> <voiceapp3:ttl:$token> <-j> <$chain>"
         val firstTrace = st.argv()
         assertEquals("first v4 jump add uses separate argv and the selected uplink", 1,
             firstTrace.count { it == expectedJump4Call })
@@ -308,7 +418,8 @@ class TtlOwnershipReadbackRegressionTest {
             "iptables", chain,
             "-m comment --comment \"voiceapp3:ttl:$token\" -j TTL --ttl-set 64"
         )
-        st.seedRule("iptables", "POSTROUTING", "-o wlan0 -j $chain")
+        st.seedRule("iptables", "POSTROUTING",
+            "-o wlan0 -m comment --comment voiceapp3:ttl:$token -j $chain")
         val before4 = st.rules("iptables")
         val before6 = st.rules("ip6tables")
 
@@ -338,7 +449,8 @@ class TtlOwnershipReadbackRegressionTest {
             "ip6tables", chain,
             "-m comment --comment \"voiceapp3:ttl:$token\" -j HL --hl-set 65"
         )
-        st.seedRule("ip6tables", "POSTROUTING", "-o wlan0 -j $chain")
+        st.seedRule("ip6tables", "POSTROUTING",
+            "-o wlan0 -m comment --comment voiceapp3:ttl:$token -j $chain")
         seedCreationMarker(st, token, chain, "v4=created\nv6=created\n")
 
         val (rc, out) = st.exec(ownedScript(st, token, chain), "empty_owned_recovery.sh")
@@ -347,7 +459,8 @@ class TtlOwnershipReadbackRegressionTest {
         assertTrue("creation marker proves the empty v4 chain: $out",
             out.contains("TTL_OWNERSHIP v4=empty_owned v6=ours"))
         assertTrue("empty chain is reused only after reference checks: $out",
-            out.contains("family=v4 state=empty_owned action=reuse basis=device_creation_marker"))
+            out.contains("TTL_ADD family=v4 chain=$chain action=reuse " +
+                "reason=verified_empty_chain_creation_marker state=empty_owned"))
         assertFalse("the owned v6 family is no longer blocked by the v4 empty chain: $out",
             out.contains("reason=family_not_owned"))
         assertTrue("both families pass factual readback: $out",
@@ -356,7 +469,7 @@ class TtlOwnershipReadbackRegressionTest {
         assertEquals("v4 gets exactly one marked TTL rule and one uplink jump",
             listOf(
                 "$chain -m comment --comment voiceapp3:ttl:$token -j TTL --ttl-set 65",
-                "POSTROUTING -o wlan0 -j $chain"
+                "POSTROUTING -o wlan0 -m comment --comment voiceapp3:ttl:$token -j $chain"
             ), st.rules("iptables"))
         assertEquals("v6 remains idempotent with one rule and one jump", 2, st.rules("ip6tables").size)
         assertFalse("recovery does not flush or delete even the proven empty chain: ${st.argv()}",
@@ -369,7 +482,7 @@ class TtlOwnershipReadbackRegressionTest {
     }
 
     @Test
-    fun matchingCreationMarkerAllowsOffToRemoveAnEmptyOwnedChain() {
+    fun offRetainsProvenEmptyChainWithoutChainWideMutation() {
         val st = stand()
         val token = "e9f8a568"
         val chain = "VAPP_TTL_$token"
@@ -379,15 +492,19 @@ class TtlOwnershipReadbackRegressionTest {
         val (rc, out) = st.exec(ownedScript(st, token, chain, enable = false), "empty_owned_off.sh")
 
         assertEquals("script completed: $out", 0, rc)
-        assertTrue("OFF confirms the empty owned chain is gone: $out",
-            out.contains("TTL_OWN family=v4 state=absent") &&
-                out.contains("TTL_OFF own_v4=0 own_v6=0") && out.contains("result=OK"))
-        assertFalse("owned empty chain was removed",
+        assertTrue("OFF confirms the empty owned chain and its readback: $out",
+            out.contains("TTL_OWN family=v4 state=empty_owned action=keep_empty") &&
+                out.contains("VERIFY_V4=OFF_OK") && out.contains("TTL_OFF own_v4=0 own_v6=0") &&
+                out.contains("result=OK"))
+        assertTrue("the proven empty chain remains in place",
             File(st.dir, "state/chains.iptables").readLines().contains(chain))
-        assertFalse("empty chain was not left in the rules table",
+        assertFalse("no rule remains in the empty chain",
             st.rules("iptables").any { it.startsWith("$chain ") })
-        assertFalse("last family proof is cleared after removal",
+        assertTrue("the durable family marker remains available for restart ownership",
             File(st.dir, "state/ttlstate/voiceapp3_ttl_own_$token").exists())
+        assertFalse("OFF never flushes or deletes even a proven empty chain: ${st.argv()}",
+            st.argv().any { it.contains("<$chain>") &&
+                (it.contains("<-F>") || it.contains("<-X>")) })
         assertEquals("OFF parser requires the same confirmed readback", TtlVerify.Verdict.OK,
             TtlVerify.parse(expected = false, out = out, registryChain = chain).verdict)
     }
@@ -429,7 +546,8 @@ class TtlOwnershipReadbackRegressionTest {
             "ip6tables", chain,
             "-m comment --comment \"voiceapp3:ttl:$token\" -j HL --hl-set 65"
         )
-        st.seedRule("ip6tables", "POSTROUTING", "-o wlan0 -j $chain")
+        st.seedRule("ip6tables", "POSTROUTING",
+            "-o wlan0 -m comment --comment voiceapp3:ttl:$token -j $chain")
         // The marker proves only v6 creation, not v4 creation.
         seedCreationMarker(st, token, chain, "v6=created\n")
         val before4 = st.rules("iptables")
@@ -479,10 +597,12 @@ class TtlOwnershipReadbackRegressionTest {
         val chain = "VAPP_TTL_$token"
         st.seedRule("iptables", chain,
             "-m comment --comment \"voiceapp3:ttl:$token\" -j TTL --ttl-set 65")
-        st.seedRule("iptables", "POSTROUTING", "-o wlan0 -j $chain")
+        st.seedRule("iptables", "POSTROUTING",
+            "-o wlan0 -m comment --comment voiceapp3:ttl:$token -j $chain")
         st.seedRule("ip6tables", chain,
             "-m comment --comment \"voiceapp3:ttl:$token\" -j HL --hl-set 64")
-        st.seedRule("ip6tables", "POSTROUTING", "-o wlan0 -j $chain")
+        st.seedRule("ip6tables", "POSTROUTING",
+            "-o wlan0 -m comment --comment voiceapp3:ttl:$token -j $chain")
         val before4 = st.rules("iptables")
         val before6 = st.rules("ip6tables")
 

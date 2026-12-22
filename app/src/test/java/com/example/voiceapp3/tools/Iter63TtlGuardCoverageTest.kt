@@ -1,21 +1,16 @@
 package com.example.voiceapp3.tools
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * iter63 §P1-2 — guard поколения стоит у КАЖДОЙ мутации, включая ветви внутри функций.
+ * iter63 generation-guard coverage for the actual production script.
  *
- * Аудит iter62 назвал 9 точек `_gen_ok` в линейном тексте скрипта, но мутации спрятаны и в
- * функциях: `drop_family` (удаление переходов через `del_jump`, `-F`, `-X`) и
- * `legacy_chain_report`. Guard в точках ВЫЗОВА их не закрывает: `drop_family` вызывается из
- * нескольких ветвей, и достаточно одной ветви без guard, чтобы поздний скрипт снял наши правила
- * после смены поколения.
- *
- * Тест разбирает ФАКТИЧЕСКИЙ текст production-скрипта ([TtlScript.build]) и требует: перед каждой
- * строкой, меняющей таблицу (`-A`, `-D`, `-F`, `-X`, `-N` для iptables/ip6tables), в пределах
- * трёх предыдущих строк есть `_gen_ok`. Ничего не «ищется по подстроке отчёта» — проверяется
- * тот текст, который уходит на устройство.
+ * Direct `-N`/`-A` mutations must have a nearby generation guard. Owned jump/rule deletion is
+ * routed through dedicated helpers, so those helpers are checked for an in-function guard and
+ * exact ownership parsing. Chain-wide flush/delete operations are prohibited by the TTL safety
+ * contract and are not treated as a valid rollback mechanism.
  */
 class Iter63TtlGuardCoverageTest {
 
@@ -48,16 +43,35 @@ class Iter63TtlGuardCoverageTest {
     }
 
     @Test
-    fun guardInsideDropFamilyAndDelJump() {
-        // Функции: `del_jump` (удаление перехода) и `-F`/`-X` в `drop_family`.
-        val delJump = script.substringAfter("del_jump() {").substringBefore("\n}")
-        assertTrue("в del_jump нет guard: $delJump", delJump.contains("_gen_ok"))
+    fun deletionHelpersAreGuardedAndNoChainWideMutationExists() {
+        val delJump = script.substringAfter("del_owned_jump() {").substringBefore("\n}")
+        assertTrue("owned jump deletion checks generation inside the helper: $delJump",
+            delJump.contains("_gen_ok || exit 90"))
+        assertTrue("jump deletion first requires exact ownership proof: $delJump",
+            delJump.contains("owned_jump_iface"))
+
+        val delRule = script.substringAfter("del_owned_rule() {").substringBefore("\n}")
+        assertTrue("owned rule deletion checks generation inside the mutation loop: $delRule",
+            delRule.contains("_gen_ok || exit 90"))
+        assertTrue("rule deletion is limited to the exact owned rule helper: $delRule",
+            delRule.contains("-D \"\$OUR\""))
+
         val dropFamily = script.substringAfter("drop_family() {").substringBefore("\nCS_V4=")
-        assertTrue("в drop_family нет guard перед -F/-X", dropFamily.contains("_gen_ok"))
-        // legacy_chain_report мутирует только через drop_family — проверяем, что вызов защищён
-        val legacy = script.substringAfter("legacy_chain_report() {").substringBefore("\nchain_state()")
-        assertTrue("в legacy_chain_report нет guard перед вызовом drop_family",
-            legacy.contains("_gen_ok") || legacy.contains("del_jump"))
+        assertTrue("cleanup delegates to exact owned-jump deletion", dropFamily.contains("del_owned_jump"))
+        assertTrue("cleanup delegates to exact owned-rule deletion", dropFamily.contains("del_owned_rule"))
+        assertFalse("cleanup never flushes or deletes a chain",
+            dropFamily.contains(" -F ") || dropFamily.contains(" -X "))
+
+        val legacy = script.substringAfter("legacy_chain_report() {").substringBefore("\nreport_foreign_family()")
+        assertFalse("legacy reporting never calls a mutation helper",
+            legacy.contains("drop_family") || legacy.contains("del_owned_jump") ||
+                legacy.contains("del_owned_rule"))
+
+        val executable = script.lineSequence()
+            .filterNot { it.trimStart().startsWith("#") }
+            .joinToString("\n")
+        assertFalse("production TTL script contains no chain-wide flush/delete argv",
+            executable.contains(" -F ") || executable.contains(" -X "))
     }
 
     @Test
