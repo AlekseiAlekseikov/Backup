@@ -11,9 +11,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
-import android.util.Log
 import android.view.Surface
 import android.view.WindowManager
+import com.example.voiceapp3.tools.CarplayAppTelemetry
 import com.njda.carplay.exfeature.IExFeatureManager
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -141,7 +141,7 @@ class CarplaySurfaceHost(
             if (activeRpc === this) {
                 timedOut = true
                 val elapsed = SystemClock.elapsedRealtime() - startedAtMs
-                Log.w(
+                CarplayAppTelemetry.w(
                     TAG,
                     "CARPLAY_TIMEOUT phase=$phase call_id=$id session_id=$sessionId connection_id=$connectionId " +
                         "elapsed_ms=$elapsed threshold_ms=${CarplayContract.RPC_TIMEOUT_MS} " +
@@ -156,7 +156,7 @@ class CarplaySurfaceHost(
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             runOnHost("service_connected") {
                 if (!bindingWanted || !bindingActive) {
-                    Log.i(TAG, "CARPLAY_CONNECT state=ignored reason=stale_connected_callback")
+                    CarplayAppTelemetry.i(TAG, "CARPLAY_CONNECT state=ignored reason=stale_connected_callback")
                     unbindServiceOnly("stale_connected_callback")
                     return@runOnHost
                 }
@@ -178,7 +178,7 @@ class CarplaySurfaceHost(
                 reconnectAttempt = 0
                 serviceDisconnectedAtMs = 0L
                 if (hostError?.let(CONNECTION_ERRORS::contains) == true) hostError = null
-                Log.i(
+                CarplayAppTelemetry.i(
                     TAG,
                     "CARPLAY_CONNECT state=connected session_id=$activeSessionId " +
                         "connection_id=$serviceGeneration reason=binder_connected elapsed_ms=$bindElapsedMs " +
@@ -195,14 +195,14 @@ class CarplaySurfaceHost(
             // the framework never delivers the second callback.
             runOnHost("service_disconnected") {
                 if (!bindingWanted || !bindingActive) {
-                    Log.i(TAG, "CARPLAY_DISCONNECT reason=stale_callback state=ignored")
+                    CarplayAppTelemetry.i(TAG, "CARPLAY_DISCONNECT reason=stale_callback state=ignored")
                     return@runOnHost
                 }
                 val hadService = service != null
                 service = null
                 serviceDisconnectedAtMs = SystemClock.elapsedRealtime()
                 if (hadService) {
-                    Log.w(
+                    CarplayAppTelemetry.w(
                         TAG,
                         "CARPLAY_DISCONNECT reason=binder_disconnected session_id=$activeSessionId " +
                             "connection_id=$serviceGeneration timestamp_ms=${SystemClock.elapsedRealtime()} " +
@@ -221,7 +221,7 @@ class CarplaySurfaceHost(
         override fun onBindingDied(name: ComponentName?) {
             runOnHost("binding_died") {
                 if (!bindingWanted || !bindingActive) {
-                    Log.i(TAG, "CARPLAY_DISCONNECT reason=stale_binding_died_callback state=ignored")
+                    CarplayAppTelemetry.i(TAG, "CARPLAY_DISCONNECT reason=stale_binding_died_callback state=ignored")
                     return@runOnHost
                 }
                 service = null
@@ -237,7 +237,7 @@ class CarplaySurfaceHost(
         override fun onNullBinding(name: ComponentName?) {
             runOnHost("null_binding") {
                 if (!bindingWanted || !bindingActive) {
-                    Log.i(TAG, "CARPLAY_DISCONNECT reason=stale_null_binding_callback state=ignored")
+                    CarplayAppTelemetry.i(TAG, "CARPLAY_DISCONNECT reason=stale_null_binding_callback state=ignored")
                     return@runOnHost
                 }
                 service = null
@@ -253,7 +253,7 @@ class CarplaySurfaceHost(
 
     private val repairTask = Runnable {
         if (disposed || !coordinator.attached) return@Runnable
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_ATTACH phase=startup_repair state=begin session_id=$activeSessionId " +
                 "connection_id=$serviceGeneration timestamp_ms=${SystemClock.elapsedRealtime()} " +
@@ -275,7 +275,7 @@ class CarplaySurfaceHost(
     private val bindTimeoutTask = Runnable {
         if (disposed || !bindingWanted || !bindingActive || service != null) return@Runnable
         val elapsed = connectionElapsedMs()
-        Log.e(
+        CarplayAppTelemetry.e(
             TAG,
             "CARPLAY_TIMEOUT phase=connect session_id=$activeSessionId connection_id=$serviceGeneration " +
                 "elapsed_ms=$elapsed threshold_ms=${CarplayContract.CONNECT_TIMEOUT_MS} " +
@@ -292,7 +292,7 @@ class CarplaySurfaceHost(
     private val disconnectedTimeoutTask = Runnable {
         if (disposed || !bindingWanted || service != null || !bindingActive) return@Runnable
         val elapsed = SystemClock.elapsedRealtime() - serviceDisconnectedAtMs
-        Log.e(
+        CarplayAppTelemetry.e(
             TAG,
             "CARPLAY_TIMEOUT phase=reconnect session_id=$activeSessionId connection_id=$serviceGeneration " +
                 "elapsed_ms=$elapsed threshold_ms=${CarplayContract.RECONNECT_TIMEOUT_MS} " +
@@ -316,8 +316,8 @@ class CarplaySurfaceHost(
     }
 
     init {
-        CarplayAttachPolicy.decisionLogger = { message -> Log.i(TAG, message) }
-        Log.i(
+        CarplayAttachPolicy.decisionLogger = { message -> CarplayAppTelemetry.i(TAG, message) }
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_HEARTBEAT state=${if (CarplayContract.HEARTBEAT_MS > 0L) "enabled" else "disabled"} " +
                 "interval_ms=${CarplayContract.HEARTBEAT_MS}; recovery=frame_stall_gated",
@@ -344,14 +344,14 @@ class CarplaySurfaceHost(
             firstFrameSessionId = 0L
         }
         requestedDartActive = true
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_TRANSITION event=activate_requested session_id=$sessionId " +
                 "t_ms=$requestedAtMs thread=${Thread.currentThread().name} duplicate=${!newSession}",
         )
         hostHandler.post {
             val dispatchedAtMs = SystemClock.elapsedRealtime()
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_CALLBACK event=activate phase=host_dispatch session_id=$sessionId " +
                     "connection_id=$serviceGeneration queue_delay_ms=${dispatchedAtMs - requestedAtMs} " +
@@ -371,7 +371,7 @@ class CarplaySurfaceHost(
                 bindOnHost("activate")
                 coordinator.setDartActive(true)
                 publishStatus()
-                Log.i(
+                CarplayAppTelemetry.i(
                     TAG,
                     "CARPLAY_TRANSITION event=activate_processed session_id=$sessionId " +
                         "elapsed_ms=${SystemClock.elapsedRealtime() - requestedAtMs} " +
@@ -402,14 +402,14 @@ class CarplaySurfaceHost(
         resetTextureFrameWindow()
         val sessionId = activeSessionId
         val requestedAtMs = SystemClock.elapsedRealtime()
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_TRANSITION event=deactivate_requested session_id=$sessionId " +
                 "t_ms=$requestedAtMs thread=${Thread.currentThread().name}",
         )
         hostHandler.post {
             val dispatchedAtMs = SystemClock.elapsedRealtime()
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_CALLBACK event=deactivate phase=host_dispatch session_id=$sessionId " +
                     "connection_id=$serviceGeneration queue_delay_ms=${dispatchedAtMs - requestedAtMs} " +
@@ -425,7 +425,7 @@ class CarplaySurfaceHost(
                 unbindServiceOnly("tab_deactivated")
                 if (activeSessionId == sessionId) activeSessionId = 0L
                 publishStatus()
-                Log.i(
+                CarplayAppTelemetry.i(
                     TAG,
                     "CARPLAY_TRANSITION event=deactivate_processed session_id=$sessionId " +
                         "elapsed_ms=${SystemClock.elapsedRealtime() - requestedAtMs} " +
@@ -440,7 +440,7 @@ class CarplaySurfaceHost(
     fun requestRefresh(onComplete: (CarplayStatus) -> Unit) {
         hostHandler.post {
             if (!disposed) {
-                Log.i(
+                CarplayAppTelemetry.i(
                     TAG,
                     "CARPLAY_ATTACH phase=manual_refresh state=requested session_id=$activeSessionId " +
                         "connection_id=$serviceGeneration timestamp_ms=${SystemClock.elapsedRealtime()} " +
@@ -462,14 +462,14 @@ class CarplaySurfaceHost(
         requestedActivityResumed = true
         resetTextureFrameWindow()
         val timestampMs = SystemClock.elapsedRealtime()
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_LIFECYCLE state=activity_resumed session_id=$activeSessionId " +
                 "connection_id=$serviceGeneration timestamp_ms=$timestampMs thread=${Thread.currentThread().name}",
         )
         hostHandler.post {
             val dispatchedAtMs = SystemClock.elapsedRealtime()
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_CALLBACK event=activity_resumed phase=host_dispatch session_id=$activeSessionId " +
                     "connection_id=$serviceGeneration queue_delay_ms=${dispatchedAtMs - timestampMs} " +
@@ -485,14 +485,14 @@ class CarplaySurfaceHost(
         resetTextureFrameWindow()
         val requestedAt = SystemClock.elapsedRealtime()
         val sessionId = activeSessionId
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_LIFECYCLE state=activity_paused detach=queued session_id=$sessionId " +
                 "connection_id=$serviceGeneration timestamp_ms=$requestedAt thread=${Thread.currentThread().name}",
         )
         hostHandler.postAtFrontOfQueue {
             val dispatchedAtMs = SystemClock.elapsedRealtime()
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_CALLBACK event=activity_paused phase=host_dispatch session_id=$sessionId " +
                     "connection_id=$serviceGeneration queue_delay_ms=${dispatchedAtMs - requestedAt} " +
@@ -501,7 +501,7 @@ class CarplaySurfaceHost(
             if (!disposed) {
                 if (coordinator.attached) markDetachRequested(requestedAt, "activity_paused")
                 coordinator.setActivityResumed(false)
-                Log.i(
+                CarplayAppTelemetry.i(
                     TAG,
                     "CARPLAY_LIFECYCLE state=activity_paused detach=reconciled session_id=$sessionId " +
                         "connection_id=$serviceGeneration queue_delay_ms=${SystemClock.elapsedRealtime() - requestedAt} " +
@@ -511,7 +511,7 @@ class CarplaySurfaceHost(
         }
         mainHandler.postDelayed({
             if (lifecycleSequence.get() == sequence && !requestedActivityResumed && latestStatus?.attached == true) {
-                Log.w(
+                CarplayAppTelemetry.w(
                     TAG,
                     "CARPLAY_TIMEOUT phase=pause_detach session_id=$sessionId connection_id=$serviceGeneration " +
                         "elapsed_ms=${SystemClock.elapsedRealtime() - requestedAt} " +
@@ -556,7 +556,7 @@ class CarplaySurfaceHost(
             }
         }
         if (!retainedByHost) {
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_SURFACE state=stale_destroy_ignored generation=$generation " +
                     "timestamp_ms=${SystemClock.elapsedRealtime()}",
@@ -565,7 +565,7 @@ class CarplaySurfaceHost(
         }
         val requestedAtMs = SystemClock.elapsedRealtime()
         val sessionId = activeSessionId
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_SURFACE state=${if (currentTexture) "destroy_requested" else "destroy_already_queued"} " +
                 "session_id=$sessionId connection_id=$serviceGeneration generation=$generation " +
@@ -576,7 +576,7 @@ class CarplaySurfaceHost(
             frameRecoveryMarker.clear()
             hostHandler.postAtFrontOfQueue {
                 val dispatchedAtMs = SystemClock.elapsedRealtime()
-                Log.i(
+                CarplayAppTelemetry.i(
                     TAG,
                     "CARPLAY_CALLBACK event=surface_destroyed phase=dispatch session_id=$sessionId " +
                         "connection_id=$serviceGeneration surface_generation=$generation " +
@@ -610,7 +610,7 @@ class CarplaySurfaceHost(
             generation = surfaceGeneration.incrementAndGet()
         }
         val requestedAtMs = SystemClock.elapsedRealtime()
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_SURFACE state=release_requested session_id=$activeSessionId " +
                 "connection_id=$serviceGeneration generation=$generation had_surface=${oldSurface != null} " +
@@ -641,7 +641,7 @@ class CarplaySurfaceHost(
             if (firstFrameSessionId != sessionId) {
                 firstFrameSessionId = sessionId
                 val activationAt = activationRequestedAtMs
-                Log.i(
+                CarplayAppTelemetry.i(
                     TAG,
                     "CARPLAY_TRANSITION event=first_texture_frame session_id=$sessionId " +
                         "connection_id=$serviceGeneration surface_generation=${surfaceGeneration.get()} " +
@@ -661,7 +661,7 @@ class CarplaySurfaceHost(
                         val updateFps = if (summary.totalIntervalNanos > 0L) {
                             summary.intervals * 1_000_000_000.0 / summary.totalIntervalNanos
                         } else 0.0
-                        Log.i(
+                        CarplayAppTelemetry.i(
                             TAG,
                             "CARPLAY_TEXTURE_FRAME_WINDOW session_id=$sessionId connection_id=$connectionId " +
                                 "surface_generation=$currentSurfaceGeneration window_ms=$windowMs frames=${summary.frames} " +
@@ -675,7 +675,7 @@ class CarplaySurfaceHost(
             }
         }
         val resumed = frameRecoveryMarker.onFrame(frameAtMs) ?: return
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_SURFACE state=frame_resumed session_id=$sessionId connection_id=$serviceGeneration " +
                 "recovery=${resumed.recovery} elapsed_ms=${resumed.elapsedMs} " +
@@ -701,7 +701,7 @@ class CarplaySurfaceHost(
         hostHandler.post {
             if (disposed || sessionConnected == connected) return@post
             val dispatchedAtMs = SystemClock.elapsedRealtime()
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_CALLBACK event=session_presence phase=dispatch session_id=$sessionId " +
                     "connection_id=$serviceGeneration queue_delay_ms=${dispatchedAtMs - enqueuedAtMs} " +
@@ -711,7 +711,7 @@ class CarplaySurfaceHost(
             sessionConnected = connected
             val now = SystemClock.elapsedRealtime()
             sessionConnectedAtMs = if (connected == true) now else 0L
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_SESSION state=${connected?.let { if (it) "connected" else "disconnected" } ?: "unknown"} " +
                     "previous=${previous?.let { if (it) "connected" else "disconnected" } ?: "unknown"} " +
@@ -719,7 +719,7 @@ class CarplaySurfaceHost(
                     "timestamp_ms=$now thread=${Thread.currentThread().name}",
             )
             if (previous == true && connected != true) {
-                Log.i(
+                CarplayAppTelemetry.i(
                     TAG,
                     "CARPLAY_DISCONNECT reason=session_${if (connected == false) "disconnected" else "unknown"} " +
                         "session_id=$activeSessionId connection_id=$serviceGeneration timestamp_ms=$now " +
@@ -729,7 +729,7 @@ class CarplaySurfaceHost(
             frameRecoveryPolicy.onSessionChanged(connected == true, now)
             if (connected != true) frameRecoveryMarker.clear()
             if (connected == true && coordinator.attached && CarplayAttachPolicy.shouldRender(coordinator.inputs)) {
-                Log.i(
+                CarplayAppTelemetry.i(
                     TAG,
                     "CARPLAY_SESSION state=connected action=single_refresh reason=session_resumed " +
                         "session_id=$activeSessionId connection_id=$serviceGeneration timestamp_ms=$now " +
@@ -793,13 +793,13 @@ class CarplaySurfaceHost(
         }
         val enqueuedAtMs = SystemClock.elapsedRealtime()
         val sessionId = activeSessionId
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_SURFACE state=available session_id=$sessionId connection_id=$serviceGeneration " +
                 "generation=$generation buffer=${width}x$height timestamp_ms=$enqueuedAtMs " +
                 "thread=${Thread.currentThread().name}",
         )
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_CALLBACK event=surface_available phase=enqueue session_id=$sessionId " +
                 "connection_id=$serviceGeneration surface_generation=$generation timestamp_ms=$enqueuedAtMs " +
@@ -807,7 +807,7 @@ class CarplaySurfaceHost(
         )
         hostHandler.post {
             val dispatchedAtMs = SystemClock.elapsedRealtime()
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_CALLBACK event=surface_available phase=dispatch session_id=$sessionId " +
                     "connection_id=$serviceGeneration surface_generation=$generation " +
@@ -833,7 +833,7 @@ class CarplaySurfaceHost(
         val enqueuedAtMs = SystemClock.elapsedRealtime()
         val sessionId = activeSessionId
         val connectionId = serviceGeneration
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_CALLBACK event=configure_surface phase=enqueue session_id=$sessionId " +
                 "connection_id=$connectionId width=$width height=$height timestamp_ms=$enqueuedAtMs " +
@@ -841,7 +841,7 @@ class CarplaySurfaceHost(
         )
         mainHandler.post {
             val dispatchedAtMs = SystemClock.elapsedRealtime()
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_CALLBACK event=configure_surface phase=dispatch session_id=$sessionId " +
                     "connection_id=$serviceGeneration queue_delay_ms=${dispatchedAtMs - enqueuedAtMs} " +
@@ -873,7 +873,7 @@ class CarplaySurfaceHost(
             setBufferSize(width, height)
             generation = surfaceGeneration.incrementAndGet()
         }
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_SURFACE state=configured session_id=$activeSessionId connection_id=$serviceGeneration " +
                 "generation=$generation width=$width height=$height surface_created=$created " +
@@ -885,7 +885,7 @@ class CarplaySurfaceHost(
         val sessionId = activeSessionId
         hostHandler.post {
             val dispatchedAtMs = SystemClock.elapsedRealtime()
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_CALLBACK event=configured_surface_ready phase=dispatch session_id=$sessionId " +
                     "connection_id=$serviceGeneration surface_generation=$generation " +
@@ -900,7 +900,7 @@ class CarplaySurfaceHost(
     /** Host thread. */
     private fun markSurfaceReady(width: Int, height: Int) {
         if (disposed || surface == null || bufferWidth() != width || bufferHeight() != height) {
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_SURFACE state=ready_skipped width=$width height=$height " +
                     "reason=${if (surface == null) "surface_missing" else "geometry_changed"}",
@@ -909,13 +909,13 @@ class CarplaySurfaceHost(
         }
         coordinator.setBufferSize(width, height)
         val readyAtMs = SystemClock.elapsedRealtime()
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_SURFACE state=ready session_id=$activeSessionId connection_id=$serviceGeneration " +
                 "generation=${surfaceGeneration.get()} width=$width height=$height " +
                 "timestamp_ms=$readyAtMs thread=${Thread.currentThread().name}",
         )
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_TRANSITION event=surface_ready session_id=$activeSessionId connection_id=$serviceGeneration " +
                 "surface_generation=${surfaceGeneration.get()} elapsed_ms=${if (activationRequestedAtMs > 0L) readyAtMs - activationRequestedAtMs else -1L} " +
@@ -941,7 +941,7 @@ class CarplaySurfaceHost(
             surfaceGeneration.incrementAndGet()
         }
         if (oldSurface != null) {
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_SURFACE state=retire_after_detach session_id=$activeSessionId " +
                     "connection_id=$serviceGeneration generation=${surfaceGeneration.get()} " +
@@ -981,7 +981,7 @@ class CarplaySurfaceHost(
             }
         }
         if (toRelease.isNotEmpty() || texturesToRelease.isNotEmpty()) {
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_SURFACE state=platform_released session_id=$activeSessionId " +
                     "connection_id=$serviceGeneration surfaces=${toRelease.size} textures=${texturesToRelease.size} " +
@@ -1023,7 +1023,7 @@ class CarplaySurfaceHost(
                     }
                 }
             }
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_SURFACE state=retired session_id=$activeSessionId connection_id=$serviceGeneration " +
                     "surfaces=${toRelease.size} textures=$releasedTextures " +
@@ -1048,7 +1048,7 @@ class CarplaySurfaceHost(
 
     private fun serviceAvailable(source: String): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            Log.e(
+            CarplayAppTelemetry.e(
                 TAG,
                 "CARPLAY_ERROR code=SERVICE_QUERY_ON_MAIN phase=connect source=$source " +
                     "timestamp_ms=${SystemClock.elapsedRealtime()} thread=${Thread.currentThread().name}",
@@ -1058,9 +1058,9 @@ class CarplaySurfaceHost(
         val startedAtMs = SystemClock.elapsedRealtime()
         val result = runCatching {
             context.packageManager.queryIntentServices(exfeatureIntent(), 0).isNotEmpty()
-        }.onFailure { Log.w(TAG, "CARPLAY_ERROR code=SERVICE_QUERY_FAILED phase=connect source=$source", it) }
+        }.onFailure { CarplayAppTelemetry.w(TAG, "CARPLAY_ERROR code=SERVICE_QUERY_FAILED phase=connect source=$source", it) }
             .getOrDefault(false)
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_CONNECT phase=service_query source=$source available=$result " +
                 "duration_ms=${SystemClock.elapsedRealtime() - startedAtMs} session_id=$activeSessionId " +
@@ -1084,7 +1084,7 @@ class CarplaySurfaceHost(
             bindingStartedAtMs = startedAt
             hostHandler.removeCallbacks(bindTimeoutTask)
             hostHandler.postDelayed(bindTimeoutTask, CarplayContract.CONNECT_TIMEOUT_MS)
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_CONNECT state=binding_requested reason=$reason attempt=${reconnectAttempt + 1} " +
                     "session_id=$activeSessionId connection_id=${serviceGeneration + 1} " +
@@ -1109,14 +1109,14 @@ class CarplaySurfaceHost(
         }
         bindingActive = false
         service = null
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_DISCONNECT reason=$reason state=unbinding session_id=$activeSessionId " +
                 "connection_id=$serviceGeneration timestamp_ms=${SystemClock.elapsedRealtime()} " +
                 "thread=${Thread.currentThread().name}",
         )
         runCatching { context.unbindService(serviceConnection) }
-            .onFailure { Log.w(TAG, "CARPLAY_ERROR code=UNBIND_FAILED phase=disconnect reason=$reason", it) }
+            .onFailure { CarplayAppTelemetry.w(TAG, "CARPLAY_ERROR code=UNBIND_FAILED phase=disconnect reason=$reason", it) }
     }
 
     private fun scheduleReconnect(reason: String) {
@@ -1125,7 +1125,7 @@ class CarplaySurfaceHost(
         val delayMs = CarplayContract.RECONNECT_DELAYS_MS[index]
         reconnectAttempt += 1
         hostHandler.removeCallbacks(reconnectTask)
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_CONNECT state=reconnect_scheduled reason=$reason attempt=$reconnectAttempt " +
                 "delay_ms=$delayMs session_id=$activeSessionId connection_id=$serviceGeneration " +
@@ -1192,7 +1192,7 @@ class CarplaySurfaceHost(
             val sessionAttachStart = maxOf(attachedSinceMs, sessionConnectedAtMs)
             val base = if (frameAt > sessionAttachStart) frameAt else sessionAttachStart
             val stalledFor = (now - base).coerceAtLeast(0L)
-            Log.w(
+            CarplayAppTelemetry.w(
                 TAG,
                 "CARPLAY_TIMEOUT phase=frame_stall session_id=$activeSessionId connection_id=$serviceGeneration " +
                     "stalled_ms=$stalledFor recovery=${action.name.lowercase()} " +
@@ -1202,7 +1202,7 @@ class CarplaySurfaceHost(
             when (action) {
                 CarplayFrameRecoveryAction.NONE -> Unit
                 CarplayFrameRecoveryAction.REFRESH -> {
-                    Log.i(
+                    CarplayAppTelemetry.i(
                         TAG,
                         "CARPLAY_ATTACH phase=frame_recovery action=same_surface_refresh " +
                             "session_id=$activeSessionId connection_id=$serviceGeneration " +
@@ -1212,7 +1212,7 @@ class CarplaySurfaceHost(
                     coordinator.refresh()
                 }
                 CarplayFrameRecoveryAction.TAKE_OVER -> {
-                    Log.i(
+                    CarplayAppTelemetry.i(
                         TAG,
                         "CARPLAY_ATTACH phase=frame_recovery action=renderer_takeover " +
                             "session_id=$activeSessionId connection_id=$serviceGeneration " +
@@ -1252,7 +1252,7 @@ class CarplaySurfaceHost(
 
     private fun restartBindingForFrameStall() {
         if (!bindingWanted) return
-        Log.w(
+        CarplayAppTelemetry.w(
             TAG,
             "CARPLAY_CONNECT reason=frame_stall action=unbind_rebind session_id=$activeSessionId " +
                 "connection_id=$serviceGeneration timestamp_ms=${SystemClock.elapsedRealtime()} " +
@@ -1280,7 +1280,7 @@ class CarplaySurfaceHost(
             attachedSinceMs = now
             val firstAttachForSession = activeSessionId > 0L && firstAttachedSessionId != activeSessionId
             if (firstAttachForSession) firstAttachedSessionId = activeSessionId
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_TRANSITION event=attached session_id=$activeSessionId connection_id=$serviceGeneration " +
                     "surface_generation=${surfaceGeneration.get()} first_for_session=$firstAttachForSession " +
@@ -1292,7 +1292,7 @@ class CarplaySurfaceHost(
             scheduleFrameWatchdog()
         } else if (!attached && lastReportedAttached) {
             val detachAt = detachRequestedAtMs
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_TRANSITION event=detached session_id=$activeSessionId connection_id=$serviceGeneration " +
                     "surface_generation=${surfaceGeneration.get()} reason=$detachRequestReason " +
@@ -1308,7 +1308,7 @@ class CarplaySurfaceHost(
         val renderError = coordinator.lastError
         if (renderError != null && hostError == null) recordError(renderError, "render")
         publishStatus()
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_ATTACH result=${if (attached) "attached" else "detached"} session_id=$activeSessionId " +
                 "connection_id=$serviceGeneration attach_count=${coordinator.attachCount} " +
@@ -1353,21 +1353,21 @@ class CarplaySurfaceHost(
         val snapshot = buildStatus()
         latestStatus = snapshot
         runCatching { onStatus(snapshot) }
-            .onFailure { Log.w(TAG, "CARPLAY_ERROR code=STATUS_PUBLISH_FAILED phase=status", it) }
+            .onFailure { CarplayAppTelemetry.w(TAG, "CARPLAY_ERROR code=STATUS_PUBLISH_FAILED phase=status", it) }
     }
 
     private fun recordError(code: String, phase: String, throwable: Throwable? = null) {
         hostError = code
         val timestampMs = SystemClock.elapsedRealtime()
         if (throwable == null) {
-            Log.e(
+            CarplayAppTelemetry.e(
                 TAG,
                 "CARPLAY_ERROR code=$code phase=$phase session_id=$activeSessionId " +
                     "connection_id=$serviceGeneration timestamp_ms=$timestampMs " +
                     "thread=${Thread.currentThread().name}",
             )
         } else {
-            Log.e(
+            CarplayAppTelemetry.e(
                 TAG,
                 "CARPLAY_ERROR code=$code phase=$phase session_id=$activeSessionId " +
                     "connection_id=$serviceGeneration exception=${throwable.javaClass.simpleName} " +
@@ -1381,14 +1381,14 @@ class CarplaySurfaceHost(
         val enqueuedAtMs = SystemClock.elapsedRealtime()
         val sessionId = activeSessionId
         val connectionId = serviceGeneration
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_CALLBACK event=$event phase=enqueue session_id=$sessionId connection_id=$connectionId " +
                 "timestamp_ms=$enqueuedAtMs thread=${Thread.currentThread().name}",
         )
         hostHandler.post {
             val dispatchedAtMs = SystemClock.elapsedRealtime()
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_CALLBACK event=$event phase=dispatch session_id=$sessionId connection_id=$serviceGeneration " +
                     "queue_delay_ms=${dispatchedAtMs - enqueuedAtMs} timestamp_ms=$dispatchedAtMs " +
@@ -1407,7 +1407,7 @@ class CarplaySurfaceHost(
             connectionId = serviceGeneration,
         )
         activeRpc = watch
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "${rpcMarker(phase)} phase=rpc_start call_id=${watch.id} session_id=${watch.sessionId} " +
                 "connection_id=${watch.connectionId} timestamp_ms=${watch.startedAtMs} " +
@@ -1422,14 +1422,14 @@ class CarplaySurfaceHost(
         if (activeRpc === watch) activeRpc = null
         val elapsed = SystemClock.elapsedRealtime() - watch.startedAtMs
         val timedOut = watch.timedOut || elapsed >= CarplayContract.RPC_TIMEOUT_MS
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "${rpcMarker(watch.phase)} phase=rpc_end call_id=${watch.id} session_id=${watch.sessionId} " +
                 "connection_id=${watch.connectionId} result=$result duration_ms=$elapsed timed_out=$timedOut " +
                 "timestamp_ms=${SystemClock.elapsedRealtime()} thread=${Thread.currentThread().name}",
         )
         if (timedOut && !watch.timedOut) {
-            Log.w(
+            CarplayAppTelemetry.w(
                 TAG,
                 "CARPLAY_TIMEOUT phase=${watch.phase} call_id=${watch.id} session_id=${watch.sessionId} " +
                     "connection_id=${watch.connectionId} elapsed_ms=$elapsed " +
@@ -1447,7 +1447,7 @@ class CarplaySurfaceHost(
         val failedGeneration = serviceGeneration
         hostHandler.post {
             if (disposed || failedGeneration != serviceGeneration) return@post
-            Log.w(
+            CarplayAppTelemetry.w(
                 TAG,
                 "CARPLAY_DISCONNECT reason=remote_failure phase=$phase session_id=$activeSessionId " +
                     "connection_id=$failedGeneration timestamp_ms=${SystemClock.elapsedRealtime()} " +
@@ -1489,7 +1489,7 @@ class CarplaySurfaceHost(
                 return false
             }
             if (!requestedDartActive || !requestedActivityResumed || !requestedSurfaceAvailable) {
-                Log.i(TAG, "CARPLAY_ATTACH result=skipped reason=lifecycle_gate_changed")
+                CarplayAppTelemetry.i(TAG, "CARPLAY_ATTACH result=skipped reason=lifecycle_gate_changed")
                 return false
             }
             if (target == null || !target.isValid || width <= 0 || height <= 0) {
@@ -1515,7 +1515,7 @@ class CarplaySurfaceHost(
             }
             val manager = service
             if (manager == null) {
-                Log.i(TAG, "CARPLAY_DISCONNECT phase=detach result=skipped reason=service_unavailable")
+                CarplayAppTelemetry.i(TAG, "CARPLAY_DISCONNECT phase=detach result=skipped reason=service_unavailable")
                 return false
             }
             val watch = beginRpc("detach")

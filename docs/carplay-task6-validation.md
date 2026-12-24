@@ -1,45 +1,83 @@
-# CarPlay freeze fix — task 6
+# Task 6 — CarPlay: анимации и встроенная телеметрия
 
-## What changed
+## Scope and evidence boundary
 
-- The previous host serialized the render coordinator under a lock that was also taken by Activity/TextureView callbacks. A synchronous OEM `notifyMainSurfaceAttached` / `notifyMainSurfaceDetached` could therefore keep the host lock across a remote EGL operation, while `onPause` and surface destruction waited for that lock on the platform thread. This is a concrete UI-hang path in the code; the supplied 10.12 logs contain no CarPlay records, so they do not establish that it was the observed runtime cause.
-- CarPlay coordinator/service state is now owned by `CarplayHost`. OEM AIDL remains synchronous because the OEM-generated Binder Stub expects a reply, but no render transaction runs on the main looper or while the short Surface handoff lock is held. Lifecycle gates are changed immediately and reconciliation is queued on the host thread. A slow transaction produces a `CARPLAY_TIMEOUT` record without blocking Activity callbacks.
-- On `onSurfaceTextureDestroyed`, CarPlay returns `false` so TextureView does not release its `SurfaceTexture` early. The old `Surface` and retained `SurfaceTexture` are retired on the main looper only after the ordered detach. This preserves detach-before-release without remote IPC in the TextureView callback; stale destroy callbacks cannot invalidate a newer surface.
-- Bind and reconnect failures now have explicit timeouts and bounded increasing retry delays (1, 2, 5, 10, then 30 seconds). Remote failures invalidate the old binding and schedule a fresh bind.
-- The blind periodic heartbeat remains disabled. Instead, an active session is watched for frame progress: after 15 seconds without the first frame, or 5 seconds after frame progress stops, recovery escalates from same-surface refresh to detach/attach takeover and then a rebind. A healthy new frame resets escalation. The watchdog is gated on the OEM session being known connected and the normal render gates being open.
+This report is limited to Task 6. It records a source-level telemetry-path correction and JVM test evidence. It does **not** claim that the reported CarPlay animation stutter is fixed or that the head unit is smooth: Geely head-unit behavior, OEM Binder/EGL timing, and diagnostic overhead remain **NOT VERIFIED**.
 
-## Structured log markers
+The checkout is still at `versionCode=73`, `versionName=1.0.73`; no v74 APK/build identity is claimed. No APK was assembled or installed.
 
-Use `adb logcat -v threadtime -s CarplaySurfaceHost ProjectionPresence` and retain the full interval around a pause, reconnect, or reported freeze.
+## Re-audit findings
 
-- `CARPLAY_CONNECT`: bind request/result, service generation, timeout and retry delay.
-- `CARPLAY_DISCONNECT`: service/session loss, unbind, and detach RPC start/end.
-- `CARPLAY_ATTACH`: policy decision, attach RPC duration, startup repair, manual refresh and recovery action.
-- `CARPLAY_ERROR`: bind, Binder, invalid surface/buffer, status-publication and render failures.
-- `CARPLAY_TIMEOUT`: connect/reconnect, slow AIDL call, pause reconciliation queue, and frame-stall detection.
-- `CARPLAY_SESSION`: OEM `isConnected()` / broadcast transitions, plus the render host's session view.
-- `CARPLAY_SURFACE`: SurfaceTexture availability, geometry, readiness, generation, destroy, detach retirement and release. After an automatic frame-watchdog or session-resume refresh, the first subsequent current-SurfaceTexture `onSurfaceTextureUpdated` callback emits exactly one `state=frame_resumed` record; stale-surface callbacks and ordinary frames are not logged. If recovery escalates before a frame arrives, the newest action replaces the earlier pending marker.
+- The prior CarPlay instrumentation already measured callback enqueue/dispatch delay, session/connection/surface generations, Binder RPC duration/result/timeouts, recovery/reconnect transitions, TextureView update gaps, geometry queue/process latency, and five-second `Window.FrameMetrics` aggregates.
+- Before this telemetry change, the inspected CarPlay host and bridge emitted 82 direct `android.util.Log` calls. Those records did not enter the built-in AppLog files. The supplied 40 log files had zero instances of the searched structured CarPlay markers; generic text containing `CARPLAY` was not structured telemetry evidence. The supplied timestamps are in November–December 2026, later than the current session date of 2026-10-22, so those files do not establish current-run behavior.
+- `AppLog.init(this)` is called from the Application startup path. Its existing main/verbose appenders already rotate and return `LogFiles.Result`; the previous `iAndVerbose` helper discarded those results and performed synchronous file writes.
+- A whole-app capture/redirection audit found no `System.setOut`/`setErr`, `Log.println` interception, global Logcat reader, or general `android.util.Log`→AppLog redirect. `AppFileLogger` is an explicit API with no production callsites found; `LogKit.attach` manages its own summary/markers, not all Android logs. `AdbClient` Logcat reads are limited to adbd diagnostics, and `UiBridge.dev.getLogcat` is on-demand `CENTRAL_*:V` display-only capture; CarPlay tags are outside that filter and it is not a file sink. This confirms the pre-change CarPlay direct `Log.*` records had no alternate built-in capture path.
+- The read-only `capy` comparison remains architectural only: capy uses Flutter `TextureRegistry`/`SurfaceTextureEntry`, while this app owns a native `TextureView` and retained `SurfaceTexture`. No Flutter ownership/release behavior was transplanted.
 
-Expected recovery sequence after a render stall is one of:
+## Task 6 source changes
 
-```text
-CARPLAY_TIMEOUT phase=frame_stall ... recovery=refresh
-CARPLAY_ATTACH phase=frame_recovery action=same_surface_refresh
-CARPLAY_SURFACE state=frame_resumed recovery=same_surface_refresh elapsed_ms=... recovery_surface_generation=... observed_surface_generation=... source=texture_updated
+- Added `CarplayTelemetryDispatcher`: bounded 512-event queue, one daemon file-writer thread, non-blocking producers, 64 reserved queue slots for lifecycle/recovery/terminal events, bounded message length, event-order IDs, source-thread identity, enqueue/dispatch monotonic timestamps, queue delay/depth, and coalesced degradation records for dropped events or AppLog write failures.
+- Added `CarplayAppTelemetry`: redacts through `LogRedact` on the writer thread, then calls `AppLog.logAndVerbose`. Activity, TextureView, host callback, and FrameMetrics producer paths only submit to the bounded queue; they do not perform AppLog file I/O/fsync.
+- Added an AppLog result API that reports the legacy `voiceapp3.log` write attempt, dated main `LogFiles` result, dated verbose `LogFiles` result, and pre-init buffering separately. CarPlay event records use the existing main and verbose tiers, including their existing rotation/retention. In this checkout the dated names are `voiceapp3-DD.MM.YYYY.log` and `voiceapp3-verbose-DD.MM.YYYY.log`; no new export path or manual `adb logcat` prerequisite was introduced.
+- Routed CarPlay host lifecycle, Surface, connection, callback/RPC, attach/recovery, and frame-window events from `CarplaySurfaceHost` and `ProjectionRenderBridge` through that adapter. The remaining direct `Log.w` in `ProjectionRenderBridge` is only the shared Android Auto status-push failure path; CarPlay status-push failures use `CarplayAppTelemetry`.
+- Kept the existing windowed metrics behavior; added explicit high-frame-rate coverage that verifies TextureView callbacks produce window aggregates rather than one event per frame. No attach policy, animation, Surface ownership, or recovery behavior was otherwise changed.
+
+## Diagnostics and file route
+
+For a successfully persisted CarPlay event, the route is:
+
+`CarplaySurfaceHost / ProjectionRenderBridge → CarplayAppTelemetry → bounded CarplayTelemetryDispatcher → AppLog.logAndVerbose → legacy main + dated main + dated verbose sinks`.
+
+AppLog supplies the wall-clock/uptime/thread line prefix and run context; the dispatcher adds `carplay_event_id`, `source=voiceapp3.carplay`, enqueue and dispatch monotonic nanoseconds, `source_thread`, `log_queue_delay_ms`, and `log_queue_depth`. Existing CarPlay messages retain their `session_id`, `connection_id`, surface generation, RPC/call IDs, phase, and operation result fields. Secret/network-identifier masking is applied before file write. If the queue drops events or either tier fails, a coalesced `CARPLAY_TELEMETRY state=degraded result=partial ...` record is attempted; the individual AppLog receipt distinguishes durable writes from early buffering.
+
+The intended primary diagnostics are the built-in AppLog files. Logcat may be used voluntarily for a narrowly targeted device investigation, but is not a prerequisite or substitute for those files.
+
+## Tests and exact results
+
+The Android-free CarPlay/JUnit subset was compiled with the cached Kotlin 2.2.0 compiler, Java 11 bytecode target, JUnit 4.13.2, plus the pure `LogRedact.kt` source. Command (run from repository root):
+
+```bash
+set -e
+GRADLE_LIB=$(find "$HOME/.gradle/wrapper/dists/gradle-9.1.0-bin" -type d -path '*/gradle-9.1.0/lib' -print -quit)
+JUNIT=/home/user/toolchains/jars/junit-4.13.2.jar
+HAMCREST=/home/user/toolchains/jars/hamcrest-core-1.3.jar
+STDLIB="$GRADLE_LIB/kotlin-stdlib-2.2.0.jar"
+CP="$STDLIB:$JUNIT:$HAMCREST"
+OUT=/tmp/task6-carplay-jvm-run6
+mkdir -p "$OUT"
+java -cp "$GRADLE_LIB/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
+  -no-stdlib -no-reflect -jvm-target 11 -classpath "$CP" -d "$OUT" \
+  $(find app/src/main/kotlin/com/timhss/capyenergy/carplay -maxdepth 1 -type f -name '*.kt' ! -name 'CarplaySurfaceHost.kt' -print | sort) \
+  app/src/main/java/com/example/voiceapp3/tools/LogRedact.kt \
+  $(find app/src/test/java/com/timhss/capyenergy/carplay -maxdepth 1 -type f -name '*.kt' -print | sort)
+java -cp "$OUT:$CP" org.junit.runner.JUnitCore \
+  com.timhss.capyenergy.carplay.CarplayAttachPolicyTest \
+  com.timhss.capyenergy.carplay.CarplayContractTest \
+  com.timhss.capyenergy.carplay.CarplayFrameMetricsTest \
+  com.timhss.capyenergy.carplay.CarplayFrameRecoveryMarkerTest \
+  com.timhss.capyenergy.carplay.CarplayFrameRecoveryPolicyTest \
+  com.timhss.capyenergy.carplay.CarplayRenderCoordinatorTest \
+  com.timhss.capyenergy.carplay.CarplayTelemetryDispatcherTest \
+  com.timhss.capyenergy.carplay.CarplayTelemetryRedactionTest
 ```
 
-If frames still do not resume, recovery escalates:
+Result: **OK (29 tests)**. This includes the earlier 22 Android-free CarPlay tests plus the new dispatcher/pipeline, producer non-blocking, important-result reservation, dual-tier receipt, redaction, and no-per-frame-spam tests. The five dispatcher tests were then rerun five times; all five repeat runs passed. The added `AppLogDualTierWriteResultTest` is not in this Android-free command and has **not** been run.
 
-```text
-CARPLAY_TIMEOUT phase=frame_stall ... recovery=take_over
-CARPLAY_ATTACH phase=frame_recovery action=renderer_takeover
-CARPLAY_SURFACE state=frame_resumed recovery=renderer_takeover elapsed_ms=... recovery_surface_generation=... observed_surface_generation=... source=texture_updated
-```
+A separate adapter syntax smoke compile used a stubbed `AppLog` API; that is not counted as an app build or integration test. Final `git diff --check` across tracked and new files also passed.
 
-A rate-limited binder rebind is the final escalation if the session remains connected but frames remain absent; its resumed-frame record has `recovery=binder_rebind`.
+## Acceptance status
 
-## Validation status
+| Criterion | Status | Evidence / boundary |
+|---|---|---|
+| Route CarPlay metrics/lifecycle/RPC/recovery events through built-in main and verbose AppLog tiers | **PASS (source path)** | `CarplayAppTelemetry → AppLog.logAndVerbose`; main/verbose receipts are checked by the dispatcher. Full Android compile remains unverified. |
+| Bounded off-UI file dispatch and explicit queue/sink loss reporting | **PASS (pure JVM tests)** | Dispatcher tests cover non-blocking producers, reserved capacity, sink failure, and coalesced degradation markers. |
+| Correlation and enqueue-to-dispatch timing | **PASS (source + pure JVM test)** | Existing session/connection/generation/call IDs preserved; dispatcher event ID and monotonic queue timing tested. |
+| Frame/jank aggregates without per-frame log spam | **PASS (source + pure JVM tests)** | Existing fixed-memory five-second metrics plus 601-callback aggregation test. |
+| Secret/network-identifier masking before CarPlay file write | **PASS (pure sanitizer test + source path)** | Adapter invokes `LogRedact.text`; password, SSID, MAC, and IPv4 cases tested. |
+| AppLog Android compilation, full Gradle tests, lint, and APK assembly | **NOT VERIFIED** | Environment has OpenJDK 11, Gradle 9.1 requires Java 17+, and no Android platform SDK/`android.jar` is installed. The pure suite excludes Android/OEM `CarplaySurfaceHost.kt` and the Android AppLog adapter. |
+| Geely head-unit smoothness, Surface/Binder behavior, and diagnostic overhead | **NOT VERIFIED** | No emulator/head unit was available. Do not infer an animation fix or performance gain from source/JVM tests. |
+| v74 build identity/release | **NOT VERIFIED / NOT CLAIMED** | Checkout still declares v73; no build or install was performed. |
 
-- Added JVM tests for the frame-stall gates, escalation/cooldown/reset behavior, detach-before-attach recovery, and one-shot frame-resume marker semantics. An isolated Kotlin/JVM harness compiled the CarPlay coordinator/host against minimal Android/AIDL stubs and passed all 15 targeted tests.
-- `./gradlew :app:testDebugUnitTest --no-daemon` was also attempted, but Gradle stopped during Android project configuration: this workspace has no Android platform SDK (`local.properties` points to a missing SDK). No full Android build or head-unit runtime test was possible here.
-- Before calling the freeze resolved on-device, install the build on the head unit, verify pause/resume and phone disconnect/reconnect, then capture the markers above. In particular, confirm that `activity_paused` reconciliation does not wait for a slow OEM transaction and that a fresh `CARPLAY_SURFACE` frame follows any automatic recovery.
+## Remaining validation
+
+With a supported JDK and Android SDK, run `:app:testDebugUnitTest`, `:app:lintDebug`, and `:app:assembleDebug`; then verify the built-in main and verbose files contain correlated CarPlay markers after exercising first frame, attach/detach, pause/resume, Surface replacement, RPC timeout, reconnect, and frame recovery on the Geely unit. Compare queue and frame aggregates and measure instrumentation overhead. Until those steps occur, hardware acceptance remains **NOT VERIFIED**.

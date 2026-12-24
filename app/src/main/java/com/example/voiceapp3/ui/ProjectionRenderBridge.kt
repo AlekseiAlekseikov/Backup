@@ -10,6 +10,7 @@ import android.view.View
 import android.widget.FrameLayout
 import com.example.voiceapp3.MainActivity
 import com.example.voiceapp3.R
+import com.example.voiceapp3.tools.CarplayAppTelemetry
 import com.timhss.capyenergy.androidauto.AndroidAutoStatus
 import com.timhss.capyenergy.androidauto.AndroidAutoSurfaceHost
 import com.timhss.capyenergy.carplay.CarplayGeometryLatencyWindow
@@ -78,7 +79,7 @@ class ProjectionRenderBridge(
             val averageMs = summary.averageFrameNanos / 1_000_000.0
             val maxMs = summary.maxFrameNanos / 1_000_000.0
             val budgetMs = budgetNanos / 1_000_000.0
-            Log.i(
+            CarplayAppTelemetry.i(
                 TAG,
                 "CARPLAY_UI_FRAME_WINDOW session_id=$sessionId start_ms=${startNanos / 1_000_000.0} " +
                     "end_ms=${endNanos / 1_000_000.0} elapsed_ms=${(endNanos - startNanos) / 1_000_000.0} " +
@@ -181,7 +182,7 @@ class ProjectionRenderBridge(
         mainHandler.post {
             viewFor(stack).visibility = View.VISIBLE
             if (stack == ProjectionStack.CARPLAY) {
-                Log.i(
+                CarplayAppTelemetry.i(
                     TAG,
                     "CARPLAY_TRANSITION event=overlay_visible session_id=$carplaySessionId " +
                         "elapsed_ms=${(SystemClock.elapsedRealtimeNanos() - requestAtNs) / 1_000_000.0} " +
@@ -197,7 +198,7 @@ class ProjectionRenderBridge(
             ProjectionStack.CARPLAY -> {
                 val previousCarplaySessionId = carplaySessionId
                 val sessionId = carplayHost.activate(width = null, height = null) { callbackSessionId, status ->
-                    Log.i(
+                    CarplayAppTelemetry.i(
                         TAG,
                         "CARPLAY_TRANSITION event=activate_callback session_id=$callbackSessionId " +
                             "elapsed_ms=${(SystemClock.elapsedRealtimeNanos() - requestAtNs) / 1_000_000.0} " +
@@ -207,7 +208,7 @@ class ProjectionRenderBridge(
                 }
                 carplaySessionId = sessionId
                 if (previousCarplaySessionId != sessionId) finishCarplayGeometryWindow("new_session")
-                Log.i(
+                CarplayAppTelemetry.i(
                     TAG,
                     "CARPLAY_TRANSITION event=bridge_activate session_id=$sessionId " +
                         "previous_stack=${previousStack?.wireName ?: "none"} " +
@@ -361,7 +362,7 @@ class ProjectionRenderBridge(
         summary: CarplayGeometryWindowSummary,
         reason: String,
     ) {
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_GEOMETRY_WINDOW session_id=$sessionId reason=$reason " +
                 "start_ms=${summary.startNanos / 1_000_000.0} end_ms=${summary.endNanos / 1_000_000.0} " +
@@ -396,7 +397,7 @@ class ProjectionRenderBridge(
     fun onActivityResumed() {
         activityResumed = true
         val sessionId = carplaySessionId
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_LIFECYCLE state=bridge_resumed session_id=$sessionId " +
                 "timestamp_ms=${SystemClock.elapsedRealtime()} thread=${Thread.currentThread().name}",
@@ -427,7 +428,7 @@ class ProjectionRenderBridge(
      */
     fun onActivityPausedSynchronously() {
         activityResumed = false
-        Log.i(
+        CarplayAppTelemetry.i(
             TAG,
             "CARPLAY_LIFECYCLE state=bridge_paused session_id=$carplaySessionId " +
                 "timestamp_ms=${SystemClock.elapsedRealtime()} thread=${Thread.currentThread().name}",
@@ -485,7 +486,13 @@ class ProjectionRenderBridge(
 
     private fun publish(name: String, map: Map<String, Any?>) {
         runCatching { push(name, JSONObject(map).toString()) }
-            .onFailure { Log.w(TAG, "publish $name failed", it) }
+            .onFailure { error ->
+                if (name == "carplay.status") {
+                    CarplayAppTelemetry.w(TAG, "CARPLAY_ERROR code=STATUS_PUSH_FAILED phase=webview_push name=$name", error)
+                } else {
+                    Log.w(TAG, "publish $name failed", error)
+                }
+            }
     }
 
     companion object {

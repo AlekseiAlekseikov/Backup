@@ -2,6 +2,7 @@ package com.timhss.capyenergy.carplay
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CarplayFrameMetricsTest {
@@ -22,6 +23,25 @@ class CarplayFrameMetricsTest {
         assertEquals(100_000_000L, summary.maxIntervalNanos)
         assertEquals(72_000_000L, summary.averageIntervalNanos)
         assertNull(window.onFrame(1_232_000_000L))
+    }
+
+    @Test
+    fun textureFrameTelemetryEmitsWindowSummariesInsteadOfPerFrameEvents() {
+        val window = CarplayTextureFrameWindow()
+        var callbacks = 0
+        val summaries = mutableListOf<CarplayTextureFrameWindowSummary>()
+
+        repeat(601) { index ->
+            callbacks += 1
+            val frameNanos = 1_000_000_000L + index * 16_666_667L
+            window.onFrame(frameNanos)?.let(summaries::add)
+        }
+
+        assertEquals(601, callbacks)
+        assertEquals(2, summaries.size)
+        assertTrue(summaries.size < callbacks)
+        assertEquals(301, summaries.first().frames)
+        assertEquals(301, summaries.last().frames)
     }
 
     @Test

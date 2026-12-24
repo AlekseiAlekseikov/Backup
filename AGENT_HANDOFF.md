@@ -1,32 +1,50 @@
-# Agent handoff — Task 5 (CarPlay responsiveness)
+# Agent handoff — Task 6: CarPlay animations and built-in telemetry
 
-## Current status
+## Current state
 
-- Task 5 is still **open / not accepted as a performance fix**. The reported animation stutter's root cause, any before/after improvement, freeze behavior, and real-device lifecycle compatibility remain unverified.
-- Source/instrumentation baseline: branch `fix/v2`, commit `c819fc87314cbf1218d861bf1b1efc23f4767b9a`. The dedicated report is `docs/agent/REPORT_v73_task5_carplay.md`; it records the test results and evidence limitations. The report/test follow-up is scoped to Task 5 and was requested for the remote repository.
-- Before the report/test follow-up, `git fetch origin fix/v2` confirmed local `HEAD` and fetched remote tip both at `c819fc87314cbf1218d861bf1b1efc23f4767b9a`. Re-check local/remote equality after any further changes.
-- The v72 logs previously searched contain no `CARPLAY`/`CarPlay` events; they provide no CarPlay runtime cause or frame-rate baseline.
+- Active scope is only **Task 6 — CarPlay: анимации и встроенная телеметрия** from `/home/user/uploads/prompt_v74_rewritten.md`. Do not start Task 7 or revisit completed Task 5.
+- Checkout: `/home/user/voiceapp3_task5_lock_sound_resume_recovered`, branch `fix/v2`, local HEAD `056e9c8f6612b1a769f67f33f25f6c9cfdbffb42` (still uncommitted changes). At the last pre-edit audit local/tracking/queried `origin/fix/v2` matched that SHA; fetch and compare the actual remote again before final commit/push.
+- No commit, push, APK build, or install has been performed for Task 6. User authorized a Task-6-only ordinary commit/push at completion. No force-push; stop if remote moves/conflicts. Keep only confirmed Task 6 files plus handoff/report in the change set.
+- Build markers remain `versionCode=73`, `versionName=1.0.73`; do not claim a v74 build. Do not change unrelated task/version behavior without resolving it against the active scope.
 
-## Source finding and capy comparison
+## Confirmed implementation findings
 
-- Confirmed baseline issue: `CarplaySurfaceHost` initialized availability with `serviceAvailable()`. Because `ProjectionRenderBridge` is constructed during `MainActivity.onCreate`, `PackageManager.queryIntentServices()` ran synchronously on the Activity main thread. The source change defers this lookup to `bindOnHost()` on `CarplayHost` and measures it. This is a confirmed main-thread lookup, **not proof it caused the animation stutter**.
-- Reference clone: `/home/user/.cache/capy-reference`, commit `e39777c11c8eed28d1fd4af108d725525e270300`.
-- Both implementations gate attachment on render/lifecycle state and serialize ordinary host work. capy uses Flutter `TextureRegistry`/`SurfaceTextureEntry`; this app uses a native `TextureView` overlay over a WebView. Do not transplant Flutter texture ownership/release behavior.
-- capy's pause path reconciles synchronously on its caller; this app queues pause detach/reconcile on `CarplayHost` to avoid blocking the Activity main thread on synchronous OEM Binder/EGL work. The compatibility trade-off is **not verified on the Geely unit**.
-- Added diagnostics are edge/state based: render-session and connection generations; lifecycle transitions; callback enqueue/dispatch queue delay and thread; Surface generations/retirement; RPC timing/timeouts. Fixed-memory aggregates cover TextureView update intervals, geometry dispatch/processing, and active/resumed `Window.FrameMetrics`. Per-frame log spam is avoided; instrumentation overhead is not measured.
-- The app's periodic heartbeat remains disabled (`HEARTBEAT_MS=0`); capy's 10-second heartbeat was not re-enabled. No explicit frame pacing implementation was identified in either compared path.
+- Existing CarPlay instrumentation already covers callback enqueue/dispatch, FrameMetrics/TextureView/geometry windows, Surface lifecycle, RPC IDs/results/timeouts, and recovery/reconnect. No per-frame log statements were found in the existing aggregate paths.
+- Before this stage, inspected CarPlay host/bridge events went directly to `android.util.Log`; no CarPlay `AppLog` callsites were found. The supplied 40 log files had zero occurrences of the searched structured CarPlay markers. Generic `CARPLAY` text was not evidence of structured telemetry. Their timestamps appear in Nov–Dec 2026, later than the current session date 2026-10-22, so they are not current-run evidence.
+- `AppLog.init(this)` runs at Application startup. `AppLog.iAndVerbose` synchronously wrote to the main and verbose AppLog routes but discarded file results. `LogFiles` provides the existing dated main/verbose tiers and rotation/retention.
+- Completed whole-app capture/redirection audit: no stdout/stderr redirect, `Log.println` interception, global Logcat file reader, or general `android.util.Log`→AppLog redirect. `AppFileLogger` has no production callsites found; `LogKit.attach` is not a global Android Log capture. `AdbClient` reads only targeted adbd Logcat; `UiBridge.dev.getLogcat` is on-demand `CENTRAL_*:V` display-only capture (CarPlay tags are not in that filter). There was no alternate built-in CarPlay file path before this fix.
+- Read-only `capy` reference: `/tmp/task6-capy-reference-readonly`, commit `e39777c11c8eed28d1fd4af108d725525e270300`. Its Flutter texture ownership differs from this app's native TextureView; no Flutter ownership code was transplanted.
 
-## Test status
+## Task 6 changes currently in worktree
 
-- An initial targeted direct-JVM run reported 9 tests with 2 failures. Both were in test data/expectations: geometry timestamps were tiny nanosecond values despite a 50,000,000 ns bucket, and the coordinator expectation omitted the documented detach-before-TAKE_OVER call.
-- Those two test expectations were corrected without changing production code. The targeted 9-test run then passed, and the full Android-free CarPlay source/test subset passed **22/22 JUnit tests** across `CarplayAttachPolicyTest`, `CarplayContractTest`, `CarplayFrameMetricsTest`, `CarplayFrameRecoveryMarkerTest`, `CarplayFrameRecoveryPolicyTest`, and `CarplayRenderCoordinatorTest`.
-- The direct JVM run compiled with the cached Kotlin 2.2.0 compiler and Java 11 target. It excluded `CarplaySurfaceHost.kt` because that source depends on Android/OEM APIs; this is not a substitute for the Android Gradle test task.
-- `./gradlew :app:testDebugUnitTest`, `./gradlew :app:assembleDebug`, and `./gradlew :app:lintDebug` stopped before project tasks because Gradle 9.1 requires Java 17+ and only Java 11 is installed. `ANDROID_HOME`/`ANDROID_SDK_ROOT` are unset and `local.properties` points to an unavailable host SDK path. Full Android tests/build/lint are **NOT VERIFIED**.
-- No emulator/head-unit runtime test was performed. Animation performance, pause/surface ordering, reconnect stability, freeze behavior, and diagnostic overhead remain **NOT VERIFIED**.
+Modified:
+- `app/src/main/java/com/example/voiceapp3/tools/AppLog.kt` — added `logAndVerbose`, returning legacy-main, dated-main, and dated-verbose write receipts; `iAndVerbose` delegates to it. Buffered-before-init is distinguished from persisted output.
+- `app/src/main/java/com/example/voiceapp3/ui/ProjectionRenderBridge.kt` — routes CarPlay metrics/lifecycle/status-push-failure records through the new adapter; Android Auto's generic status-push failure remains on its previous Logcat path.
+- `app/src/main/kotlin/com/timhss/capyenergy/carplay/CarplaySurfaceHost.kt` — routes existing CarPlay connection, callback/RPC, Surface, lifecycle, recovery, and terminal-result markers through the adapter. No render/animation policy was changed.
+- `app/src/test/java/com/timhss/capyenergy/carplay/CarplayFrameMetricsTest.kt` — adds a high-frame-rate/no-per-frame-spam assertion.
 
-## Scope and next steps
+Added:
+- `app/src/main/java/com/example/voiceapp3/tools/CarplayAppTelemetry.kt` — AppLog bridge; masks with `LogRedact` on the writer thread.
+- `app/src/main/kotlin/com/timhss/capyenergy/carplay/CarplayTelemetryDispatcher.kt` — bounded single-writer queue (512 default, 64 reserved slots for important events), non-blocking producers, event ID, enqueue/dispatch monotonic times, queue delay/depth, bounded messages, coalesced drop/write-failure marker.
+- `app/src/test/java/com/timhss/capyenergy/carplay/CarplayTelemetryDispatcherTest.kt` — receipt mapping, queue priority, off-producer blocking check, loss handling, timing/correlation.
+- `app/src/test/java/com/timhss/capyenergy/carplay/CarplayTelemetryRedactionTest.kt` — password/SSID/MAC/IPv4 masking.
+- `app/src/test/java/com/example/voiceapp3/tools/AppLogDualTierWriteResultTest.kt` — AppLog receipt semantics; not executed in this environment.
 
-- Keep work limited to Task 5. Do not alter HVAC digital properties, preferences/backup behavior, removed status-bar buttons, unrelated behavior, or JIT.
-- After Java 17+ and a matching Android SDK are available, run `./gradlew :app:testDebugUnitTest`, `./gradlew :app:lintDebug`, and `./gradlew :app:assembleDebug` separately and record actual outputs.
-- On the Geely head unit, capture baseline and instrumented logs; exercise first frame, duplicate connect, Binder reconnect, Surface replacement, background/foreground, pause/detach ordering, and repeated UI transitions. Compare frame/queue/RPC aggregates and check for freezes and diagnostic overhead. Do not claim a root cause or performance improvement without those measurements.
-- No release or install was requested or performed. The user authorized only the Task 5 report/test follow-up and its remote update.
+Updated documentation:
+- `docs/carplay-task6-validation.md` — supersedes the stale ADB-logcat-first guidance with built-in AppLog routing, exact evidence, tests, and remaining acceptance boundaries.
+- `docs/agent/REPORT_v74_task6_carplay.md` — Task 6 report; details the change set and PASS/NOT VERIFIED evidence boundaries.
+- This `AGENT_HANDOFF.md` — Task 6 checkpoint.
+
+## Validation so far
+
+- Direct Android-free Kotlin/JUnit run (cached Kotlin 2.2.0 compiler, JVM target 11, JUnit 4.13.2): **29/29 passed**. Included six prior CarPlay classes (22 tests), new dispatcher/pipeline tests, redaction, and no-per-frame-spam coverage. Exact command and class list are in `docs/carplay-task6-validation.md`.
+- Adapter syntax smoke compile passed using a stubbed AppLog API; this is **not** an Android build or integration acceptance.
+- `git diff --check` passed. Source grep shows no direct `android.util.Log` calls remain in `CarplaySurfaceHost`; only the shared Android Auto status-push failure remains direct in `ProjectionRenderBridge`. CarPlay status failures use the adapter.
+- Android build/full Gradle tests/lint and head-unit smoothness/Surface/Binder/overhead remain **NOT VERIFIED**. Environment has OpenJDK 11, Gradle 9.1 requires Java 17+, and no Android SDK platform/`android.jar` is installed. Do not make manual `adb logcat` a gate or substitute.
+
+## Immediate next steps
+
+1. Review the actual full diff, including untracked files; verify `AppLog.logAndVerbose` callback/report semantics and all CarPlay markers are routed while no non-Task-6 code is included. Re-run `git diff --check` and the exact 29-test suite after any edits.
+2. Keep `AppLogDualTierWriteResultTest` listed as added but unrun unless an Android-capable Gradle environment becomes available. Do not claim the adapter smoke compile as a build.
+3. Finalize report/handoff evidence. Recheck `git status`, `git diff`, branch/HEAD, `git fetch --no-tags origin fix/v2`, and `git ls-remote` immediately before publishing. If origin moved or conflicts, stop without overwrite. If unchanged, create only the authorized Task 6 commit and ordinary push using the previously successful SSH route; no force push.
+4. Continue to label Android build and Geely head-unit acceptance **NOT VERIFIED**; no v74 identity/release claim while checkout markers remain v73.

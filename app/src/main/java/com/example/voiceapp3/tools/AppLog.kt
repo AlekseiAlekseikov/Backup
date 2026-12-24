@@ -185,11 +185,52 @@ object AppLog {
     // ───────────── обычные уровни ─────────────
     // Все методы не требуют Context (используют сохранённый из init).
     @JvmStatic fun i(tag: String, m: String) { Log.i(tag, m); enqueueOrWrite("INFO", tag, m, null) }
+    /** Confirmed results for the existing dated main and verbose AppLog tiers. */
+    data class DualTierWriteResult(
+        val main: LogFiles.Result,
+        val verbose: LogFiles.Result,
+        /** Null only when no main legacy-file attempt was made (for example, pre-init buffering). */
+        val legacyMainWritten: Boolean? = null,
+    ) {
+        val persistedBoth: Boolean get() =
+            main.written && verbose.written && legacyMainWritten == true
+        val bufferedBeforeInit: Boolean get() =
+            main.reason == "buffered_before_init" && verbose.reason == "buffered_before_init"
+    }
+
+    /**
+     * Write one structured event to both the main and verbose file tiers.
+     * Returns each dated-tier result; a queued/early-buffer event is not reported as persisted.
+     */
+    @JvmStatic
+    fun logAndVerbose(level: String, tag: String, m: String): DualTierWriteResult {
+        val normalized = when (level.uppercase(Locale.US)) {
+            "INFO" -> "INFO"
+            "WARN" -> "WARN"
+            "ERROR" -> "ERROR"
+            "DEBUG" -> "DEBUG"
+            else -> throw IllegalArgumentException("unsupported AppLog level: $level")
+        }
+        when (normalized) {
+            "INFO" -> Log.i(tag, m)
+            "WARN" -> Log.w(tag, m)
+            "ERROR" -> {
+                Log.e(tag, m)
+                runCatching { LogKit.errorSeen(tag, m) }
+            }
+            else -> Log.d(tag, m)
+        }
+        var legacyMainWritten: Boolean? = null
+        val main = enqueueOrWriteLine(normalized, tag, m, null) { written ->
+            legacyMainWritten = written
+        }
+        val verbose = enqueueOrWriteVerboseLine(normalized, tag, m)
+        return DualTierWriteResult(main, verbose, legacyMainWritten)
+    }
+
     /** Write one useful event to both the primary AppLog path and the bounded verbose tier. */
     @JvmStatic fun iAndVerbose(tag: String, m: String) {
-        Log.i(tag, m)
-        enqueueOrWriteLine("INFO", tag, m, null)
-        enqueueOrWriteVerboseLine("INFO", tag, m)
+        logAndVerbose("INFO", tag, m)
     }
     @JvmStatic fun w(tag: String, m: String, th: Throwable? = null) { Log.w(tag, m, th); enqueueOrWrite("WARN", tag, m, th) }
     @JvmStatic fun e(tag: String, m: String, th: Throwable? = null) {
@@ -254,7 +295,13 @@ object AppLog {
     private fun enqueueOrWrite(lvl: String, tag: String, msg: String, th: Throwable?): Boolean =
         enqueueOrWriteLine(lvl, tag, msg, th).written
 
-    private fun enqueueOrWriteLine(lvl: String, tag: String, msg: String, th: Throwable?): LogFiles.Result {
+    private fun enqueueOrWriteLine(
+        lvl: String,
+        tag: String,
+        msg: String,
+        th: Throwable?,
+        onLegacyMainWrite: ((Boolean) -> Unit)? = null,
+    ): LogFiles.Result {
         if (!inited) synchronized(lock) {
             if (!inited) {
                 val line = formatLine(lvl, tag, msg, th)
@@ -264,7 +311,7 @@ object AppLog {
                 return LogFiles.Result.fail("buffered_before_init")
             }
         }
-        return writeRaw(lvl, tag, msg, th)
+        return writeRaw(lvl, tag, msg, th, onLegacyMainWrite)
     }
 
     private fun enqueueOrWriteVerboseLine(lvl: String, tag: String, msg: String): LogFiles.Result {
@@ -427,7 +474,13 @@ object AppLog {
         return result
     }
 
-    private fun writeRaw(lvl: String, tag: String, msg: String, th: Throwable?): LogFiles.Result {
+    private fun writeRaw(
+        lvl: String,
+        tag: String,
+        msg: String,
+        th: Throwable?,
+        onLegacyMainWrite: ((Boolean) -> Unit)? = null,
+    ): LogFiles.Result {
         val c = ctx ?: return LogFiles.Result.fail("no_context")
         // §2.4 iter42: низкоуровневые ADB-трассы — в отдельный verbose-tier, мимо основного журнала.
         if (isVerboseLine(msg)) return writeVerboseRaw(lvl, tag, msg, c)
@@ -446,6 +499,7 @@ object AppLog {
         // (2) Второй (legacy) писатель `voiceapp3.log`: ограничен 16 МиБ × 2 архива.
         //     Пишется ДО основной записи и НЕ подменяет её; его отказ учитывается отдельно.
         val legacyOk = writeLegacy(c, line, th)
+        onLegacyMainWrite?.invoke(legacyOk)
         if (!legacyOk) {
             legacyFailures.incrementAndGet()
             writeFailures.incrementAndGet()
