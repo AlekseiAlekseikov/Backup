@@ -4,7 +4,7 @@
 
 - Checkout: `/home/user/voiceapp3_task5_lock_sound_resume_recovered`, branch `fix/v2`.
 - Source base at audit start and final pre-publication check: `056e9c8f6612b1a769f67f33f25f6c9cfdbffb42`. On the final refresh, local HEAD, fetched `origin/fix/v2` tracking ref, and `git ls-remote origin refs/heads/fix/v2` all matched that SHA.
-- At this pre-commit snapshot, the worktree contained 12 Task 6 implementation/test/documentation/handoff files listed below. No Task 6 commit, push, APK build, or install had occurred yet; publication is separately reported after the authorized push.
+- Historical pre-commit snapshot for this report: the worktree contained 12 Task 6 implementation/test/documentation/handoff files listed below. No Task 6 commit or push had occurred at that snapshot; see the publication update at the end of this report.
 - `app/build.gradle.kts` remains at `versionCode=73`, `versionName=1.0.73`; this is not presented as a v74 build.
 
 ## Re-audited evidence
@@ -69,3 +69,7 @@ The Android-free CarPlay suite plus pure `LogRedact.kt` was compiled with Kotlin
 | v74 build identity/release | **NOT VERIFIED / NOT CLAIMED** | Checkout markers remain v73; no APK was built or installed. |
 
 Detailed validation and remaining hardware steps: `docs/carplay-task6-validation.md`. Root continuation checkpoint: `AGENT_HANDOFF.md`.
+
+## Publication update
+
+After the owner added the new SSH public key, the explicit-key GitHub SSH authentication check succeeded. The ordinary, non-force push of Task 6 implementation commit `984a7c2e19ce435623bb6f99925da5a89270e435` advanced `fix/v2` from `056e9c8f6612b1a769f67f33f25f6c9cfdbffb42`; a subsequent `git ls-remote` confirmed the branch at `984a7c2e19ce435623bb6f99925da5a89270e435`. No private key material was added to this repository or printed in the report.

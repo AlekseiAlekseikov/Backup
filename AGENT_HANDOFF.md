@@ -3,8 +3,9 @@
 ## Current state
 
 - Active scope is only **Task 6 — CarPlay: анимации и встроенная телеметрия** from `/home/user/uploads/prompt_v74_rewritten.md`. Do not start Task 7 or revisit completed Task 5.
-- Checkout: `/home/user/voiceapp3_task5_lock_sound_resume_recovered`, branch `fix/v2`, local HEAD `056e9c8f6612b1a769f67f33f25f6c9cfdbffb42` (still uncommitted changes). At the last pre-edit audit local/tracking/queried `origin/fix/v2` matched that SHA; fetch and compare the actual remote again before final commit/push.
-- No commit, push, APK build, or install has been performed for Task 6. User authorized a Task-6-only ordinary commit/push at completion. No force-push; stop if remote moves/conflicts. Keep only confirmed Task 6 files plus handoff/report in the change set.
+- Checkout: `/home/user/voiceapp3_task5_lock_sound_resume_recovered`, branch `fix/v2`. Task 6 implementation commit `984a7c2e19ce435623bb6f99925da5a89270e435` (parent `056e9c8f6612b1a769f67f33f25f6c9cfdbffb42`) was pushed successfully after the owner added the SSH public key. Explicit-key SSH authentication succeeded; ordinary non-force push advanced the remote, and `git ls-remote` confirmed `fix/v2` at `984a7c2e19ce435623bb6f99925da5a89270e435`.
+- The prior default-key push failure was `Permission denied (publickey)`; it was resolved by using the newly authorized key. No force-push or overwrite was used. The private key is outside the repository and was not printed or added to any report.
+- A documentation-only follow-up records the publication outcome; it changes no source or tests. No APK build/install was performed.
 - Build markers remain `versionCode=73`, `versionName=1.0.73`; do not claim a v74 build. Do not change unrelated task/version behavior without resolving it against the active scope.
 
 ## Confirmed implementation findings
@@ -42,9 +43,9 @@ Updated documentation:
 - `git diff --check` passed. Source grep shows no direct `android.util.Log` calls remain in `CarplaySurfaceHost`; only the shared Android Auto status-push failure remains direct in `ProjectionRenderBridge`. CarPlay status failures use the adapter.
 - Android build/full Gradle tests/lint and head-unit smoothness/Surface/Binder/overhead remain **NOT VERIFIED**. Environment has OpenJDK 11, Gradle 9.1 requires Java 17+, and no Android SDK platform/`android.jar` is installed. Do not make manual `adb logcat` a gate or substitute.
 
-## Immediate next steps
+## Completion / publication
 
-1. Review the actual full diff, including untracked files; verify `AppLog.logAndVerbose` callback/report semantics and all CarPlay markers are routed while no non-Task-6 code is included. Re-run `git diff --check` and the exact 29-test suite after any edits.
-2. Keep `AppLogDualTierWriteResultTest` listed as added but unrun unless an Android-capable Gradle environment becomes available. Do not claim the adapter smoke compile as a build.
-3. Finalize report/handoff evidence. Recheck `git status`, `git diff`, branch/HEAD, `git fetch --no-tags origin fix/v2`, and `git ls-remote` immediately before publishing. If origin moved or conflicts, stop without overwrite. If unchanged, create only the authorized Task 6 commit and ordinary push using the previously successful SSH route; no force push.
-4. Continue to label Android build and Geely head-unit acceptance **NOT VERIFIED**; no v74 identity/release claim while checkout markers remain v73.
+- Source review, 29-test Android-free suite, five repeated dispatcher-test runs, adapter stub syntax smoke compile, and final diff check are recorded above and in `docs/agent/REPORT_v74_task6_carplay.md` / `docs/carplay-task6-validation.md`.
+- Task 6 implementation commit `984a7c2e19ce435623bb6f99925da5a89270e435` was pushed to `fix/v2` using the newly authorized SSH key. The push was ordinary and non-force; `git ls-remote` confirmed the remote at that commit before the documentation-only follow-up.
+- The follow-up updates only this handoff and the Task 6 report; it changes no source/tests. Do not expose or overwrite private SSH material.
+- Android build/full Gradle tests/lint and Geely head-unit smoothness, Surface/Binder behavior, and diagnostic overhead remain **NOT VERIFIED**. Checkout markers remain v73; no v74 build or release is claimed.
