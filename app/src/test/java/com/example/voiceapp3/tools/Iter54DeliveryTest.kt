@@ -313,14 +313,14 @@ class Iter54DeliveryTest {
         assertTrue("неизвестность НЕ повторяется вслепую",
             sound.contains("action=pending_no_retry"))
         val adb = src("AdbClient.kt")
-        assertTrue("terminal для upload lock_bind сохраняется до durable commit",
-            adb.contains("preserveEvidenceOnSuccess = prep.name == \"lock_bind\""))
+        assertTrue("durable evidence retention comes from the prepared operation",
+            adb.contains("preserveEvidenceOnSuccess = prep.preserveEvidence"))
         assertTrue("prepared DIRECT пишет terminal по заранее записанному evidence path",
             adb.contains("directScript(script, prep.nonce, prep.evidencePath)"))
         assertTrue("prepared DIRECT возвращает тот же путь для journal/reconciliation",
             adb.contains("directResult(name, script, rc, out, prep.nonce, prep)"))
-        assertTrue("evidence удаляется только после закрытия операции",
-            sound.contains("cleanupCommittedBindEvidence"))
+        assertTrue("LOCK_SOUND evidence is retained after journal completion",
+            sound.contains("retainCommittedEvidence") && sound.contains("task5_no_auto_delete"))
 
         val ttl = src("NetworkTtl.kt")
         assertTrue("TTL получает исход доставки", ttl.contains("TTL_DELIVERY"))

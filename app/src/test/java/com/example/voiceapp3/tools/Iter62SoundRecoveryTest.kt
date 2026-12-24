@@ -240,8 +240,9 @@ class Iter62SoundRecoveryTest {
         assertTrue("durable reason from ReconStep is not overwritten by its display reason",
             src.contains("val durable = step.persist ?: op.copy(reason = step.reason)") &&
                 src.contains("finishOpJournal(appCtx, durable, step.newState, durable.reason)"))
-        assertTrue("observer uses bounded verified long-script transport",
-            src.contains("AdbClient.executeScriptDetailed(\"lock_observe\", script, 15000") &&
+        assertTrue("observer uses retained, verified long-script transport",
+            src.contains("ScriptDelivery.prepare(\"lock_observe\", script, preserveEvidence = true)") &&
+                src.contains("AdbClient.executePrepared(prepared, 15000, expectRoot = false)") &&
                 src.contains("result.state != ScriptDelivery.State.RUN_CONFIRMED"))
         assertTrue("имя строится по production-схеме",
             src.contains("voiceapp3_\" + ScriptDelivery.sanitize(name) + \"_\""))

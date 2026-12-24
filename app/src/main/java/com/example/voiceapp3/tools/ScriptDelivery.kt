@@ -43,6 +43,11 @@ object ScriptDelivery {
     /** Верхняя граница разумного размера скрипта. */
     const val MAX_SCRIPT_BYTES = 512 * 1024
 
+    /** Read-only /proc scan bounds; crossing any bound makes a negative result unknown. */
+    const val MAX_PROC_SCAN_ENTRIES = 4096
+    const val MAX_PROC_CMDLINE_BYTES = 65536
+    const val MAX_PROC_TOTAL_CMDLINE_BYTES = 524288
+
     enum class Transport { DIRECT, UPLOAD }
 
     /**
@@ -308,33 +313,55 @@ object ScriptDelivery {
         terminalPath: String = ""
     ): String {
         val n = sanitize(nonce)
-        // ПОДОБОЛОЧКА обязательна: `exit N` внутри скрипта иначе завершит весь shell и маркер
-        // завершения не напечатается — «ответ есть, а маркера нет» снова стало бы догадкой.
-        //
-        // iter55 §5.1: маркер несёт НОМЕР ПОПЫТКИ. Без него строка `VAPP_DIRECT_DONE` в теле
-        // самого payload (эхо, сообщение об ошибке, чужой вывод) могла быть принята за
-        // завершение — terminal должен принадлежать ИМЕННО этой попытке.
-        //
-        // iter57 §5.1: при заданном [terminalPath] тот же shell оставляет на устройстве `rc=N`
-        // в `<path>.done`. Прямая отправка больше не «невосстановима»: после потери ответа
-        // terminal читается read-only ([evidenceCommand]), а не угадывается повтором.
-        val terminal = if (terminalPath.isEmpty()) "" else
-            // iter58 §4: `_VRC` снят один раз СРАЗУ после payload — здесь его не переснимаем.
-            // Дефект iter57: второй `_VRC=$?` захватывал код предыдущего `echo`, поэтому при
-            // payload `exit 7` в `<path>.done` попадал `rc=0`, и «завершено успешно» выводилось
-            // из собственного украшения обёртки, а не из кода возврата скрипта.
-            "; echo \"rc=\$_VRC\" > " + terminalPath + ".done 2>/dev/null; " +
-                "if [ -e " + terminalPath + ".done ]; then " +
-                "echo \"VAPP_DIRECT_TERMINAL_" + n + " written=1\"; else " +
-                "echo \"VAPP_DIRECT_TERMINAL_" + n + " written=0\"; fi; exit \$_VRC"
-        val body = if (terminalPath.isEmpty()) {
-            "( echo VAPP_DIRECT_STARTED_" + n + "; " + script + "\n) ; echo " +
+        if (terminalPath.isEmpty()) {
+            // Compatibility path for callers without a prepared durable identity.
+            return "( echo VAPP_DIRECT_STARTED_" + n + "; " + script + "\n) ; echo " +
                 "\"VAPP_DIRECT_DONE_" + n + " rc=\$?\""
-        } else {
-            "( echo VAPP_DIRECT_STARTED_" + n + "; " + script + "\n) ; _VRC=\$?; " +
-                "echo \"VAPP_DIRECT_DONE_" + n + " rc=\$_VRC\"" + terminal
         }
-        return body
+        // Keep the exact prepared evidence path as a standalone argv token ($0) for the full
+        // wrapper lifetime. A command-string substring is not process evidence.
+        val body = """
+            p=${'$'}0
+            if [ -e "${'$'}p" ] || [ -L "${'$'}p" ] || [ -e "${'$'}p.started" ] ||
+               [ -L "${'$'}p.started" ] || [ -e "${'$'}p.done" ] || [ -L "${'$'}p.done" ]; then
+              echo "VAPP_DIRECT_COLLISION_${n} reason=evidence_exists"
+              exit 96
+            fi
+            if (set -C; printf 'started=1\n' > "${'$'}p.started") 2>/dev/null; then
+              _S=${'$'}(cat "${'$'}p.started" 2>/dev/null)
+              _SL=${'$'}(wc -l < "${'$'}p.started" 2>/dev/null | tr -d '[:space:]')
+              _SB=${'$'}(wc -c < "${'$'}p.started" 2>/dev/null | tr -d '[:space:]')
+              if [ "${'$'}_S" != "started=1" ] || [ "${'$'}_SL" != "1" ] || [ "${'$'}_SB" != "10" ]; then
+                echo "VAPP_DIRECT_COLLISION_${n} reason=started_readback"
+                exit 96
+              fi
+            else
+              echo "VAPP_DIRECT_COLLISION_${n} reason=started_exists"
+              exit 96
+            fi
+            (
+              echo VAPP_DIRECT_STARTED_${n}
+              $script
+            )
+            _VRC=${'$'}?
+            if (set -C; printf 'rc=%s\n' "${'$'}_VRC" > "${'$'}p.done") 2>/dev/null; then
+              _D=${'$'}(cat "${'$'}p.done" 2>/dev/null)
+              _DL=${'$'}(wc -l < "${'$'}p.done" 2>/dev/null | tr -d '[:space:]')
+              _DB=${'$'}(wc -c < "${'$'}p.done" 2>/dev/null | tr -d '[:space:]')
+              _EXPECT=${'$'}(( ${'$'}{#_D} + 1))
+              if [ "${'$'}_D" = "rc=${'$'}_VRC" ] && [ "${'$'}_DL" = "1" ] && [ "${'$'}_DB" = "${'$'}_EXPECT" ]; then
+                _TERM=1
+              else
+                _TERM=0
+              fi
+            else
+              _TERM=0
+            fi
+            echo "VAPP_DIRECT_DONE_${n} rc=${'$'}_VRC"
+            echo "VAPP_DIRECT_TERMINAL_${n} written=${'$'}_TERM"
+            exit "${'$'}_VRC"
+        """.trimIndent()
+        return "sh -c " + shellQuote(body) + " " + shellQuote(terminalPath)
     }
 
     /**
@@ -357,26 +384,34 @@ object ScriptDelivery {
         prepared: Prepared? = null
     ): Result {
         val plan = prepared?.plan ?: plan(name, script)
-        // iter57 §5.1: доказал ли САМ shell, что terminal лёг на устройство. Только в этом случае
-        // путь-свидетельство попадает в результат: без файла `Unknown` нечем разрешать, и
-        // выдавать nonce из stdout за восстанавливаемое свидетельство нельзя.
-        val termWritten = nonce.isNotEmpty() && out.contains(
-            "VAPP_DIRECT_TERMINAL_" + sanitize(nonce) + " written=1"
-        )
-        val evidence = if (termWritten) plan.path else ""
+        val n = sanitize(nonce)
+        val hasPreparedEvidence = prepared?.evidencePath?.isNotEmpty() == true
+        val terminalLines = if (nonce.isEmpty()) emptyList() else
+            Regex("(?m)^VAPP_DIRECT_TERMINAL_${Regex.escape(n)} written=1$")
+                .findAll(out).toList()
+        val termWritten = hasPreparedEvidence && terminalLines.size == 1
+        val evidence = if (hasPreparedEvidence) prepared!!.evidencePath else ""
+        val collision = hasPreparedEvidence && Regex(
+            "(?m)^VAPP_DIRECT_COLLISION_${Regex.escape(n)} reason=[^\\r\\n]+$"
+        ).containsMatchIn(out)
         val lost = out.contains("ERR_ADB_TIMEOUT") || out.contains("ERR_ADB_")
-        val marker = if (nonce.isEmpty()) Regex("VAPP_DIRECT_DONE rc=(-?\\d+)")
-        else Regex("VAPP_DIRECT_DONE_" + Regex.escape(sanitize(nonce)) + " rc=(-?\\d+)")
+        val marker = if (nonce.isEmpty()) Regex("(?m)^VAPP_DIRECT_DONE rc=(-?\\d+)$")
+        else Regex("(?m)^VAPP_DIRECT_DONE_" + Regex.escape(n) + " rc=(-?\\d+)$")
         val doneLines = marker.findAll(out).toList()
         return when {
-            // Ровно один маркер этой попытки: два и больше — не terminal, а мусор/подделка.
-            doneLines.size == 1 -> {
+            collision -> Result(
+                rc, out, plan, 1, State.COLLISION, false, false, "", false,
+                contentKind = "direct_collision", evidencePath = evidence,
+                transportRc = rc, payloadRc = RC_UNKNOWN
+            )
+            // Prepared identities are confirmed only when the wrapper's exact .done readback
+            // succeeded; an stdout DONE marker by itself is not durable evidence.
+            doneLines.size == 1 && (!hasPreparedEvidence || termWritten) -> {
                 val payload = doneLines.first().groupValues[1].toIntOrNull()
                 Result(
                     payload ?: rc, out, plan, 1,
                     State.RUN_CONFIRMED, true, false, "", false, contentKind = "direct_marker",
                     evidencePath = evidence,
-                    // iter59 §7: код маркера — код PAYLOAD; rc транспорта хранится отдельно.
                     transportRc = rc,
                     payloadRc = payload ?: RC_UNKNOWN
                 )
@@ -385,7 +420,6 @@ object ScriptDelivery {
                 rc, out, plan, 1, State.RUN_UNKNOWN, false, false, "", true,
                 contentKind = if (lost) "direct_none" else "direct_no_terminal",
                 evidencePath = evidence,
-                // iter59 §7: без маркера код payload НЕ доказан — в `payloadRc` его нет.
                 transportRc = rc, payloadRc = RC_UNKNOWN
             )
         }
@@ -428,7 +462,9 @@ object ScriptDelivery {
         val name: String,
         val nonce: String,
         val script: String,
-        val plan: Plan
+        val plan: Plan,
+        /** Durable side-effect operation: force file transport and retain all evidence files. */
+        val preserveEvidence: Boolean = false
     ) {
         /**
          * Путь устройства, по которому лежит (или не лежит) свидетельство исполнения:
@@ -441,22 +477,33 @@ object ScriptDelivery {
         val evidencePath: String get() = plan.path
 
         fun wire(): String =
-            "name=$name nonce=$nonce ${plan.wire()} evidence=${evidencePath.ifEmpty { "none" }}"
+            "name=$name nonce=$nonce ${plan.wire()} evidence=${evidencePath.ifEmpty { "none" }} " +
+                "preserve_evidence=${if (preserveEvidence) 1 else 0}"
     }
 
     /** Подготовить доставку (без отправки). Один nonce на попытку и на её свидетельство. */
     fun prepare(
         name: String,
         script: String,
-        nonce: String = newNonce()
+        nonce: String = newNonce(),
+        preserveEvidence: Boolean = false
     ): Prepared {
-        val safe = sanitize(nonce)
-        val plan0 = plan(name, script, safe)
-        // Для прямого транспорта путь считается так же: terminal пишется в `<path>.done` той же
-        // командой, что исполняет скрипт. Для «слишком большой» — пути нет (отправки не будет).
-        val plan = if (plan0.transport == Transport.DIRECT)
-            plan0.copy(path = pathFor(name, safe)) else plan0
-        return Prepared(sanitize(name), safe, script, plan)
+        val safeName = sanitize(name)
+        val safeNonce = sanitize(nonce)
+        val plan0 = plan(safeName, script, safeNonce)
+        // A durable side-effect operation must have a real, retained .sh and sidecar markers.
+        // It therefore uses the collision-checked upload path even when the payload is small.
+        val plan = when {
+            plan0.reason.startsWith("script_too_large") -> plan0
+            preserveEvidence && plan0.transport == Transport.DIRECT -> plan0.copy(
+                transport = Transport.UPLOAD,
+                chunks = ScriptChunker.chunks(script).size,
+                path = pathFor(safeName, safeNonce)
+            )
+            plan0.transport == Transport.DIRECT -> plan0.copy(path = pathFor(safeName, safeNonce))
+            else -> plan0
+        }
+        return Prepared(safeName, safeNonce, script, plan, preserveEvidence)
     }
 
     // ─────────────────────────── команды устройства ───────────────────────────
@@ -467,28 +514,107 @@ object ScriptDelivery {
      * `CREATED` — файл наш и пуст; `EXISTS` — имя занято (чужой/старый файл): НЕ перезаписываем
      * и НЕ удаляем, берём другой nonce.
      */
-    fun createCommand(path: String): String =
-        "if (set -C; : > " + path + ") 2>/dev/null; then echo CREATED; else echo EXISTS; fi"
+    fun createCommand(path: String): String {
+        val qPath = shellQuote(path)
+        val qStarted = shellQuote("$path.started")
+        val qDone = shellQuote("$path.done")
+        return "if [ -e $qPath ] || [ -L $qPath ] || [ -e $qStarted ] || [ -L $qStarted ] || " +
+            "[ -e $qDone ] || [ -L $qDone ]; then echo EXISTS; " +
+            "elif (set -C; : > $qPath) 2>/dev/null; then echo CREATED; else echo EXISTS; fi"
+    }
 
     /**
-     * Полная команда запуска: сверка размера И содержимого, затем terminal-файл и запуск.
-     *
-     * iter53 §6.2.4: раньше при отсутствии `cksum` (`CS` пустой) скрипт ВСЁ РАВНО запускался с
-     * `checked=0`, то есть «сверено» означало «не сверяли». Теперь:
-     *  • содержимое сверяется первым доступным инструментом: `cksum` → `md5sum` → `od|awk`;
-     *  • если ни одного нет — скрипт НЕ запускается (`exit 97`), а не «запускается без проверки»;
-     *  • перед `sh` пишется `<path>.started`, чтобы поздняя сверка отличала «начал» от «не начал»;
-     *  • `rm` файла до запуска выполняется только там, где запуск ДОКАЗАННО не состоялся, и
-     *    `rm`+`echo` больше не маскируют код возврата (rc берётся от `rm`).
+     * Verify the uploaded file, then run it. Durable operations retain the script and both
+     * no-clobber markers, and keep [path] as an exact $0 argv token for the whole wrapper.
      */
     fun runCommand(
         path: String,
         expectedBytes: Int,
         expectedCksum: Long,
         expectedMd5: String = "",
-        expectedOdsum: Long = -1L
+        expectedOdsum: Long = -1L,
+        retainEvidence: Boolean = false
     ): String {
         val odExpr = "{for(i=1;i<=NF;i++){s=(s*131+${'$'}i)%4294967296}} END{printf \"%d\\n\", s}"
+        if (retainEvidence) {
+            val qPath = shellQuote(path)
+            val body = """
+                p=${'$'}0
+                if [ -L "${'$'}p" ] || [ ! -f "${'$'}p" ]; then
+                  echo "ERR_SCRIPT_EVIDENCE_PATH reason=not_regular"
+                  exit 99
+                fi
+                if [ -e "${'$'}p.started" ] || [ -L "${'$'}p.started" ] ||
+                   [ -e "${'$'}p.done" ] || [ -L "${'$'}p.done" ]; then
+                  echo "ERR_SCRIPT_EVIDENCE_COLLISION reason=sidecar_exists"
+                  exit 96
+                fi
+                SZ=${'$'}(wc -c < "${'$'}p" 2>/dev/null | tr -d '[:space:]')
+                echo "SCRIPT_BYTES=${'$'}SZ EXPECTED=$expectedBytes"
+                if [ "${'$'}SZ" != "$expectedBytes" ]; then
+                  echo "ERR_SCRIPT_UPLOAD size expected=$expectedBytes actual=${'$'}SZ"
+                  exit 99
+                fi
+                KIND=none; GOT=none
+                if command -v cksum >/dev/null 2>&1; then
+                  GOT=${'$'}(cksum < "${'$'}p" 2>/dev/null | awk '{print ${'$'}1}')
+                  [ -n "${'$'}GOT" ] && KIND=cksum
+                fi
+                if [ "${'$'}KIND" = none ] && command -v md5sum >/dev/null 2>&1; then
+                  GOT=${'$'}(md5sum < "${'$'}p" 2>/dev/null | awk '{print ${'$'}1}')
+                  [ -n "${'$'}GOT" ] && KIND=md5
+                fi
+                ${if (expectedOdsum >= 0L) "if [ \"${'$'}KIND\" = none ]; then GOT=\$(od -An -tu1 -v < \"${'$'}p\" 2>/dev/null | awk '$odExpr'); [ -n \"${'$'}GOT\" ] && KIND=odsum; fi" else ""}
+                echo "SCRIPT_CONTENT_KIND=${'$'}KIND GOT=${'$'}GOT EXPECT_CS=$expectedCksum EXPECT_MD5=$expectedMd5 EXPECT_OD=${if (expectedOdsum >= 0L) expectedOdsum else -1}"
+                BAD=0
+                case "${'$'}KIND" in
+                  cksum) [ "${'$'}GOT" = "$expectedCksum" ] || BAD=1 ;;
+                  ${if (expectedMd5.isNotEmpty()) "md5) [ \"${'$'}GOT\" = \"$expectedMd5\" ] || BAD=1 ;;" else ""}
+                  ${if (expectedOdsum >= 0L) "odsum) [ \"${'$'}GOT\" = \"$expectedOdsum\" ] || BAD=1 ;;" else ""}
+                  *) BAD=2 ;;
+                esac
+                if [ "${'$'}BAD" != 0 ]; then
+                  echo "ERR_SCRIPT_UPLOAD content kind=${'$'}KIND got=${'$'}GOT"
+                  if [ "${'$'}BAD" = 2 ]; then exit 97; else exit 98; fi
+                fi
+                echo "SCRIPT_CONTENT_OK checked=1 kind=${'$'}KIND"
+                if (set -C; printf 'started=1\n' > "${'$'}p.started") 2>/dev/null; then
+                  _S=${'$'}(cat "${'$'}p.started" 2>/dev/null); _SRC=${'$'}?
+                  _SL=${'$'}(wc -l < "${'$'}p.started" 2>/dev/null | tr -d '[:space:]')
+                  _SB=${'$'}(wc -c < "${'$'}p.started" 2>/dev/null | tr -d '[:space:]')
+                  if [ "${'$'}_SRC" != "0" ] || [ "${'$'}_S" != "started=1" ] ||
+                     [ "${'$'}_SL" != "1" ] || [ "${'$'}_SB" != "10" ]; then
+                    echo "ERR_SCRIPT_EVIDENCE_START reason=readback_mismatch"
+                    exit 96
+                  fi
+                else
+                  echo "ERR_SCRIPT_EVIDENCE_COLLISION reason=started_exists"
+                  exit 96
+                fi
+                echo "SCRIPT_EVIDENCE_STARTED path=${'$'}p"
+                sh "${'$'}p"
+                RC=${'$'}?
+                if (set -C; printf 'rc=%s\n' "${'$'}RC" > "${'$'}p.done") 2>/dev/null; then
+                  _D=${'$'}(cat "${'$'}p.done" 2>/dev/null); _DRC=${'$'}?
+                  _DL=${'$'}(wc -l < "${'$'}p.done" 2>/dev/null | tr -d '[:space:]')
+                  _DB=${'$'}(wc -c < "${'$'}p.done" 2>/dev/null | tr -d '[:space:]')
+                  _EXPECT=$((${'$'}{#RC} + 4))
+                  if [ "${'$'}_DRC" = "0" ] && [ "${'$'}_D" = "rc=${'$'}RC" ] &&
+                     [ "${'$'}_DL" = "1" ] && [ "${'$'}_DB" = "${'$'}_EXPECT" ]; then
+                    TERM=1
+                  else
+                    TERM=0
+                  fi
+                else
+                  TERM=0
+                fi
+                echo "SCRIPT_RUN_DONE rc=${'$'}RC terminal_written=${'$'}TERM"
+                exit "${'$'}RC"
+            """.trimIndent().replace("${'$'}", "${'$'}")
+            return "sh -c " + shellQuote(body) + " " + qPath
+        }
+
+        // Generic non-durable delivery retains its existing cleanup policy.
         return "chmod 700 $path 2>/dev/null; " +
             "SZ=\$(wc -c < $path 2>/dev/null); " +
             "echo \"SCRIPT_BYTES=\$SZ EXPECTED=$expectedBytes\"; " +
@@ -541,51 +667,172 @@ object ScriptDelivery {
             "if $check; then echo \"RM_FAIL rc=\$RMC exists=1\"; else echo \"RM_OK rc=\$RMC exists=0\"; fi"
     }
 
-    /** Read-only: delivery evidence plus a bounded scan for a still-running exact script path. */
-    fun evidenceCommand(path: String): String {
+    /** Read-only evidence read plus an exact NUL-delimited argv scan. */
+    fun evidenceCommand(
+        path: String,
+        procRoot: String = "/proc",
+        maxEntries: Int = MAX_PROC_SCAN_ENTRIES,
+        maxCmdlineBytes: Int = MAX_PROC_CMDLINE_BYTES,
+        maxTotalCmdlineBytes: Int = MAX_PROC_TOTAL_CMDLINE_BYTES
+    ): String {
         val qPath = shellQuote(path)
         val qStarted = shellQuote("$path.started")
         val qDone = shellQuote("$path.done")
+        val parentPath = path.substringBeforeLast('/', ".").ifEmpty { "/" }
+        val qParent = shellQuote(parentPath)
+        val qProcRoot = shellQuote(procRoot)
+        val limit = maxEntries.coerceIn(1, MAX_PROC_SCAN_ENTRIES)
+        val byteLimit = maxCmdlineBytes.coerceIn(1, MAX_PROC_CMDLINE_BYTES)
+        val totalByteLimit = maxTotalCmdlineBytes.coerceIn(1, MAX_PROC_TOTAL_CMDLINE_BYTES)
         return """
             p=$qPath
-            echo "SH=${'$'}([ -e $qPath ] && echo 1 || echo 0)"
-            echo "STARTED=${'$'}([ -e $qStarted ] && echo 1 || echo 0)"
-            echo "DONE=${'$'}(cat $qDone 2>/dev/null)"
-            echo "PRESENT=${'$'}([ -e $qPath ] && echo 1 || echo 0)"
-            self=${'$'}${'$'}
-            active=0; scanned=0; unreadable=0; limited=0
-            for f in /proc/[0-9]*/cmdline; do
-              [ -e "${'$'}f" ] || continue
-              [ "${'$'}f" = "/proc/${'$'}self/cmdline" ] && continue
-              scanned=${'$'}((scanned+1))
-              if [ "${'$'}scanned" -gt 4096 ]; then limited=1; break; fi
-              if [ ! -r "${'$'}f" ]; then unreadable=${'$'}((unreadable+1)); continue; fi
-              cmd=${'$'}(tr '\000' ' ' < "${'$'}f" 2>/dev/null); tr_rc=${'$'}?
-              if [ "${'$'}tr_rc" != "0" ]; then
-                if [ -e "${'$'}f" ]; then unreadable=${'$'}((unreadable+1)); fi
-                continue
+            parent=$qParent
+            if [ -L $qStarted ]; then
+              STARTED=unknown
+            elif [ -e $qStarted ]; then
+              if [ ! -f $qStarted ] || [ ! -r $qStarted ]; then STARTED=unknown
+              else
+                _S=${'$'}(cat $qStarted 2>/dev/null); _SRC=${'$'}?
+                _SL=${'$'}(wc -l < $qStarted 2>/dev/null | tr -d '[:space:]')
+                _SB=${'$'}(wc -c < $qStarted 2>/dev/null | tr -d '[:space:]')
+                if [ "${'$'}_SRC" = "0" ] && [ "${'$'}_S" = "started=1" ] &&
+                   [ "${'$'}_SL" = "1" ] && [ "${'$'}_SB" = "10" ]; then STARTED=1
+                else STARTED=unknown; fi
               fi
-              case "${'$'}cmd" in *"${'$'}p"*) active=1; break ;; esac
-            done
+            elif [ -d ${'$'}parent ] && [ -r ${'$'}parent ] && [ -x ${'$'}parent ]; then
+              STARTED=0
+            else STARTED=unknown; fi
+
+            if [ -L $qDone ]; then
+              DONE=unknown
+            elif [ -e $qDone ]; then
+              if [ ! -f $qDone ] || [ ! -r $qDone ]; then DONE=unknown
+              else
+                _D=${'$'}(awk 'NR == 1 && ${'$'}0 ~ /^rc=-?[0-9]+${'$'}/ { value=${'$'}0; next }
+                  { bad=1 }
+                  END { if (NR == 1 && bad != 1 && value != "") print value; else exit 1 }' $qDone 2>/dev/null)
+                _DRC=${'$'}?
+                _DL=${'$'}(wc -l < $qDone 2>/dev/null | tr -d '[:space:]')
+                _DB=${'$'}(wc -c < $qDone 2>/dev/null | tr -d '[:space:]')
+                _EXPECT=$((${'$'}{#_D} + 1))
+                if [ "${'$'}_DRC" = "0" ] && [ "${'$'}_DL" = "1" ] &&
+                   [ "${'$'}_DB" = "${'$'}_EXPECT" ]; then DONE=${'$'}_D
+                else DONE=malformed; fi
+              fi
+            elif [ -d ${'$'}parent ] && [ -r ${'$'}parent ] && [ -x ${'$'}parent ]; then
+              DONE=
+            else DONE=unknown; fi
+
+            if [ -L $qPath ]; then PRESENT=unknown
+            elif [ -f $qPath ]; then PRESENT=1
+            elif [ -e $qPath ]; then PRESENT=unknown
+            elif [ -d ${'$'}parent ] && [ -r ${'$'}parent ] && [ -x ${'$'}parent ]; then PRESENT=0
+            else PRESENT=unknown; fi
+            echo "DONE=${'$'}DONE"
+            echo "STARTED=${'$'}STARTED"
+            echo "PRESENT=${'$'}PRESENT"
+
+            root=$qProcRoot
+            self=${'$'}${'$'}
+            active=0; scanned=0; unreadable=0; limited=0; total_bytes=0
+            root_readable=0; target_hex=; target_hex_rc=1
+            if [ -d "${'$'}root" ] && [ -r "${'$'}root" ] && [ -x "${'$'}root" ]; then root_readable=1; fi
+            target_hex=${'$'}(printf '%s' "${'$'}p" | od -An -v -tx1 2>/dev/null | tr -d '[:space:]')
+            target_hex_rc=${'$'}?
+            if [ "${'$'}target_hex_rc" != "0" ] || [ -z "${'$'}target_hex" ]; then unreadable=${'$'}((unreadable+1)); fi
+            if [ "${'$'}root_readable" = "1" ]; then
+              for d in "${'$'}root"/[0-9]*; do
+                pid=${'$'}{d##*/}
+                case "${'$'}pid" in ''|*[!0-9]*) continue ;; esac
+                [ "${'$'}pid" = "${'$'}self" ] && continue
+                if [ ! -d "${'$'}d" ]; then
+                  if [ -e "${'$'}d" ] || [ -L "${'$'}d" ]; then unreadable=${'$'}((unreadable+1)); fi
+                  continue
+                fi
+                if [ "${'$'}scanned" -ge "$limit" ]; then limited=1; break; fi
+                scanned=${'$'}((scanned+1))
+                f="${'$'}d/cmdline"
+                if [ -L "${'$'}f" ] || [ ! -e "${'$'}f" ] || [ ! -r "${'$'}f" ]; then
+                  if [ -d "${'$'}d" ]; then unreadable=${'$'}((unreadable+1)); fi
+                  continue
+                fi
+                cmd_bytes=${'$'}(wc -c < "${'$'}f" 2>/dev/null | tr -d '[:space:]')
+                case "${'$'}cmd_bytes" in ''|*[!0-9]*) unreadable=${'$'}((unreadable+1)); continue ;; esac
+                if [ "${'$'}cmd_bytes" -gt "$byteLimit" ]; then unreadable=${'$'}((unreadable+1)); continue; fi
+                next_total=${'$'}((total_bytes + cmd_bytes))
+                if [ "${'$'}next_total" -gt "$totalByteLimit" ]; then limited=1; break; fi
+                total_bytes=${'$'}next_total
+                cmd_hex=${'$'}(od -An -v -tx1 "${'$'}f" 2>/dev/null); od_rc=${'$'}?
+                if [ "${'$'}od_rc" != "0" ]; then
+                  if [ -d "${'$'}d" ]; then unreadable=${'$'}((unreadable+1)); fi
+                  continue
+                fi
+                token=; found=0; bad_hex=0
+                for byte in ${'$'}cmd_hex; do
+                  case "${'$'}byte" in
+                    00)
+                      if [ "${'$'}token" = "${'$'}target_hex" ]; then found=1; fi
+                      token=
+                      ;;
+                    [0123456789abcdef][0123456789abcdef]) token="${'$'}{token}${'$'}byte" ;;
+                    *) bad_hex=1; break ;;
+                  esac
+                done
+                if [ "${'$'}bad_hex" = "0" ] && [ -n "${'$'}token" ] &&
+                   [ "${'$'}token" = "${'$'}target_hex" ]; then found=1; fi
+                if [ "${'$'}found" = "1" ]; then active=1; break; fi
+                if [ "${'$'}bad_hex" = "1" ] || [ -n "${'$'}token" ]; then
+                  unreadable=${'$'}((unreadable+1))
+                fi
+              done
+            else
+              unreadable=${'$'}((unreadable+1))
+            fi
             if [ "${'$'}active" = "1" ]; then
               echo "PROCESS_SCAN=active_found"
-            elif [ "${'$'}unreadable" = "0" ] && [ "${'$'}limited" = "0" ] && [ "${'$'}scanned" -gt "0" ]; then
+            elif [ "${'$'}root_readable" = "1" ] && [ "${'$'}unreadable" = "0" ] &&
+                 [ "${'$'}limited" = "0" ] && [ "${'$'}scanned" -gt "0" ]; then
               echo "PROCESS_SCAN=complete"
             else
               echo "PROCESS_SCAN=incomplete"
             fi
             echo "ACTIVE=${'$'}active SCANNED=${'$'}scanned UNREADABLE=${'$'}unreadable LIMITED=${'$'}limited"
-        """.trimIndent()
+        """.trimIndent().replace("${'$'}", "${'$'}")
     }
 
     /** POSIX shell quoting for paths read from a journal. */
     private fun shellQuote(value: String): String =
         "'" + value.replace("'", "'\\''") + "'"
 
-    /** Чтение terminal-файла операции (короткая read-only команда). */
-    fun doneCommand(path: String): String =
-        "echo \"DONE=\$(cat $path.done 2>/dev/null)\"; " +
-            "echo \"PRESENT=\$([ -e $path ] && echo 1 || echo 0)\""
+    /** Read-only terminal read: only the exact, one-line no-clobber `.done` format is accepted. */
+    fun doneCommand(path: String): String {
+        val qPath = shellQuote(path)
+        val qDone = shellQuote("$path.done")
+        return """
+            d=$qDone
+            if [ -L "${'$'}d" ]; then DONE=unknown
+            elif [ -f "${'$'}d" ] && [ -r "${'$'}d" ]; then
+              _D=${'$'}(awk 'NR == 1 && ${'$'}0 ~ /^rc=-?[0-9]+${'$'}/ { value=${'$'}0; next }
+                { bad=1 }
+                END { if (NR == 1 && bad != 1 && value != "") print value; else exit 1 }' "${'$'}d" 2>/dev/null)
+              _DRC=${'$'}?
+              _DL=${'$'}(wc -l < "${'$'}d" 2>/dev/null | tr -d '[:space:]')
+              _DB=${'$'}(wc -c < "${'$'}d" 2>/dev/null | tr -d '[:space:]')
+              _EXPECT=${'$'}(( ${'$'}{#_D} + 1))
+              if [ "${'$'}_DRC" = "0" ] && [ "${'$'}_DL" = "1" ] &&
+                 [ "${'$'}_DB" = "${'$'}_EXPECT" ]; then DONE=${'$'}_D
+              else DONE=malformed; fi
+            elif [ -e "${'$'}d" ]; then DONE=unknown
+            else DONE=none; fi
+            echo "DONE=${'$'}DONE"
+            p=$qPath
+            if [ -L "${'$'}p" ]; then PRESENT=unknown
+            elif [ -f "${'$'}p" ]; then PRESENT=1
+            elif [ -e "${'$'}p" ]; then PRESENT=unknown
+            else PRESENT=0; fi
+            echo "PRESENT=${'$'}PRESENT"
+        """.trimIndent().replace("${'$'}", "${'$'}")
+    }
 
     // ─────────────────────────── доставка ───────────────────────────
 
@@ -600,7 +847,9 @@ object ScriptDelivery {
         /** Keep the terminal until the caller durably commits its operation journal. */
         preserveEvidenceOnSuccess: Boolean = false
     ): Result {
-        val plan = plan(name, script, nonce)
+        val durableEvidence = preserveEvidenceOnSuccess
+        val prepared = prepare(name, script, nonce, preserveEvidence = durableEvidence)
+        val plan = prepared.plan
         if (plan.reason.startsWith("script_too_large")) {
             return Result(1, "ERR_SCRIPT_TOO_LARGE: bytes=${plan.bytes} limit=$MAX_SCRIPT_BYTES",
                 plan, 0, State.TOO_LARGE, false, false, "", false,
@@ -636,7 +885,9 @@ object ScriptDelivery {
                     rc = rcCreate, out = "ERR_SCRIPT_PATH_COLLISION: $outCreate",
                     plan = plan.copy(path = path), attempts = attempt,
                     state = State.COLLISION, sizeChecked = false, contentChecked = false,
-                    leftoverPath = "", mayHaveRun = false
+                    leftoverPath = path, mayHaveRun = false,
+                    contentKind = "path_collision", evidencePath = path,
+                    transportRc = rcCreate, payloadRc = RC_UNKNOWN
                 )
             }
             if (!created) {
@@ -657,6 +908,14 @@ object ScriptDelivery {
                 }
             }
             if (chunkFailed) {
+                if (durableEvidence) {
+                    return Result(
+                        rc = lastRc, out = lastOut, plan = plan.copy(path = path), attempts = attempt,
+                        state = State.UPLOAD_INCOMPLETE, sizeChecked = false, contentChecked = false,
+                        leftoverPath = path, mayHaveRun = false, contentKind = "chunk_incomplete",
+                        evidencePath = path, transportRc = lastRc, payloadRc = RC_UNKNOWN
+                    )
+                }
                 cleanup(path, exec, expectRoot)
                 continue
             }
@@ -664,12 +923,41 @@ object ScriptDelivery {
             // 3) Сверка + запуск. Ответ мог потеряться ПОСЛЕ запуска — это отдельная фаза.
             val bytes = script.toByteArray(StandardCharsets.UTF_8)
             val (rcRun, outRun) = exec(
-                runCommand(path, plan.bytes, plan.cksum, md5Hex(bytes), odsum(bytes)),
+                runCommand(path, plan.bytes, plan.cksum, md5Hex(bytes), odsum(bytes),
+                    retainEvidence = durableEvidence),
                 timeoutMs + 15000, expectRoot
             )
             lastRc = rcRun
             lastOut = outRun
-            val explicitNoRun = outRun.contains("ERR_SCRIPT_UPLOAD")
+            val noRunMarker = Regex(
+                "(?m)^ERR_SCRIPT_(?:UPLOAD|EVIDENCE_(?:START|COLLISION|PATH))(?:\\s+[^\\r\\n]*)?$"
+            ).containsMatchIn(outRun)
+            val startedLine = Regex("(?m)^SCRIPT_EVIDENCE_STARTED path=${Regex.escape(path)}$")
+                .containsMatchIn(outRun)
+            val runDoneLine = Regex("(?m)^SCRIPT_RUN_DONE rc=-?\\d+ terminal_written=[01]$")
+                .containsMatchIn(outRun)
+            val explicitNoRun = when {
+                !noRunMarker || startedLine || runDoneLine -> false
+                durableEvidence -> {
+                    // stdout is not authority: a payload can print an error-looking line, and a
+                    // partial response can lose the wrapper's earlier markers. For durable LOCK_SOUND,
+                    // accept NotSent only after read-only evidence proves no start and a complete
+                    // negative /proc scan; unreadable/missing evidence stays Unknown.
+                    if (rcRun !in 96..99 || outRun.contains("ERR_ADB_")) false
+                    else {
+                        val facts = runCatching {
+                            val (readRc, readOut) = exec(evidenceCommand(path), 8000, false)
+                            if (readRc != 0 || readOut.contains("ERR_")) null
+                            else LockOp.parseEvidence(readOut)
+                        }.getOrNull()
+                        facts?.let {
+                            it.startedMark == LockOp.StartedMark.ABSENT &&
+                                it.processActive == false && !it.terminalProven
+                        } == true
+                    }
+                }
+                else -> !outRun.contains("SCRIPT_CONTENT_OK checked=1")
+            }
             val sizeMarker = Regex("SCRIPT_BYTES=(\\d+) EXPECTED=(\\d+)").find(outRun)
             val sizeOk = sizeMarker != null &&
                 sizeMarker.groupValues[1] == sizeMarker.groupValues[2]
@@ -678,8 +966,17 @@ object ScriptDelivery {
             val contentOk = outRun.contains("SCRIPT_CONTENT_OK checked=1")
 
             if (explicitNoRun) {
-                // Маркер печатается ДО `sh`, а `CLEANUP_PROVEN not_started=1` означает, что удаление
-                // тоже проверено. Только здесь `rm` безопасен: запуска ДОКАЗАННО не было.
+                // Durable LOCK_SOUND keeps even proven-not-started files as evidence. A retry
+                // needs a new caller-owned identity; this prepared path is never overwritten.
+                if (durableEvidence) {
+                    return Result(
+                        rc = rcRun, out = outRun, plan = plan.copy(path = path), attempts = attempt,
+                        state = State.UPLOAD_INCOMPLETE, sizeChecked = sizeOk, contentChecked = false,
+                        leftoverPath = path, mayHaveRun = false, contentKind = contentKind,
+                        evidencePath = path, transportRc = rcRun, payloadRc = RC_UNKNOWN
+                    )
+                }
+                // Generic non-durable delivery retains its existing verified cleanup policy.
                 val cleaned = cleanup(path, exec, expectRoot)
                 if (!outRun.contains("CLEANUP_PROVEN") || cleaned.isNotEmpty()) {
                     // Удаление не доказано (или маркера нет): файл остаётся свидетельством.
@@ -692,6 +989,25 @@ object ScriptDelivery {
                     )
                 }
                 continue
+            }
+            if (durableEvidence) {
+                // For LOCK_SOUND, stdout can contain payload-authored marker-looking lines.
+                // The payload rc is accepted only from the exact, read-only `.done` readback.
+                val durableRc = reconcile(path, exec, expectRoot)
+                if (durableRc != null) {
+                    return Result(
+                        rc = durableRc, out = outRun, plan = plan.copy(path = path), attempts = attempt,
+                        state = State.RUN_CONFIRMED, sizeChecked = sizeOk, contentChecked = contentOk,
+                        leftoverPath = "", mayHaveRun = false, contentKind = contentKind,
+                        evidencePath = path, transportRc = rcRun, payloadRc = durableRc, rcFromDone = true
+                    )
+                }
+                return Result(
+                    rc = rcRun, out = outRun, plan = plan.copy(path = path), attempts = attempt,
+                    state = State.RUN_UNKNOWN, sizeChecked = sizeOk, contentChecked = contentOk,
+                    leftoverPath = "", mayHaveRun = true, contentKind = contentKind,
+                    evidencePath = path, transportRc = rcRun, payloadRc = RC_UNKNOWN
+                )
             }
             if (outRun.contains("SCRIPT_CONTENT_OK") && sizeOk) {
                 val finished = Regex("SCRIPT_RUN_DONE rc=(-?\\d+)").find(outRun)
@@ -760,10 +1076,12 @@ object ScriptDelivery {
             )
         }
         // Ни одна попытка не дошла до запуска: это ДОКАЗАННЫЙ «не отправлено/не запущено».
-        val leftover = cleanup(path, exec, expectRoot)
+        // LOCK_SOUND never deletes a prepared identity, even when no run was possible.
+        val leftover = if (durableEvidence) "" else cleanup(path, exec, expectRoot)
         return Result(lastRc, lastOut, plan.copy(path = path), attempts,
-            State.UPLOAD_INCOMPLETE, false, false, leftover, false,
-            evidencePath = if (leftover.isEmpty()) "" else path,
+            State.UPLOAD_INCOMPLETE, false, false,
+            if (durableEvidence) path else leftover, false,
+            evidencePath = if (durableEvidence || leftover.isNotEmpty()) path else "",
             transportRc = lastRc, payloadRc = RC_UNKNOWN)
     }
 
@@ -777,8 +1095,11 @@ object ScriptDelivery {
     ): Int? {
         val r = runCatching { exec(doneCommand(path), 8000, expectRoot) }.getOrNull() ?: return null
         if (r.first != 0 || r.second.contains("ERR_")) return null
-        val m = Regex("DONE=rc=(-?\\d+)").find(r.second) ?: return null
-        return m.groupValues[1].toIntOrNull()
+        val fields = Regex("(?m)^DONE=([^\\r\\n]*)$").findAll(r.second).toList()
+        if (fields.size != 1) return null
+        val value = fields.single().groupValues[1]
+        if (!Regex("^rc=-?\\d+$").matches(value)) return null
+        return value.removePrefix("rc=").toIntOrNull()
     }
 
     /** Удалить ТОЛЬКО свои файлы; без доказательства удаления вернуть путь как leftover. */

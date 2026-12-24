@@ -251,7 +251,8 @@ class Iter61SoundEvidenceTest {
 
     @Test
     fun typedNotSentPhaseIsRetriedAndUnknownPhaseIsNot() {
-        val attempt = "/data/local/tmp/attempt_61n.sh"
+        // Use a relative host fixture so evidenceCommand can prove the marker's absence inside [dir].
+        val attempt = "attempt_61n.sh"
         val notSent = Ports(bindTerminal() + (attempt to factsOf(attempt)),
             LockOp.RestoreOutcome(true, false, 0, "STOCK_OK:$t1", ""))
         val stepA = LockOp.reconStep(op(attempt, "restore_not_sent:socket_closed"), notSent)

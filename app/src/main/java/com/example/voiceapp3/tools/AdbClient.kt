@@ -672,7 +672,7 @@ object AdbClient {
             ScriptDelivery.deliver(
                 name, script, timeoutMs, expectRoot, ::execute,
                 nonce = prep.nonce,
-                preserveEvidenceOnSuccess = prep.name == "lock_bind"
+                preserveEvidenceOnSuccess = prep.preserveEvidence
             )
         }
         when (res.state) {

@@ -55,10 +55,19 @@ object LockSound {
      */
     const val PREF_LOCK_SOUND_APPLIED = "lock_sound_applied"
     const val PREF_LOCK_SOUND_PENDING_REASON = "lock_sound_pending_reason"
+    const val PREF_LOCK_SOUND_OFF_VERIFIED = "lock_sound_off_verified"
 
-    fun appliedState(ctx: Context): String =
-        Prefs2.getString(ctx, PREF_LOCK_SOUND_APPLIED, if (isEnabled(ctx)) "pending" else "off")
-            ?: (if (isEnabled(ctx)) "pending" else "off")
+    fun appliedState(ctx: Context): String {
+        val desired = isEnabled(ctx)
+        val stored = Prefs2.getString(ctx, PREF_LOCK_SOUND_APPLIED, null)
+        if (desired) return stored ?: "pending"
+        // A legacy persisted `off` (or an empty first-run default) is not a mount readback.
+        // Keep OFF unknown until independent observation has set the verification bit.
+        if (!Prefs2.getBoolean(ctx, PREF_LOCK_SOUND_OFF_VERIFIED, false)) {
+            return Toggles45.APPLIED_UNKNOWN
+        }
+        return stored ?: "off"
+    }
 
     fun pendingReason(ctx: Context): String =
         Prefs2.getString(ctx, PREF_LOCK_SOUND_PENDING_REASON, "") ?: ""
@@ -71,16 +80,22 @@ object LockSound {
     private fun markUnknown(ctx: Context, reason: String) {
         Prefs2.putString(ctx, PREF_LOCK_SOUND_APPLIED, Toggles45.APPLIED_UNKNOWN)
         Prefs2.putString(ctx, PREF_LOCK_SOUND_PENDING_REASON, reason)
+        Prefs2.putBoolean(ctx, PREF_LOCK_SOUND_OFF_VERIFIED, false)
         AppLog.w(ctx, TAG, "LOCK_SOUND_STATE desired=${isEnabled(ctx)} applied=${appliedState(ctx)} " +
-            "reason=«$reason» (исход не доказан; намерение владельца сохранено)")
+            "off_verified=false reason=«$reason» " +
+            "(исход не доказан; намерение владельца сохранено)")
     }
 
-    private fun markApplied(ctx: Context, applied: Boolean, reason: String) {
+    private fun markApplied(ctx: Context, applied: Boolean, reason: String, offVerified: Boolean = false) {
+        val desired = isEnabled(ctx)
+        val verifiedOff = offVerified && !desired && applied
         Prefs2.putString(ctx, PREF_LOCK_SOUND_APPLIED,
-            Toggles45.appliedOutcome(isEnabled(ctx), applied))
+            Toggles45.appliedOutcome(desired, applied))
         Prefs2.putString(ctx, PREF_LOCK_SOUND_PENDING_REASON, if (applied) "" else reason)
-        AppLog.i(ctx, TAG, "LOCK_SOUND_STATE desired=${isEnabled(ctx)} applied=${appliedState(ctx)} " +
-            "reason=«${pendingReason(ctx)}» (намерение владельца автоматикой не меняется)")
+        Prefs2.putBoolean(ctx, PREF_LOCK_SOUND_OFF_VERIFIED, verifiedOff)
+        AppLog.i(ctx, TAG, "LOCK_SOUND_STATE desired=$desired applied=${appliedState(ctx)} " +
+            "off_verified=$verifiedOff reason=«${pendingReason(ctx)}» " +
+            "(намерение владельца автоматикой не меняется)")
     }
 
     const val DEFAULT_VOLUME = 80
@@ -216,8 +231,14 @@ object LockSound {
         // iter17: prefs via Prefs2
 
         Prefs2.putBoolean(ctx, PREF_LOCK_SOUND_ENABLED, enabled)
-        if (enabled) Prefs2.putString(ctx, PREF_LOCK_SOUND_APPLIED, "pending")
-        else Prefs2.putString(ctx, PREF_LOCK_SOUND_APPLIED, "off")
+        Prefs2.putBoolean(ctx, PREF_LOCK_SOUND_OFF_VERIFIED, false)
+        if (enabled) {
+            Prefs2.putString(ctx, PREF_LOCK_SOUND_APPLIED, "pending")
+            Prefs2.putString(ctx, PREF_LOCK_SOUND_PENDING_REASON, "intent_on_pending_readback")
+        } else {
+            // An OFF intent is not an OFF fact until independent mount readback proves stock.
+            markUnknown(ctx, "desired_off_pending_readback")
+        }
         // §6.3 iter46: любое решение владельца — новая генерация: старые отложенные задачи
         // (копирование/bind/повтор) не имеют права применить звук после OFF.
         bindGen++
@@ -327,7 +348,9 @@ object LockSound {
         } else true
 
         val fileStatusMsg = when {
-            !enabled -> "Кастомный звук выключен (активен заводской)"
+            !enabled && Prefs2.getBoolean(ctx, PREF_LOCK_SOUND_OFF_VERIFIED, false) ->
+                "Кастомный звук выключен; штатное состояние подтверждено независимым readback"
+            !enabled -> "Выключение сохранено; состояние mount неизвестно, сверка выполняется"
             customPath.isEmpty() -> "Включено, ожидается выбор аудиофайла"
             fileValid -> "Кастомный звук активен: ${File(customPath).name}"
             else -> "Файл не найден по пути $customPath"
@@ -852,6 +875,7 @@ object LockSound {
         bindGen++
         val lockEnabled = isEnabled(ctx)
         val unlockEnabled = isUnlockSoundEnabled(ctx)
+        if (!lockEnabled) markUnknown(ctx, "boot_off_pending_mount_readback")
         AppLog.i(ctx, TAG, "onBootOrWatchdog: проверка звуков замка (lock=$lockEnabled unlock=$unlockEnabled) vol=${getVolume(ctx)}% delay=${getDelayMs(ctx)}ms")
         // iter52 §5.1(3): сначала СВЕРКА незавершённых операций из журнала (после падения/
         // потери ответа на устройстве мог остаться наш слой), потом обычное применение.
@@ -997,25 +1021,43 @@ object LockSound {
                 val bytes = soundFile.readBytes()
                 val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
                 val copyScript = """
-                    cat > '$stagePath'.b64 <<'___B64_EOF___'
+                    if [ -e '$stagePath' ] || [ -L '$stagePath' ] ||
+                       [ -e '$stagePath'.b64 ] || [ -L '$stagePath'.b64 ]; then
+                      echo STAGE_COLLISION reason=existing_file
+                      exit 96
+                    fi
+                    if ! (set -C; cat > '$stagePath'.b64 <<'___B64_EOF___'
                     $b64
                     ___B64_EOF___
-                    base64 -d '$stagePath'.b64 > '$stagePath' 2>&1 || echo B64_DECODE_FAIL
-                    rm -f '$stagePath'.b64
+                    ) 2>/dev/null; then
+                      echo STAGE_COLLISION reason=b64_create_failed
+                      exit 96
+                    fi
+                    if ! (set -C; base64 -d '$stagePath'.b64 > '$stagePath') 2>/dev/null; then
+                      echo B64_DECODE_FAIL
+                      exit 98
+                    fi
                     chown 0:0 '$stagePath' 2>&1 || echo CHOWN_FAIL
                     chmod 644 '$stagePath' 2>&1 || true
                     chcon u:object_r:vendor_configs_file:s0 '$stagePath' 2>/dev/null || chcon u:object_r:vendor_file:s0 '$stagePath' 2>/dev/null || true
                     echo STAGE_SIZE=${'$'}(stat -c '%s' '$stagePath' 2>/dev/null)
                     echo STAGE_INODE=${'$'}(stat -c '%i' '$stagePath' 2>/dev/null)
                 """.trimIndent()
-                // iter33 B3: 286 КБ base64 одной командой не лезли в лимит payload 4096
-                // (`ERR_ADB_TOO_LONG: cmd_len=286595 > 4096`) и звук не вставал никогда.
-                // Теперь — тот же исправленный executeScript (base64-чанки, A0).
-                val copyRes = if (copyScript.toByteArray(Charsets.UTF_8).size > 3500)
-                    AdbClient.executeScript("lock_wav", copyScript, 40000)
-                else AdbClient.execute(copyScript, 30000)
+                // iter33 B3: upload the staging writer through the bounded durable path for every
+                // size. Its script/markers, WAV, and base64 sidecar remain available for diagnosis;
+                // existing stage names are rejected and no stage artifact is automatically removed.
+                val stagePrepared = ScriptDelivery.prepare(
+                    "lock_wav", copyScript, nonce = bindNonce, preserveEvidence = true
+                )
+                AppLog.i(ctx, TAG, "LOCKSOUND_STAGE_SCRIPT_PREPARED gen=$gen " +
+                    "path=${stagePrepared.evidencePath.ifEmpty { "none" }} reason=task5_no_auto_delete " +
+                    "${stagePrepared.plan.wire()}")
+                val stageDetailed = AdbClient.executePrepared(stagePrepared, 40000)
+                val copyRes = Pair(stageDetailed.rc, stageDetailed.out)
+                retainCommittedEvidence(ctx, "stage_${gen}_$bindNonce", "stage_copy", stagePrepared.evidencePath)
                 AppLog.i(ctx, TAG, "lockSound copy rc=${copyRes.first}: ${copyRes.second.replace('\n', ' ').take(400)}")
                 if (copyRes.first != 0) {
+                    retainStageEvidence(ctx, stagePath)
                     recordBindFailure("copy failed rc=${copyRes.first} out=${copyRes.second.take(200)}", appCtx,
                         deterministic = copyRes.second.contains("ERR_ROOT_CHANNEL_UNAVAILABLE")
                                     || copyRes.second.contains("Permission denied"))
@@ -1026,6 +1068,7 @@ object LockSound {
                     !copyRes.second.contains("STAGE_SIZE=0") &&
                     !copyRes.second.contains("B64_DECODE_FAIL")
                 if (!stageSizeOk) {
+                    retainStageEvidence(ctx, stagePath)
                     recordBindFailure("stage file empty/b64 decode fail", appCtx, deterministic = false)
                     return@post
                 }
@@ -1083,7 +1126,9 @@ object LockSound {
                 // Раньше запись была `PLANNED` без пути, путь появлялся только из результата
                 // доставки: смерть процесса между отправкой и возвратом оставляла возможный
                 // старый shell без адреса, по которому его terminal можно дочитать.
-                val prepared = ScriptDelivery.prepare("lock_bind", bindScript, nonce = bindNonce)
+                val prepared = ScriptDelivery.prepare(
+                    "lock_bind", bindScript, nonce = bindNonce, preserveEvidence = true
+                )
                 val op = LockOp.BindOp(
                     id = opId, gen = gen, desired = true, stage = stagePath,
                     targets = glideTargets, state = LockOp.State.PLANNED,
@@ -1215,7 +1260,7 @@ object LockSound {
                         "own_state=${if (ok) "ok" else "unknown"} " +
                         "result=converge (намерение изменилось, пока скрипт выполнялся; applied для " +
                         "устаревшего выбора не заявляется; реестр пополнен фактами)")
-                    cleanupStage(ctx, stagePath)
+                    retainStageEvidence(ctx, stagePath)
                     convergeAfterBind(appCtx, desiredOff)
                     return@post
                 }
@@ -1237,7 +1282,7 @@ object LockSound {
                         if (complete) "" else ev.reason)
                     val appliedConfirmed = complete && journalConfirmed
                     if (appliedConfirmed) {
-                        cleanupCommittedBindEvidence(appCtx, op.id, op.evidence)
+                        retainCommittedEvidence(appCtx, op.id, "bind", op.evidence)
                         val archiveMarker = LockOp.readCorruptJournalMarker(opFile(appCtx))
                         val archivedIds = archiveMarker?.unresolvedIds?.toSet().orEmpty()
                         val journalAfter = (readOpJournal(appCtx) as? LockOp.JournalRead.Readable)?.value
@@ -1275,15 +1320,16 @@ object LockSound {
                     // iter51 §3.1/§3.3: если скрипт НЕ доехал (ошибка заливки) — операции не было;
                     // если доехал, но ответ неуспешный/потерян — состояние НЕИЗВЕСТНО, а не «не
                     // выполнялось»: часть слоёв могла встать, и они уже записаны фактами выше.
-                    val uploadFailed = bindRes.second.contains("ERR_SCRIPT_UPLOAD") ||
-                        bindRes.second.contains("ERR_SCRIPT_TOO_LARGE") ||
-                        bindRes.second.contains("ERR_ADB_TOO_LONG")
+                    val uploadFailed = bindDetailed.state == ScriptDelivery.State.UPLOAD_INCOMPLETE ||
+                        bindDetailed.state == ScriptDelivery.State.TOO_LARGE ||
+                        bindDetailed.state == ScriptDelivery.State.NOT_SENT ||
+                        bindDetailed.state == ScriptDelivery.State.COLLISION
                     finishOpJournal(appCtx, op,
                         if (uploadFailed) LockOp.State.FAILED else LockOp.State.UNDEFINED,
                         if (uploadFailed) "upload_failed" else "outcome_unknown")
                     recordBindFailure(reason, appCtx, deterministic = failDeterm)
                 }
-                cleanupStage(ctx, stagePath)
+                retainStageEvidence(ctx, stagePath)
             } catch (t: Throwable) {
                 AppLog.w(ctx, TAG, "applySystemLockSoundBind error: ${t.message}", t)
                 recordBindFailure("exception: ${t.message}", appCtx, deterministic = false)
@@ -1293,16 +1339,11 @@ object LockSound {
         }
     }
 
-    /**
-     * §5.2 iter47: staging-файл этого поколения удаляется после использования — иначе
-     * `/data/local/tmp` копил бы копии WAV, а «старый» файл мог быть смонтирован вместо нового.
-     */
-    private fun cleanupStage(ctx: Context, stagePath: String) {
-        runCatching {
-            BgWorker.post("LockSound.cleanupStage") {
-                runCatching { AdbClient.execute("rm -f '$stagePath' 2>/dev/null || true", 8000) }
-            }
-        }
+    /** LOCK_SOUND retains staging sources until an explicit evidence-cleanup decision. */
+    private fun retainStageEvidence(ctx: Context, stagePath: String) {
+        AppLog.i(ctx, TAG, "LOCKSOUND_STAGE_RETENTION action=not_deleted path=$stagePath " +
+            "b64_path=${stagePath}.b64 reason=task5_evidence_policy " +
+            "(staging WAV/base64 sidecar may be needed for ownership/readback diagnostics)")
     }
 
     /**
@@ -1323,7 +1364,6 @@ object LockSound {
                     AppLog.i(ctx, TAG, "LOCKSOUND_CONVERGE action=restore_stock " +
                         "(звук выключен владельцем: снимаем ТОЛЬКО свои слои)")
                     restoreSystemLockSoundBind(ctx)
-                    markApplied(ctx, false, "off")
                 } else {
                     val path = getSelectedPath(ctx)
                     if (path.isNotEmpty() && File(path).exists()) {
@@ -1439,114 +1479,36 @@ object LockSound {
      * не делает с системой ничего.
      */
     private fun restoreSystemLockSoundBind(ctx: Context) {
+        val appCtx = ctx.applicationContext
         soundExecutor.execute {
-            gateEnter("restore")
-            try {
-                val ours = readOwnMounts(ctx)
-                val entries = ours.filter { isOurLockPath(it.target) }
-                val skipped = ours.filterNot { isOurLockPath(it.target) }.map { it.target }
-                if (skipped.isNotEmpty()) {
-                    AppLog.i(ctx, TAG, "LOCKSOUND_UNMOUNT SKIP reason=path_not_ours paths=" + skipped.joinToString(","))
+            if (isEnabled(appCtx)) {
+                AppLog.i(appCtx, TAG, "LOCKSOUND_OFF_RESTORE action=skip reason=desired_on")
+                return@execute
+            }
+            markUnknown(appCtx, "off_restore_pending_journaled_reconcile")
+            val recovery = runCatching {
+                reconcilePendingOps(appCtx, "off_restore_request")
+            }.getOrElse { t ->
+                LockOp.SoundRecovery.Conflict("off_restore_threw:${t.javaClass.simpleName}")
+            }
+            when (recovery) {
+                is LockOp.SoundRecovery.Ready -> {
+                    val verified = Prefs2.getBoolean(appCtx, PREF_LOCK_SOUND_OFF_VERIFIED, false)
+                    if (!verified) markUnknown(appCtx, "off_ready_without_verified_readback")
+                    AppLog.i(appCtx, TAG, "LOCKSOUND_OFF_RESTORE action=terminal " +
+                        "recovery=${recovery.wire()} off_verified=$verified " +
+                        "evidence_retained=yes")
                 }
-                if (entries.isEmpty()) {
-                    AppLog.i(ctx, TAG, "LOCKSOUND_UNMOUNT action=none reason=registry_empty " +
-                        "(своих слоёв в реестре нет; чужие не трогаем)")
-                    return@execute
+                is LockOp.SoundRecovery.Pending -> {
+                    markUnknown(appCtx, "off_restore_pending:${recovery.reason}")
+                    AppLog.w(appCtx, TAG, "LOCKSOUND_OFF_RESTORE action=pending " +
+                        "${recovery.wire()} evidence_retained=yes")
                 }
-                // §В iter48: скрипт снятия вынесен и проверяется тестами. Внутри:
-                //  • владение слоем доказывается по mountinfo (root = наш staging), не по /proc/mounts;
-                //  • чужой верхний слой не снимается;
-                //  • каждый umount проверяется перечитыванием mountinfo; `|| true` больше нет.
-                // iter49 §4: проверка пространства монтирования — ДО любого действия.
-                // Раньше namespace выяснялся уже ПОСЛЕ выполнения скрипта: снятие в чужом
-                // пространстве имён выглядело как «команда выполнена», а система слой не теряла.
-                val nsPre = runCatching {
-                    AdbClient.execute(
-                        "echo NS_PRE self=\$(readlink /proc/self/ns/mnt 2>/dev/null) " +
-                            "init=\$(readlink /proc/1/ns/mnt 2>/dev/null)", 6000
-                    ).second
-                }.getOrDefault("")
-                val nsPreMatch = Regex("NS_PRE self=(\\S+) init=(\\S+)").find(nsPre)
-                val nsSame = nsPreMatch != null &&
-                    nsPreMatch.groupValues[1] == nsPreMatch.groupValues[2]
-                AppLog.i(ctx, TAG, "LOCKSOUND_UNMOUNT NS_PRE ${nsPre.trim().take(160)} " +
-                    "same=$nsSame checked_before_action=yes")
-                if (!nsSame) {
-                    // Никаких umount: слой в нашем пространстве имён системе не виден, а «снято»
-                    // заявлять нельзя. Реестр сохраняется целиком.
-                    markApplied(ctx, false, "unmount_namespace_differs_pre")
-                    AppLog.w(ctx, TAG, "LOCKSOUND_UNMOUNT action=none reason=namespace_differs " +
-                        "checked_before_action=yes registry_kept=${entries.size} " +
-                        "(снятие не начиналось: root не обязан давать namespace init)")
-                    return@execute
+                is LockOp.SoundRecovery.Conflict -> {
+                    markUnknown(appCtx, "off_restore_conflict:${recovery.reason}")
+                    AppLog.e(appCtx, TAG, "LOCKSOUND_OFF_RESTORE action=blocked " +
+                        "${recovery.wire()} bind_sent=no off_verified=false evidence_retained=yes")
                 }
-                val script = LockMountScripts.restoreScript(entries.map { it.target to it.source })
-                // iter51 §3.1: restore тоже длиннее 4096 (5593 байта уже на ОДНУ цель) —
-                // отправляем через executeScript, иначе на ROOT_5555 он не доезжает.
-                val restorePlan = ScriptDelivery.plan("lock_restore", script)
-                AppLog.i(ctx, TAG, "LOCKSOUND_UNMOUNT TRANSPORT ${restorePlan.wire()} targets=${entries.size}")
-                val res = AdbClient.executeScript("lock_restore", script, 30000)
-                AppLog.i(ctx, TAG, "LOCKSOUND_UNMOUNT [exitCode=${res.first}]: " + res.second.trim().take(800))
-                val parsed = MountInfo.parseRestore(res.second)
-                val nsMismatch = res.second.contains("MOUNT_NS_MISMATCH") ||
-                    run {
-                        val m = Regex("MOUNT_NS self=(\\S+) init=(\\S+)").find(res.second)
-                        m != null && m.groupValues[1] != m.groupValues[2]
-                    }
-                if (nsMismatch) {
-                    // Наш umount произошёл в другом пространстве имён: система слой не потеряла.
-                    // Реестр НЕ очищаем и «к стоку» не заявляем.
-                    markApplied(ctx, false, "unmount_namespace_differs")
-                    AppLog.w(ctx, TAG, "LOCKSOUND_UNMOUNT namespace differs: снятие не подтверждено, " +
-                        "реестр сохранён (${entries.size} записей)")
-                    return@execute
-                }
-                val provenTargets = parsed.proven.toSet()
-                val foreignLeft = parsed.foreignLeft.toSet()
-                // iter49 §4: «сверху чужой слой» — это НЕ «нашего слоя нет». Под чужим слоем мог
-                // остаться наш, поэтому такая запись остаётся PENDING (реестр не чистится):
-                // раньше `foreignLeft` исключался из `unproven`, и учёт нашего слоя терялся.
-                val unproven = entries.filter { it.target !in provenTargets }
-                val kept = unproven
-                val pendingOwned = kept.size
-                // Реестр чистим ТОЛЬКО по доказанным записям. Недоказанные остаются — иначе
-                // приложение «забыло» бы свои слои и снять их потом было бы нечем.
-                if (kept.isEmpty()) writeOwnMounts(ctx, emptyList())
-                else writeOwnMounts(ctx, kept)
-                val allProven = unproven.isEmpty()
-                val ownLayersLeft = Regex("OWN_LAYERS_TOTAL=(\\d+)").find(res.second)
-                    ?.groupValues?.get(1)?.toIntOrNull() ?: -1
-                val clean = allProven && ownLayersLeft == 0
-                markApplied(
-                    ctx, false,
-                    when {
-                        clean -> "off"
-                        foreignLeft.isNotEmpty() && !allProven ->
-                            "pending_foreign_layer_above:${pendingOwned}"
-                        !allProven -> "unmount_unproven:${unproven.joinToString(",") { it.target }}"
-                        else -> "own_layers_left:$ownLayersLeft"
-                    }
-                )
-                AppLog.i(ctx, TAG, "LOCKSOUND_UNMOUNT_RESULT proven=${parsed.proven.size} " +
-                    "foreign_left=${parsed.foreignLeft.size} unproven=${unproven.size} " +
-                    "own_layers_total=$ownLayersLeft registry_kept=${kept.size} " +
-                    "(к стоку не заявляем, если остались чужие слои: ${foreignLeft.size})")
-                if (parsed.foreignLeft.isNotEmpty()) {
-                    AppLog.i(ctx, TAG, "LOCKSOUND_UNMOUNT FOREIGN_LAYER_LEFT paths=" +
-                        parsed.foreignLeft.joinToString(",") +
-                        " action=keep (чужой слой — не наш, не снимаем)")
-                }
-                // staging-файлы удаляем только когда наших слоёв не осталось вовсе.
-                if (ownLayersLeft == 0) {
-                    AdbClient.execute("rm -f /data/local/tmp/carlock_custom*.wav 2>/dev/null", 8000)
-                } else {
-                    AppLog.i(ctx, TAG, "LOCKSOUND_UNMOUNT stage kept reason=own_layers_left=$ownLayersLeft")
-                }
-            } catch (t: Throwable) {
-                AppLog.w(ctx, TAG, "restoreSystemLockSoundBind error: ${t.message}")
-                markApplied(ctx, false, "unmount_exception:${t.javaClass.simpleName}")
-            } finally {
-                gateExit()
             }
         }
     }
@@ -1671,6 +1633,51 @@ object LockSound {
     private fun legacyOpFile(ctx: Context): File =
         File(ctx.applicationContext.filesDir, "locksound_op.txt")
 
+    /** Probe a filesystem entry without following symlinks; null means absence is unproven. */
+    private fun pathPresentNoFollow(file: File): Boolean? = try {
+        java.nio.file.Files.readAttributes(
+            file.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java,
+            java.nio.file.LinkOption.NOFOLLOW_LINKS
+        )
+        true
+    } catch (_: java.nio.file.NoSuchFileException) {
+        false
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun isPlainRegularFileNoFollow(file: File): Boolean = try {
+        val attrs = java.nio.file.Files.readAttributes(
+            file.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java,
+            java.nio.file.LinkOption.NOFOLLOW_LINKS
+        )
+        attrs.isRegularFile && !attrs.isSymbolicLink
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** Validate that an old `.migrated` snapshot is already represented, without migrating it. */
+    private fun legacyArchiveMismatch(raw: String, journal: LockOp.Journal): String? =
+        when (val parsed = LockOp.parseLegacyOp(raw)) {
+            is LockOp.LegacyRead.Absent -> null
+            is LockOp.LegacyRead.Parsed -> {
+                val archived = parsed.op
+                val current = journal.ops[archived.id]
+                if (current != null && current.id == archived.id && current.gen == archived.gen &&
+                    current.stage == archived.stage && current.targets == archived.targets &&
+                    current.evidence == archived.evidence) null
+                else "legacy_migrated_archive_unrepresented"
+            }
+            is LockOp.LegacyRead.Unknown -> {
+                // Older code represented an unparseable raw snapshot by this deterministic ID.
+                val expectedId = "legacy-corrupt-" + Integer.toHexString(raw.hashCode())
+                val current = journal.ops[expectedId]
+                if (current != null && current.gen == 0L && current.stage.isEmpty() &&
+                    current.targets.isEmpty()) null
+                else "legacy_migrated_archive_unrepresented"
+            }
+        }
+
     /**
      * iter53 §7.1 — ПЕРЕНОС СТАРОЙ ЗАПИСИ В ЖУРНАЛ.
      *
@@ -1767,23 +1774,98 @@ object LockSound {
      * при недоступном файле сверка молча объявляла «всё в порядке».
      */
     internal fun readOpJournal(ctx: Context): LockOp.JournalRead {
-        // Читаем журнал ТОЛЬКО после попытки переноса старой записи: иначе незавершённая операция
-        // прошлой версии останется невидимой для сверки.
-        val migration = migrateLegacyOp(ctx)
-        if (migration != null) {
-            // Старый журнал не прочитан/не перенесён: его содержимое неизвестно, поэтому и новый
-            // журнал нельзя объявлять полным описанием истории.
-            AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL legacy=$migration action=unknown " +
-                "(старая запись не разрешена: сверка не заявляет «всё снято»)")
-            return LockOp.JournalRead.Unknown("legacy:$migration")
+        val file = opFile(ctx)
+        val parent = file.parentFile
+        if (parent == null || !parent.isDirectory || !parent.canRead()) {
+            AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL action=stop reason=journal_dir_unreadable " +
+                "path=${file.absolutePath} (пустой журнал не предполагается)")
+            return LockOp.JournalRead.Unknown("journal_dir_unreadable")
         }
-        val r = LockOp.readJournal(opFile(ctx))
+        val siblings = runCatching { parent.listFiles() }.getOrNull()
+        if (siblings == null) {
+            AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL action=stop reason=journal_dir_list_failed " +
+                "path=${file.absolutePath}")
+            return LockOp.JournalRead.Unknown("journal_dir_list_failed")
+        }
+        val marker = LockOp.corruptJournalMarkerFile(file)
+        val markerPresent = pathPresentNoFollow(marker)
+        if (markerPresent == null) {
+            AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL action=stop reason=corrupt_marker_presence_unknown " +
+                "path=${marker.absolutePath}")
+            return LockOp.JournalRead.Unknown("corrupt_marker_presence_unknown")
+        }
+        val corruptArchives = siblings.filter {
+            it.name.startsWith(file.name + ".corrupt.") && it.name != marker.name
+        }
+        if (markerPresent || corruptArchives.isNotEmpty()) {
+            AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL action=stop reason=corrupt_archive_present " +
+                "marker=$markerPresent archive_count=${corruptArchives.size} " +
+                "(reconciliation does not repair, archive, or discard journal evidence)")
+            return LockOp.JournalRead.Unknown("corrupt_archive_present")
+        }
+        val activeJournalPresent = pathPresentNoFollow(file)
+        if (activeJournalPresent == null ||
+            (activeJournalPresent && !isPlainRegularFileNoFollow(file))) {
+            AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL action=stop reason=active_journal_path_unproven " +
+                "path=${file.absolutePath} present=$activeJournalPresent " +
+                "(symlink/non-regular/unreadable journal is not treated as absent)")
+            return LockOp.JournalRead.Unknown("active_journal_path_unproven")
+        }
+
+        // Read-only legacy check: a non-empty old journal is not migrated/renamed automatically.
+        val legacy = legacyOpFile(ctx)
+        val legacyPresent = pathPresentNoFollow(legacy)
+        if (legacyPresent == null || (legacyPresent && !isPlainRegularFileNoFollow(legacy))) {
+            AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL action=stop reason=legacy_path_unproven " +
+                "evidence=${legacy.name} present=$legacyPresent")
+            return LockOp.JournalRead.Unknown("legacy_path_unproven")
+        }
+        if (legacyPresent) {
+            val raw = runCatching { legacy.readText() }.getOrNull()
+            if (raw == null) {
+                AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL action=stop reason=legacy_unreadable " +
+                    "evidence=${legacy.name} (legacy journal remains untouched)")
+                return LockOp.JournalRead.Unknown("legacy_unreadable")
+            }
+            if (raw.isNotBlank()) {
+                AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL action=stop reason=legacy_present_unmigrated " +
+                    "evidence=${legacy.name} bytes=${raw.toByteArray(Charsets.UTF_8).size} " +
+                    "(reconciliation does not append or rename legacy records)")
+                return LockOp.JournalRead.Unknown("legacy_present_unmigrated")
+            }
+        }
+
+        val r = LockOp.readJournal(file)
+        val migrated = File(legacy.parentFile, legacy.name + ".migrated")
+        val migratedPresent = pathPresentNoFollow(migrated)
+        if (migratedPresent == null || (migratedPresent && !isPlainRegularFileNoFollow(migrated))) {
+            AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL action=stop reason=legacy_archive_path_unproven " +
+                "evidence=${migrated.name} present=$migratedPresent")
+            return LockOp.JournalRead.Unknown("legacy_archive_path_unproven")
+        }
+        if (migratedPresent) {
+            val archivedRaw = runCatching { migrated.readText() }.getOrNull()
+            if (archivedRaw == null) {
+                AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL action=stop reason=legacy_archive_unreadable " +
+                    "evidence=${migrated.name} (archive remains untouched)")
+                return LockOp.JournalRead.Unknown("legacy_archive_unreadable")
+            }
+            val mismatch = legacyArchiveMismatch(archivedRaw, r.journal)
+            if (mismatch != null) {
+                AppLog.e(ctx, TAG, "LOCKSOUND_JOURNAL action=stop reason=$mismatch " +
+                    "evidence=${migrated.name} (read-only check; no append/rename/rewrite)")
+                return LockOp.JournalRead.Unknown(mismatch)
+            }
+            if (archivedRaw.isNotBlank()) {
+                AppLog.i(ctx, TAG, "LOCKSOUND_JOURNAL legacy_archive=${migrated.name} " +
+                    "action=represented_read_only (archive and active journal remain unchanged)")
+            }
+        }
         when (r) {
             is LockOp.JournalRead.Unknown ->
                 AppLog.w(ctx, TAG, "LOCKSOUND_JOURNAL ${r.wire()} action=none " +
                     "(журнал НЕ пуст и НЕ пуст-доказанно: сверка по нему не объявляет «всё снято»)")
-            is LockOp.JournalRead.Absent ->
-                AppLog.i(ctx, TAG, "LOCKSOUND_JOURNAL ${r.wire()}")
+            is LockOp.JournalRead.Absent -> AppLog.i(ctx, TAG, "LOCKSOUND_JOURNAL ${r.wire()}")
             is LockOp.JournalRead.Readable -> if (r.value.broken > 0) {
                 AppLog.w(ctx, TAG, "LOCKSOUND_JOURNAL ${r.wire()} " +
                     "(повреждённые строки = «неизвестно», а не «операции не было»)")
@@ -1823,29 +1905,41 @@ object LockSound {
         return facts
     }
 
-    /**
-     * После durable DONE terminal можно удалить. До этой точки он остаётся на устройстве:
-     * crash между завершением shell и записью журнала иначе превращает успешный запуск в
-     * вечный `late_shell_possible`.
-     */
-    private fun cleanupCommittedBindEvidence(ctx: Context, opId: String, path: String) {
-        if (path.isEmpty()) return
-        val safePath = Regex("^/data/local/tmp/voiceapp3_lock_bind_[0-9a-f]{8,32}\\.sh$")
-            .matches(path)
-        if (!safePath) {
-            AppLog.w(ctx, TAG, "LOCKSOUND_EVIDENCE_CLEAN op=$opId action=skip reason=unsafe_path")
+    /** Task 5 retains operation scripts and sidecars; cleanup requires a separate owner decision. */
+    private fun retainCommittedEvidence(ctx: Context, opId: String, phase: String, path: String) {
+        if (path.isEmpty()) {
+            AppLog.w(ctx, TAG, "LOCKSOUND_EVIDENCE_RETENTION op=$opId phase=$phase " +
+                "action=unaddressable reason=evidence_path_absent")
             return
         }
+        val safePath = Regex("^/data/local/tmp/voiceapp3_lock_(?:bind|restore|observe|wav)_[0-9a-f]{8,32}\\.sh$")
+            .matches(path)
+        val reason = if (safePath) "task5_no_auto_delete" else "path_not_in_expected_namespace"
+        AppLog.i(ctx, TAG, "LOCKSOUND_EVIDENCE_RETENTION op=$opId phase=$phase " +
+            "action=not_deleted path=$path reason=$reason " +
+            "(script/.started/.done требуют отдельного разрешения на очистку)")
+    }
+
+    /** Durable read-only observer transport; its script and sidecars are retained and address-logged. */
+    private fun executeLockMountObserver(
+        ctx: Context,
+        opId: String,
+        script: String
+    ): ScriptDelivery.Result? {
+        val prepared = ScriptDelivery.prepare("lock_observe", script, preserveEvidence = true)
         val result = runCatching {
-            AdbClient.execute(ScriptDelivery.cleanCommand(path), 8000, expectRoot = true)
+            AdbClient.executePrepared(prepared, 15000, expectRoot = false)
         }.getOrNull()
-        if (result != null && result.first == 0 && result.second.contains("RM_OK")) {
-            AppLog.i(ctx, TAG, "LOCKSOUND_EVIDENCE_CLEAN op=$opId action=removed path=$path")
-        } else {
-            AppLog.w(ctx, TAG, "LOCKSOUND_EVIDENCE_CLEAN op=$opId action=retained " +
-                "rc=${result?.first ?: "none"} path=$path " +
-                "out=${result?.second.orEmpty().replace('\n', ' ').take(160)}")
+        retainCommittedEvidence(ctx, opId, "mount_observer", prepared.evidencePath)
+        if (result == null) {
+            AppLog.w(ctx, TAG, "LOCKSOUND_OBSERVER op=$opId action=unknown " +
+                "reason=transport_exception evidence=${prepared.evidencePath.ifEmpty { "none" }}")
+        } else if (result.evidencePath != prepared.evidencePath) {
+            AppLog.e(ctx, TAG, "LOCKSOUND_OBSERVER op=$opId action=unknown " +
+                "reason=evidence_path_mismatch prepared=${prepared.evidencePath.ifEmpty { "none" }} " +
+                "result=${result.evidencePath.ifEmpty { "none" }}")
         }
+        return result
     }
 
     /**
@@ -1875,34 +1969,120 @@ object LockSound {
     ): LockOp.SoundRecovery {
         gateEnter("reconcile")
         try {
-            val cleanup = cleanupCorruptedJournal(ctx)
-            if (!cleanup.success) {
-                return LockOp.SoundRecovery.Conflict("journal_cleanup_failed:${cleanup.failure}")
-            }
-            val marker = cleanup.marker
-            if (marker != null && marker.recoveryBindOpId.isEmpty()) {
-                AppLog.w(ctx, TAG, "LOCKSOUND_RECONCILE source=$source action=stop " +
-                    "reason=journal_corrupt broken=${marker.removedLines} " +
-                    "unresolved=${marker.unresolvedIds.joinToString(",")} " +
-                    "archive=${marker.archiveName} (отдельная bind-операция ещё не закреплена)")
-                return LockOp.recoveryGate(
-                    unresolved = marker.unresolvedIds,
-                    conflict = "journal_corrupt:broken=${marker.removedLines}",
-                    lateShell = emptyList(),
-                    readOnlyPass = !allowRestore
-                ) ?: LockOp.SoundRecovery.Conflict("journal_corrupt:broken=${marker.removedLines}")
-            }
+            AppLog.i(ctx, TAG, "LOCKSOUND_RECONCILE source=$source action=begin " +
+                "journal_policy=fail_closed journal_repair=disabled " +
+                "legacy_migration=disabled evidence_cleanup=disabled")
             return reconcileLocked(ctx, source, allowRestore)
         } finally {
             gateExit()
         }
     }
 
+    private data class OffReadback(
+        val detail: LockOp.Reconciled,
+        val targets: List<String>,
+        val sourceByTarget: Map<String, String>
+    )
+
+    /** Independent read-only mount-table observer used before publishing a verified OFF state. */
+    private fun observeOffTargets(
+        ctx: Context,
+        journal: LockOp.Journal,
+        source: String
+    ): OffReadback? {
+        val listedResult = runCatching {
+            AdbClient.execute("ls -1 /vendor/etc/carlock/*.wav 2>/dev/null", 6000, expectRoot = false)
+        }.getOrNull()
+        val listedLines = listedResult?.second.orEmpty().lineSequence()
+            .map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        val listedTargets = listedLines.filter { isOurLockPath(it) }
+        if (listedResult == null || listedResult.first != 0 || listedTargets.isEmpty() ||
+            listedTargets.size != listedLines.size || listedTargets.distinct().size != listedTargets.size) {
+            AppLog.w(ctx, TAG, "LOCKSOUND_OFF_READBACK source=$source action=unproven " +
+                "reason=targets_unreadable rc=${listedResult?.first ?: "none"} " +
+                "parsed=${listedTargets.size} raw=${listedLines.size}")
+            return null
+        }
+        val registry = readOwnMountsStrict(ctx)
+        if (registry == null) {
+            AppLog.w(ctx, TAG, "LOCKSOUND_OFF_READBACK source=$source action=unproven " +
+                "reason=own_mount_registry_unreadable")
+            return null
+        }
+        val allTargets = (listedTargets + registry.map { it.target } +
+            journal.ops.values.flatMap { it.targets }).distinct()
+        if (allTargets.isEmpty() || allTargets.any { !isOurLockPath(it) }) {
+            AppLog.w(ctx, TAG, "LOCKSOUND_OFF_READBACK source=$source action=unproven " +
+                "reason=target_set_invalid targets=${allTargets.size}")
+            return null
+        }
+        val registryByTarget = registry.associateBy { it.target }
+        val sourceByTarget = allTargets.associateWith { target ->
+            val recorded = registryByTarget[target]?.source.orEmpty()
+            if (isOurStageSource(recorded)) recorded
+            else journal.ops.values
+                .filter { it.state == LockOp.State.DONE && target in it.targets && isOurStageSource(it.stage) }
+                .maxByOrNull { it.gen }?.stage.orEmpty()
+        }
+        val script = LockMountScripts.observeScript(
+            allTargets.map { target -> target to sourceByTarget[target].orEmpty() }
+        )
+        val result = executeLockMountObserver(ctx, "${source}:off_readback", script)
+        if (result == null || result.state != ScriptDelivery.State.RUN_CONFIRMED ||
+            result.payloadRc == ScriptDelivery.RC_UNKNOWN) {
+            AppLog.w(ctx, TAG, "LOCKSOUND_OFF_READBACK source=$source action=unproven " +
+                "reason=observer_terminal_unproven transport=${result?.state?.name?.lowercase() ?: "none"} " +
+                "rc=${result?.rc ?: "none"} payload_rc=${result?.payloadRc ?: "unknown"} " +
+                "bytes=${result?.plan?.bytes ?: "unknown"}")
+            return null
+        }
+        val detail = LockOp.reconcileDetail(result.payloadRc, result.out, allTargets)
+        AppLog.i(ctx, TAG, "LOCKSOUND_OFF_READBACK source=$source " +
+            "transport=${result.state.name.lowercase()} rc=${result.payloadRc} bytes=${result.plan.bytes} " +
+            "${detail.wire()} action=independent_mount_readback")
+        return OffReadback(detail, allTargets, sourceByTarget)
+    }
+
+    /** Reopen only a uniquely journaled, terminal bind that the independent observer proved ours. */
+    private fun persistOffRestoreRequests(
+        ctx: Context,
+        journal: LockOp.Journal,
+        readback: OffReadback
+    ): String? {
+        val opsToRestore = LinkedHashMap<String, LockOp.BindOp>()
+        for (target in readback.detail.owned.distinct()) {
+            val stage = readback.sourceByTarget[target].orEmpty()
+            if (stage.isEmpty()) return "off_owned_stage_unknown:$target"
+            val matches = journal.ops.values.filter {
+                it.state == LockOp.State.DONE && it.stage == stage && target in it.targets &&
+                    it.evidence.isNotEmpty()
+            }
+            if (matches.size != 1) return "off_owned_journal_match_${matches.size}:$target"
+            opsToRestore[matches.single().id] = matches.single()
+        }
+        if (opsToRestore.isEmpty()) return "off_owned_targets_empty"
+        for (op in opsToRestore.values) {
+            val reopening = op.copy(
+                desired = false,
+                state = LockOp.State.UNDEFINED,
+                reason = "off_restore_requested"
+            )
+            if (!appendOp(ctx, reopening, "off_restore_requested")) {
+                return "off_restore_journal_unconfirmed:${op.id}"
+            }
+            AppLog.i(ctx, TAG, "LOCKSOUND_OFF_RESTORE_REQUEST op=${op.id} " +
+                "stage=${op.stage} targets=${op.targets.size} evidence=${op.evidence} " +
+                "action=journaled_before_restore")
+        }
+        return null
+    }
+
     /** Тело сверки — выполняется под [ioGate] (см. [reconcilePendingOps]). */
     private fun reconcileLocked(
         ctx: Context,
         source: String,
-        allowRestore: Boolean = true
+        allowRestore: Boolean = true,
+        allowOffRestore: Boolean = true
     ): LockOp.SoundRecovery {
         val read = readOpJournal(ctx)
         if (read is LockOp.JournalRead.Unknown) {
@@ -1925,7 +2105,35 @@ object LockSound {
         if (pending.isEmpty()) {
             AppLog.i(ctx, TAG, "LOCKSOUND_RECONCILE source=$source action=none journal=«${journal.wire()}» " +
                 "read=${if (read is LockOp.JournalRead.Absent) "absent" else "readable"}")
-            return LockOp.SoundRecovery.Ready
+            if (isEnabled(ctx)) return LockOp.SoundRecovery.Ready
+
+            val offReadback = observeOffTargets(ctx, journal, source)
+            if (offReadback?.detail?.verdict == LockOp.Reconcile.STOCK_RESTORED) {
+                markApplied(ctx, applied = true, reason = "off_independent_mount_readback", offVerified = true)
+                return LockOp.SoundRecovery.Ready
+            }
+            if (offReadback?.detail?.verdict == LockOp.Reconcile.OWN_LAYER_PRESENT &&
+                allowRestore && allowOffRestore) {
+                val failure = persistOffRestoreRequests(ctx, journal, offReadback)
+                if (failure == null) {
+                    AppLog.i(ctx, TAG, "LOCKSOUND_OFF_RESTORE action=begin " +
+                        "targets=${offReadback.detail.owned.size} source=$source " +
+                        "(собственный слой доказан независимым readback; restore identity журналируется до отправки)")
+                    return reconcileLocked(ctx, "$source:off_restore", allowRestore, allowOffRestore = false)
+                }
+                markUnknown(ctx, failure)
+                AppLog.e(ctx, TAG, "LOCKSOUND_OFF_RESTORE action=blocked reason=$failure " +
+                    "(нет единственной durable bind-identity; blind restore запрещён)")
+                return LockOp.SoundRecovery.Conflict(failure)
+            }
+            val reason = when (offReadback?.detail?.verdict) {
+                LockOp.Reconcile.OWN_LAYER_PRESENT -> "off_owned_layer_restore_not_allowed"
+                LockOp.Reconcile.FOREIGN_LEFT -> "off_foreign_mount_present"
+                LockOp.Reconcile.UNPROVEN, null -> "off_mount_readback_unproven"
+                LockOp.Reconcile.STOCK_RESTORED -> "off_readback_race"
+            }
+            markUnknown(ctx, reason)
+            return LockOp.SoundRecovery.Conflict(reason)
         }
         val unresolvedNow = ArrayList<String>()
         val lateShell = ArrayList<String>()
@@ -1962,9 +2170,7 @@ object LockSound {
                 val script = LockMountScripts.observeScript(op.targets.map { it to op.stage })
                 // The observer is >4 KiB for the production target set. Use the same verified
                 // chunked transport as other scripts; parse no partial/lost stdout as a readback.
-                val result = runCatching {
-                    AdbClient.executeScriptDetailed("lock_observe", script, 15000, expectRoot = false)
-                }.getOrNull()
+                val result = executeLockMountObserver(appCtx, op.id, script)
                 if (result == null || result.state != ScriptDelivery.State.RUN_CONFIRMED ||
                     result.payloadRc == ScriptDelivery.RC_UNKNOWN) {
                     AppLog.w(appCtx, TAG, "LOCKSOUND_OBSERVE op=${op.id} " +
@@ -1998,7 +2204,8 @@ object LockSound {
                 val nonce = base.removePrefix(prefix).removeSuffix(".sh")
                 if (nonce.isEmpty()) return null
                 val rebuilt = ScriptDelivery.prepare(
-                    name, LockMountScripts.restoreScript(op.targets.map { it to op.stage }), nonce
+                    name, LockMountScripts.restoreScript(op.targets.map { it to op.stage }), nonce,
+                    preserveEvidence = true
                 )
                 if (rebuilt.evidencePath != attempt) {
                     AppLog.w(appCtx, TAG, "LOCKSOUND_RESTORE_REBUILD op=${op.id} " +
@@ -2013,7 +2220,7 @@ object LockSound {
             override fun prepareRestore(op: LockOp.BindOp): String {
                 if (readOnlyPass) return ""
                 val script = LockMountScripts.restoreScript(op.targets.map { it to op.stage })
-                val prep = ScriptDelivery.prepare("lock_restore", script)
+                val prep = ScriptDelivery.prepare("lock_restore", script, preserveEvidence = true)
                 // Durable ЗАПИСЬ identity ДО отправки: appendOp подтверждает её ПОЛНЫМ
                 // сравнением записи (iter59 §3.2.3). Не подтвердили — отправки нет вовсе.
                 val candidate = op.copy(restoreEv = prep.evidencePath, reason = "restore_prepared")
@@ -2107,7 +2314,11 @@ object LockSound {
                 "evidence=${op.evidence.ifEmpty { "none" }} restore_ev=${op.restoreEv.ifEmpty { "none" }} " +
                 "note=«${step.note}»")
             if (journalOk && step.newState == LockOp.State.DONE) {
-                cleanupCommittedBindEvidence(appCtx, op.id, (step.persist ?: op).evidence)
+                val committed = step.persist ?: op
+                retainCommittedEvidence(appCtx, op.id, "bind", committed.evidence)
+                if (committed.restoreEv.isNotEmpty()) {
+                    retainCommittedEvidence(appCtx, op.id, "restore", committed.restoreEv)
+                }
             }
             if (step.lateShell) lateShell.add(op.id)
             if (step.unresolved) {
@@ -2174,7 +2385,29 @@ object LockSound {
                 "path=$path (отправка запланирована в BgWorker; применение ещё НЕ подтверждено)")
             return LockOp.SoundRecovery.Pending("bind_scheduled", path)
         } else {
-            markApplied(appCtx, false, "reconciled_off")
+            val latest = readOpJournal(appCtx)
+            if (latest is LockOp.JournalRead.Unknown || latest.journal.broken > 0) {
+                val reason = "off_final_journal_unknown"
+                markUnknown(appCtx, reason)
+                return LockOp.SoundRecovery.Conflict(reason)
+            }
+            val offReadback = observeOffTargets(appCtx, latest.journal, "$source:off_final")
+            if (offReadback?.detail?.verdict == LockOp.Reconcile.STOCK_RESTORED) {
+                markApplied(appCtx, applied = true, reason = "off_independent_mount_readback", offVerified = true)
+                AppLog.i(appCtx, TAG, "LOCKSOUND_OFF_VERIFIED source=$source targets=${offReadback.targets.size} " +
+                    "result=stock independent_readback=yes journal_mutation=none")
+                return LockOp.SoundRecovery.Ready
+            }
+            val reason = when (offReadback?.detail?.verdict) {
+                LockOp.Reconcile.OWN_LAYER_PRESENT -> "off_own_layer_remains_after_restore"
+                LockOp.Reconcile.FOREIGN_LEFT -> "off_foreign_mount_present"
+                LockOp.Reconcile.UNPROVEN, null -> "off_final_mount_readback_unproven"
+                LockOp.Reconcile.STOCK_RESTORED -> "off_readback_race"
+            }
+            markUnknown(appCtx, reason)
+            AppLog.e(appCtx, TAG, "LOCKSOUND_OFF_VERIFIED source=$source result=unknown reason=$reason " +
+                "off_applied=no bind_sent=no evidence_retained=yes")
+            return LockOp.SoundRecovery.Conflict(reason)
         }
         return LockOp.SoundRecovery.Ready
     }
@@ -2317,6 +2550,20 @@ object LockSound {
     private fun readOwnMounts(ctx: Context): List<OwnMount> =
         runCatching { mountsFile(ctx).readLines() }.getOrDefault(emptyList())
             .mapNotNull { parseOwnMount(it) }
+
+    /** Strict read for OFF publication: an unreadable/corrupt registry is not an empty registry. */
+    private fun readOwnMountsStrict(ctx: Context): List<OwnMount>? {
+        val file = mountsFile(ctx)
+        val parent = file.parentFile
+        if (parent == null || !parent.isDirectory || !parent.canRead()) return null
+        if (!file.exists()) return emptyList()
+        if (!file.isFile || !file.canRead()) return null
+        val lines = runCatching { file.readLines() }.getOrNull() ?: return null
+        val entries = lines.filter { it.isNotBlank() }.map { parseOwnMount(it) ?: return null }
+        if (entries.any { !isOurLockPath(it.target) } ||
+            entries.map { it.target }.distinct().size != entries.size) return null
+        return entries
+    }
 
     /**
      * Слияние реестра: новые факты заменяют запись по той же цели, остальные сохраняются.
